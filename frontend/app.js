@@ -664,7 +664,6 @@ function hydrateSettingsForms(s) {
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
   document.getElementById("live_confirmed").checked = Boolean(t.live_confirmed);
-  setSecretBadge("badge-bn-test", t.binance_testnet_key_configured, t.binance_testnet_key);
   setSecretBadge("badge-bn-live", t.binance_api_key_configured, t.binance_api_key);
 
   // Notify form
@@ -954,8 +953,9 @@ document.addEventListener("DOMContentLoaded", () => {
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
       live_confirmed: document.getElementById("live_confirmed").checked,
     };
-    for (const id of ["binance_testnet_key", "binance_testnet_secret", "binance_api_key", "binance_api_secret"]) {
-      const val = document.getElementById(id).value.trim();
+    for (const id of ["binance_api_key", "binance_api_secret"]) {
+      const el = document.getElementById(id);
+      const val = el ? el.value.trim() : "";
       if (val) trading[id] = val;
     }
     try {

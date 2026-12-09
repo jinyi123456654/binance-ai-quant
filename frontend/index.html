@@ -433,7 +433,6 @@
                     <label for="trading_mode">当前交易模式</label>
                     <select id="trading_mode">
                       <option value="paper">模拟盘 Paper Trading（接真实行情、零风险、无需币安 Key）</option>
-                      <option value="testnet">币安官方模拟交易 Demo Trading（真实 API 联调、虚拟资金）</option>
                       <option value="live">实盘 Live Trading（真实资金，需勾选下方二次确认）</option>
                     </select>
                   </div>
@@ -456,14 +455,6 @@
                       <label for="limit_order_expiry_hours">限价单超时撤单 (小时)</label>
                       <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
                     </div>
-                  </div>
-                  <div class="field">
-                    <label for="binance_testnet_key">Binance Demo Trading API Key <span class="badge-inline" id="badge-bn-test">未配置</span></label>
-                    <input type="password" id="binance_testnet_key" placeholder="在币安官网「模拟交易」API 管理中创建" autocomplete="off" />
-                  </div>
-                  <div class="field">
-                    <label for="binance_testnet_secret">Binance Demo Trading Secret</label>
-                    <input type="password" id="binance_testnet_secret" placeholder="对应模拟交易 Secret Key" autocomplete="off" />
                   </div>
                   <div class="field">
                     <label for="binance_api_key">Binance Live 实盘 API Key <span class="badge-inline" id="badge-bn-live">未配置</span></label>
@@ -525,6 +516,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_4"></script>
+  <script src="/static/app.js?v=20261209_5"></script>
 </body>
 </html>
