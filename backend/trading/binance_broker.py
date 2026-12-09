@@ -550,7 +550,13 @@ class BinanceFuturesBroker:
             await exchange.close()
         return events
 
-    async def _close_symbol_on_exchange(self, exchange: ccxt.binanceusdm, mode: str, binance_sym: str) -> dict[str, Any]:
+    async def _close_symbol_on_exchange(
+        self,
+        exchange: ccxt.binanceusdm,
+        mode: str,
+        binance_sym: str,
+        reason: str = "交易所平仓",
+    ) -> dict[str, Any]:
         ccxt_sym = self._to_ccxt_symbol(binance_sym)
         await exchange.cancel_all_orders(ccxt_sym)
         positions = await exchange.fetch_positions([ccxt_sym])
@@ -563,8 +569,58 @@ class BinanceFuturesBroker:
                 closed_any = True
         for row in await self.db.get_open_positions(mode):
             if row["symbol"] == binance_sym:
-                await self.db.update_position(row["id"], status="CLOSED", close_reason="交易所平仓", closed_at=utc_now_iso())
-        return {"status": "closed" if closed_any else "ignored", "summary": f"[{mode.upper()}] 已市价平仓并撤销 {binance_sym} 全部挂单"}
+                await self.db.update_position(row["id"], status="CLOSED", close_reason=reason, closed_at=utc_now_iso())
+        return {
+            "status": "closed" if closed_any else "ignored",
+            "summary": f"[{mode.upper()}] 已市价平仓并撤销 {binance_sym} 全部挂单（{reason}）",
+        }
+
+    async def close_symbol_market(
+        self, settings: AppSettings, mode: str, binance_sym: str, reason: str = "AI 持仓哨兵平仓"
+    ) -> dict[str, Any]:
+        exchange = self._create_exchange(settings, mode)
+        try:
+            await exchange.load_markets()
+            return await self._close_symbol_on_exchange(exchange, mode, binance_sym, reason=reason)
+        finally:
+            await exchange.close()
+
+    async def update_stop_loss(
+        self, settings: AppSettings, mode: str, pos: dict[str, Any], new_sl: float
+    ) -> dict[str, Any]:
+        """Replace exchange-side STOP_MARKET order with a strictly tighter stop-loss price."""
+        exchange = self._create_exchange(settings, mode)
+        try:
+            await exchange.load_markets()
+            ccxt_sym = self._to_ccxt_symbol(pos["symbol"])
+            sl_px = float(exchange.price_to_precision(ccxt_sym, new_sl))
+            close_side = "sell" if pos["side"] == "LONG" else "buy"
+            qty = float(pos.get("remaining_qty") or pos["quantity"])
+            if pos.get("exchange_sl_id"):
+                try:
+                    await exchange.cancel_order(pos["exchange_sl_id"], ccxt_sym)
+                except Exception as exc:
+                    logger.warning("Cancel old SL order warning for %s: %s", ccxt_sym, exc)
+            sl_order = await exchange.create_order(
+                ccxt_sym,
+                "STOP_MARKET",
+                close_side,
+                qty,
+                None,
+                params={"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
+            )
+            await self.db.update_position(
+                pos["id"],
+                stop_loss=sl_px,
+                exchange_sl_id=str(sl_order.get("id", "")),
+            )
+            return {
+                "status": "updated",
+                "stop_loss": sl_px,
+                "summary": f"[{mode.upper()}] {pos['symbol']} 币安硬止损已自动收紧至 {sl_px:g}",
+            }
+        finally:
+            await exchange.close()
 
     async def emergency_close_all(self, settings: AppSettings, mode: str) -> list[dict[str, Any]]:
         exchange = self._create_exchange(settings, mode)

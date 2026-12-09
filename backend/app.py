@@ -208,6 +208,18 @@ async def clear_halt() -> dict[str, Any]:
     return {"ok": True}
 
 
+@app.post("/api/actions/guard-positions")
+async def trigger_position_guard() -> dict[str, Any]:
+    try:
+        res = await engine.run_position_guard(force=True)
+        return {"ok": True, "result": res}
+    except LLMCallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Manual position guard error")
+        raise HTTPException(status_code=500, detail=f"持仓 AI 体检异常: {exc}") from exc
+
+
 @app.post("/api/actions/close-position/{position_id}")
 async def close_single_position(position_id: int) -> dict[str, Any]:
     settings = config_manager.settings

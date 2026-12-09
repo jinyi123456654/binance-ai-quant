@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_7" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_8" />
 </head>
 <body>
   <div class="app-shell">
@@ -248,8 +248,12 @@
         <section class="tab-panel" id="tab-positions">
           <div class="panel">
             <div class="panel-header">
-              <h2>当前活跃持仓</h2>
-              <div class="panel-actions">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2>当前活跃持仓</h2>
+                <span class="badge-inline ok" id="guard-status-badge">持仓 AI 哨兵: 每 5 分钟 + 1 分钟急变唤醒</span>
+              </div>
+              <div class="panel-actions" style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-primary btn-sm" id="btn-guard-positions">立即 AI 体检持仓</button>
                 <button class="btn btn-secondary btn-sm" id="btn-reset-paper">重置模拟资金</button>
               </div>
             </div>
@@ -523,6 +527,25 @@
                       <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
                     </div>
                   </div>
+                  <div class="section-divider">持仓高频 AI 哨兵（仅持有仓位时自动启动）</div>
+                  <div class="field">
+                    <label for="position_guard_interval_minutes">持仓 AI 巡检频率</label>
+                    <select id="position_guard_interval_minutes">
+                      <option value="1">每 1 分钟（极速盯盘，API 消耗较高）</option>
+                      <option value="3">每 3 分钟（高敏波段）</option>
+                      <option value="5">每 5 分钟（强烈推荐 · 抗噪音与速度最佳平衡）</option>
+                      <option value="10">每 10 分钟（稳健巡检）</option>
+                    </select>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="position_guard_enabled" /> 开启持仓高频 AI 哨兵（情况不对自动市价平仓或收紧止损）</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="position_guard_fast_trigger" /> 开启 1 分钟零成本量化异动检测（浮亏扩大 / 5m 放量破位 / BTC 急跌立即秒级唤醒 AI）</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="position_guard_allow_reverse" /> 确认强反转时，允许平仓后自动反手开仓（买入/卖出 · 含 15 分钟防横跳冷却）</label>
+                  </div>
                   <div class="field">
                     <label for="binance_api_key">Binance Live 实盘 API Key <span class="badge-inline" id="badge-bn-live">未配置</span></label>
                     <input type="password" id="binance_api_key" placeholder="严禁开提现权限！务必绑定服务器 IP 白名单" autocomplete="off" />
@@ -583,6 +606,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_7"></script>
+  <script src="/static/app.js?v=20261209_8"></script>
 </body>
 </html>

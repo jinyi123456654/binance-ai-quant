@@ -165,6 +165,10 @@ class TradingConfig(BaseModel):
     radar_top_k: int = Field(default=4, ge=1, le=8)
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
     committee_interval_minutes: int = Field(default=60, ge=15, le=240)
+    position_guard_enabled: bool = True
+    position_guard_interval_minutes: int = Field(default=5, ge=1, le=30)
+    position_guard_fast_trigger: bool = True
+    position_guard_allow_reverse: bool = False
     enable_alert_wakeup: bool = True
     wakeup_score_threshold: float = Field(default=78.0, ge=50.0, le=98.0)
     limit_order_expiry_hours: float = Field(default=4.0, ge=0.5, le=24.0)

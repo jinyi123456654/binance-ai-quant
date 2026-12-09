@@ -333,5 +333,134 @@ def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
     assert "防爆仓" in audit_rej.rejection_reason
 
 
+def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
+    from backend.agents.position_guard import detect_position_anomaly
+    from backend.config import ConfigManager
+    from backend.trading.engine import TradingEngine
+
+    # 1. Verify 1m anomaly detector triggers on BTC shock / 5m volume breakdown
+    pos_sample = {"symbol": "SOLUSDT", "side": "LONG", "entry_price": 100.0, "stop_loss": 97.0, "leverage": 20.0}
+    tf5 = {"price": 98.2, "ema20": 99.5, "vol_ratio": 2.3, "rsi14": 35.0}
+    tf15 = {"price": 98.2, "ema20": 99.8, "macd_hist": -0.2, "vol_ratio": 1.9}
+    btc5 = {"recent_bar_change_pct": -0.85}
+    trig, alerts = detect_position_anomaly(pos_sample, tf5, tf15, btc5)
+    assert trig is True
+    assert len(alerts) >= 2
+
+    # 2. Verify end-to-end PositionGuardian TIGHTEN_SL & FLIP_REVERSE (with 10% x 20x fixed_margin)
+    async def _run():
+        cm = ConfigManager(tmp_path / "guard_settings.json")
+        cm.update(
+            {
+                "trading": {
+                    "mode": "paper",
+                    "position_guard_enabled": True,
+                    "position_guard_interval_minutes": 5,
+                    "position_guard_allow_reverse": True,
+                },
+                "risk": {
+                    "preset": "custom",
+                    "position_sizing_mode": "fixed_margin",
+                    "fixed_margin_pct": 10.0,
+                    "fixed_leverage": 20.0,
+                    "max_same_dir_risk_pct": 25.0,
+                    "min_rr_ratio": 1.5,
+                },
+            }
+        )
+        test_db = Database(tmp_path / "guard.db")
+        await test_db.init()
+        await test_db.ensure_account("paper", 1000.0)
+        eng = TradingEngine(cfg_mgr=cm, database=test_db)
+
+        # Open a paper LONG position on ETHUSDT @ 3000
+        await eng.paper_broker.execute_order(
+            cm.settings,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "ETHUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "TREND_PULLBACK",
+                "regime": "TRENDING_UP",
+                "entry_price": 3000.0,
+                "stop_loss": 2910.0,
+                "tp1_price": 3100.0,
+                "tp2_price": 3200.0,
+                "quantity": 0.66,
+                "notional_usdt": 2000.0,
+                "margin_usdt": 100.0,
+                "leverage": 20.0,
+                "risk_usdt": 60.0,
+                "rr_ratio": 1.8,
+            },
+            current_price=3000.0,
+        )
+
+        # Mock inspection & AI guardian
+        async def fake_inspect(open_positions):
+            return {
+                "btc_5m": {"price": 50000.0, "recent_bar_change_pct": -0.9},
+                "snapshots": {
+                    "ETHUSDT": {
+                        "tf_5m": {"price": 3040.0, "ema20": 3020.0, "vol_ratio": 1.2, "rsi14": 60.0},
+                        "tf_15m": {"price": 3040.0, "ema20": 3010.0, "macd_hist": 0.1, "vol_ratio": 1.1},
+                        "tf_1h": {"price": 3040.0, "atr14": 25.0, "ema_alignment": "BULL", "rsi14": 58.0, "nearest_support": 2980.0, "nearest_resistance": 3120.0},
+                    }
+                },
+                "anomalies": {"ETHUSDT": ["测试异动"]},
+                "any_anomaly": True,
+            }
+
+        eng.position_guard.inspect_positions = fake_inspect
+
+        # Case A: TIGHTEN_SL tightens stop-loss from 2910 -> 3005 (profit lock!)
+        async def fake_ai_tighten(settings, open_positions, inspection):
+            return {
+                "market_pulse": "短线动能衰减，锁盈保护",
+                "decisions": [{"symbol": "ETHUSDT", "action": "TIGHTEN_SL", "confidence": 85, "new_stop_loss": 3005.0, "reason": "上移止损锁利润"}],
+                "model": "mock/guard",
+                "latency_ms": 120,
+            }
+
+        eng.position_guard.evaluate_with_ai = fake_ai_tighten
+        res_t = await eng.run_position_guard(force=True)
+        assert res_t["actions"][0]["action"] == "TIGHTEN_SL"
+        pos_after = (await test_db.get_open_positions("paper"))[0]
+        assert pos_after["stop_loss"] == pytest.approx(3005.0)
+
+        # Case B: FLIP_REVERSE closes LONG and opens SHORT via 10% x 20x RiskEngine
+        async def fake_ai_flip(settings, open_positions, inspection):
+            return {
+                "market_pulse": "5m 放量破位反转向空",
+                "decisions": [
+                    {
+                        "symbol": "ETHUSDT",
+                        "action": "FLIP_REVERSE",
+                        "confidence": 88,
+                        "reverse_stop_loss": 3100.0,  # ~2% above 3040
+                        "reverse_tp1": 2960.0,
+                        "reverse_tp2": 2900.0,
+                        "reason": "BTC 急跌叠加 5m 放量跌破，果断平多反手做空",
+                    }
+                ],
+                "model": "mock/guard",
+                "latency_ms": 130,
+            }
+
+        eng.position_guard.evaluate_with_ai = fake_ai_flip
+        res_f = await eng.run_position_guard(force=True)
+        assert res_f["actions"][0]["action"] == "FLIP_REVERSE"
+        open_now = await test_db.get_open_positions("paper")
+        assert len(open_now) == 1
+        assert open_now[0]["side"] == "SHORT"
+        assert open_now[0]["leverage"] == 20.0
+        assert open_now[0]["strategy"] == "GUARD_REVERSE"
+        await eng.stop()
+
+    asyncio.run(_run())
+
+
+
 
 

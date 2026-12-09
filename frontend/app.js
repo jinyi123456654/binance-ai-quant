@@ -876,6 +876,24 @@ function hydrateSettingsForms(s) {
   document.getElementById("radar_top_k").value = t.radar_top_k;
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
+  const gInt = document.getElementById("position_guard_interval_minutes");
+  if (gInt) gInt.value = String(t.position_guard_interval_minutes || 5);
+  const gEn = document.getElementById("position_guard_enabled");
+  if (gEn) gEn.checked = Boolean(t.position_guard_enabled);
+  const gFast = document.getElementById("position_guard_fast_trigger");
+  if (gFast) gFast.checked = Boolean(t.position_guard_fast_trigger);
+  const gRev = document.getElementById("position_guard_allow_reverse");
+  if (gRev) gRev.checked = Boolean(t.position_guard_allow_reverse);
+  const gBadge = document.getElementById("guard-status-badge");
+  if (gBadge) {
+    if (!t.position_guard_enabled) {
+      gBadge.className = "badge-inline";
+      gBadge.textContent = "持仓 AI 哨兵: 已关闭";
+    } else {
+      gBadge.className = "badge-inline ok";
+      gBadge.textContent = `持仓 AI 哨兵: 每 ${t.position_guard_interval_minutes || 5}m${t.position_guard_fast_trigger ? " + 1m 急变唤醒" : ""}${t.position_guard_allow_reverse ? " · 允许反手" : " · 仅平仓/锁盈"}`;
+    }
+  }
   document.getElementById("live_confirmed").checked = Boolean(t.live_confirmed);
   setSecretBadge("badge-bn-live", t.binance_api_key_configured, t.binance_api_key);
 
@@ -1177,6 +1195,10 @@ document.addEventListener("DOMContentLoaded", () => {
       radar_top_k: Number(document.getElementById("radar_top_k").value),
       committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
+      position_guard_enabled: Boolean(document.getElementById("position_guard_enabled")?.checked),
+      position_guard_interval_minutes: Number(document.getElementById("position_guard_interval_minutes")?.value || 5),
+      position_guard_fast_trigger: Boolean(document.getElementById("position_guard_fast_trigger")?.checked),
+      position_guard_allow_reverse: Boolean(document.getElementById("position_guard_allow_reverse")?.checked),
       live_confirmed: document.getElementById("live_confirmed").checked,
     };
     for (const id of ["binance_api_key", "binance_api_secret"]) {
@@ -1186,10 +1208,26 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify({ trading }) });
-      showToast("交易模式与参数已保存");
+      showToast("交易模式与持仓哨兵参数已保存生效");
       await refreshDashboard(true);
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-guard-positions")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    showToast("持仓 AI 哨兵正在扫描当前持仓币种的 5m/15m 盘口与 BTC 联动...");
+    try {
+      const res = await api("/api/actions/guard-positions", { method: "POST" });
+      showToast(res.result?.summary || "持仓体检完成");
+      await refreshDashboard();
+      await loadHistory();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 

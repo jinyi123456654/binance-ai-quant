@@ -12,6 +12,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from backend.agents.committee import TradingCommittee
 from backend.agents.llm_client import LLMCallError
+from backend.agents.position_guard import PositionGuardian
 from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
 from backend.live_state import live_hub
@@ -46,11 +47,15 @@ class TradingEngine:
         self.notify = notify_svc
         self.screener = Top30Screener(market)
         self.committee = TradingCommittee(market, news_svc)
+        self.position_guard = PositionGuardian(market)
         self.paper_broker = PaperBroker(database)
         self.binance_broker = BinanceFuturesBroker(database)
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self._committee_lock = asyncio.Lock()
+        self._guard_lock = asyncio.Lock()
         self._last_committee_ts: float = 0.0
+        self._last_guard_ai_ts: float = 0.0
+        self._last_reverse_ts: dict[str, float] = {}
         self._last_snapshot_ts: float = 0.0
         self._started = False
 
@@ -72,6 +77,13 @@ class TradingEngine:
 
         self.scheduler.add_job(self.tick_positions, "interval", seconds=20, id="tick_positions", max_instances=1)
         self.scheduler.add_job(
+            self.scheduled_position_guard_job,
+            "interval",
+            minutes=1,
+            id="position_guard",
+            max_instances=1,
+        )
+        self.scheduler.add_job(
             self.scheduled_radar_job,
             "interval",
             minutes=settings.trading.radar_interval_minutes,
@@ -90,7 +102,7 @@ class TradingEngine:
         self._started = True
         self.sync_agent_models()
         self._refresh_schedule_times()
-        live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 自动巡航守护")
+        live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 自动巡航与持仓哨兵守护")
         await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 自动监控状态")
 
     def sync_agent_models(self) -> None:
@@ -274,6 +286,209 @@ class TradingEngine:
         except Exception as exc:
             logger.exception("Scheduled committee job error: %s", exc)
             await self.db.log_event("ERROR", "COMMITTEE", f"AI 投委会定时巡检异常: {exc}")
+
+    async def scheduled_position_guard_job(self) -> None:
+        settings = self.cfg_mgr.settings
+        if not settings.trading.position_guard_enabled:
+            return
+        if self._committee_lock.locked() or self._guard_lock.locked():
+            return
+        try:
+            await self.run_position_guard(force=False)
+        except Exception as exc:
+            logger.warning("Position guard job warning: %s", exc)
+
+    async def run_position_guard(self, force: bool = False) -> dict[str, Any]:
+        """High-frequency position monitor: 1m zero-cost quant sentinel + N-min fast AI review."""
+        async with self._guard_lock:
+            settings = self.cfg_mgr.settings
+            mode = settings.trading.mode
+            open_positions = await self.db.get_open_positions(mode)
+            if not open_positions:
+                return {"status": "no_positions", "checked": 0, "actions": [], "summary": "当前空仓，持仓哨兵待命中"}
+
+            inspection = await self.position_guard.inspect_positions(open_positions)
+            now_ts = time.time()
+            elapsed = now_ts - self._last_guard_ai_ts
+            interval_sec = max(60, int(settings.trading.position_guard_interval_minutes) * 60)
+            fast_wakeup = bool(settings.trading.position_guard_fast_trigger and inspection["any_anomaly"] and elapsed >= 55)
+
+            if not force and elapsed < interval_sec and not fast_wakeup:
+                return {
+                    "status": "quant_ok",
+                    "checked": len(open_positions),
+                    "anomalies": inspection["anomalies"],
+                    "actions": [],
+                    "summary": f"1m 量化巡检正常（{len(open_positions)} 仓安全，等待下次 {settings.trading.position_guard_interval_minutes}m AI 复查）",
+                }
+
+            syms_label = " / ".join(p["symbol"].replace("USDT", "") for p in open_positions)
+            trigger_tag = "急变秒级唤醒" if fast_wakeup and not force else ("手动体检" if force else f"{settings.trading.position_guard_interval_minutes}m 定时巡检")
+            live_hub.set_node(
+                "risk_executor",
+                "working",
+                f"持仓 AI 哨兵（{trigger_tag}）正在扫描 {syms_label} 5m/15m 盘口异动...",
+                log_level="INFO",
+            )
+            try:
+                ai_out = await self.position_guard.evaluate_with_ai(settings, open_positions, inspection)
+            except Exception as exc:
+                live_hub.set_node("risk_executor", "error", f"持仓哨兵调用失败: {str(exc)[:85]}", log_level="ERROR")
+                raise
+
+            self._last_guard_ai_ts = time.time()
+            pos_map = {p["symbol"]: p for p in open_positions}
+            executed_actions: list[dict[str, Any]] = []
+
+            for dec in ai_out.get("decisions", []):
+                sym = str(dec.get("symbol", "")).upper().strip()
+                pos = pos_map.get(sym)
+                if not pos:
+                    continue
+                act = str(dec.get("action", "HOLD")).upper().strip()
+                conf = int(dec.get("confidence", 0) or 0)
+                reason = str(dec.get("reason", "")).strip() or "短线结构异动"
+                snap = inspection["snapshots"].get(sym, {})
+                current_price = float(snap.get("tf_5m", {}).get("price") or pos["mark_price"])
+                atr_1h = float(snap.get("tf_1h", {}).get("atr14") or current_price * 0.012)
+                has_anomaly = sym in inspection["anomalies"]
+
+                if act == "HOLD":
+                    executed_actions.append({"symbol": sym, "action": "HOLD", "reason": reason})
+                    continue
+
+                if act == "TIGHTEN_SL":
+                    new_sl = float(dec.get("new_stop_loss") or 0.0)
+                    old_sl = float(pos["stop_loss"])
+                    valid_tighten = (
+                        (pos["side"] == "LONG" and old_sl < new_sl < current_price * 0.9975)
+                        or (pos["side"] == "SHORT" and current_price * 1.0025 < new_sl < old_sl)
+                    )
+                    if not valid_tighten:
+                        executed_actions.append({"symbol": sym, "action": "HOLD", "reason": f"收紧止损点位 {new_sl:g} 未通过安全校验，保持原止损"})
+                        continue
+                    if mode == "paper":
+                        await self.db.update_position(pos["id"], stop_loss=round(new_sl, 6))
+                        summary = f"[PAPER] 持仓哨兵已将 {sym} 硬止损收紧至 {new_sl:g}（{reason}）"
+                    else:
+                        upd = await self.binance_broker.update_stop_loss(settings, mode, pos, new_sl)
+                        summary = f"{upd['summary']}（{reason}）"
+                    live_hub.emit("risk_executor", summary, level="INFO")
+                    await self.db.log_event("INFO", "GUARD", summary, dec)
+                    if settings.notify.notify_on_trade:
+                        await self.notify.send_alert(settings.notify, f"持仓哨兵锁盈 | {sym}", [summary], color="blue")
+                    executed_actions.append({"symbol": sym, "action": "TIGHTEN_SL", "new_stop_loss": new_sl, "summary": summary})
+                    continue
+
+                if act in ("CLOSE_NOW", "FLIP_REVERSE"):
+                    # Anti-whipsaw: avoid closing a brand-new (<3 min) position without anomaly or high confidence
+                    age_sec = 999.0
+                    try:
+                        age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(pos["opened_at"])).total_seconds()
+                    except Exception:
+                        pass
+                    if not force and not has_anomaly and age_sec < 180 and conf < 75:
+                        executed_actions.append({"symbol": sym, "action": "HOLD", "reason": "持仓刚建立不足 3 分钟且无剧烈异动，过滤短线噪音"})
+                        continue
+
+                    close_reason = f"AI 持仓哨兵平仓 ({reason})"
+                    if mode == "paper":
+                        close_res = await self.paper_broker.close_position(settings, pos["id"], current_price, reason=close_reason)
+                    else:
+                        close_res = await self.binance_broker.close_symbol_market(settings, mode, sym, reason=close_reason)
+                    close_summary = close_res.get("summary", close_reason)
+                    live_hub.emit("risk_executor", close_summary, level="WARN")
+                    await self.db.log_event("WARN", "GUARD", close_summary, dec)
+
+                    reverse_summary = ""
+                    can_reverse = (
+                        act == "FLIP_REVERSE"
+                        and settings.trading.position_guard_allow_reverse
+                        and not settings.trading.paused
+                        and conf >= 80
+                        and (time.time() - self._last_reverse_ts.get(sym, 0.0)) >= 900
+                    )
+                    if can_reverse:
+                        rev_action = "OPEN_SHORT" if pos["side"] == "LONG" else "OPEN_LONG"
+                        rev_dec = {
+                            "action": rev_action,
+                            "symbol": sym,
+                            "order_type": "MARKET",
+                            "selected_strategy": "GUARD_REVERSE",
+                            "market_regime": "VOLATILE_REVERSAL",
+                            "entry_price": current_price,
+                            "stop_loss": float(dec.get("reverse_stop_loss") or 0.0),
+                            "take_profit_1": float(dec.get("reverse_tp1") or 0.0),
+                            "take_profit_2": float(dec.get("reverse_tp2") or 0.0),
+                            "confidence": conf,
+                            "reasoning": f"AI 持仓哨兵确认反转反手: {reason}",
+                        }
+                        acc_summary = await self.get_account_summary()
+                        acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+                        rem_open = await self.db.get_open_positions(mode)
+                        rem_pending = await self.db.get_pending_orders(mode)
+                        audit = self.risk.audit_decision(
+                            settings=settings,
+                            decision=rev_dec,
+                            account_state=acc_row,
+                            equity=acc_summary["equity"],
+                            available_balance=acc_summary["available_balance"],
+                            open_positions=rem_open,
+                            pending_orders=rem_pending,
+                            current_price=current_price,
+                            atr_1h=atr_1h,
+                        )
+                        if audit.approved and audit.sized_order:
+                            if mode == "paper":
+                                rev_res = await self.paper_broker.execute_order(settings, audit.sized_order, current_price)
+                            else:
+                                rev_res = await self.binance_broker.execute_order(settings, mode, audit.sized_order)
+                            self._last_reverse_ts[sym] = time.time()
+                            reverse_summary = f" -> 反手开仓成功: {rev_res.get('summary', '')}"
+                            live_hub.emit("risk_executor", f"{sym} 反手开单已执行: {rev_res.get('summary', '')}", level="INFO")
+                            await self.db.log_event("INFO", "GUARD_REVERSE", rev_res.get("summary", ""), audit.sized_order)
+                        else:
+                            reverse_summary = f" -> 反手被硬风控拦截: {audit.rejection_reason}"
+                            live_hub.emit("risk_executor", f"{sym} 反手未通过风控: {audit.rejection_reason}", level="WARN")
+
+                    if settings.notify.notify_on_trade:
+                        await self.notify.send_alert(
+                            settings.notify,
+                            f"持仓哨兵紧急处理 | {sym}",
+                            [close_summary + reverse_summary, f"**AI 依据**: {reason}"],
+                            color="orange",
+                        )
+                    executed_actions.append(
+                        {
+                            "symbol": sym,
+                            "action": act,
+                            "summary": close_summary + reverse_summary,
+                            "reason": reason,
+                        }
+                    )
+
+            brief = (
+                " · ".join(f"{a['symbol'].replace('USDT','')}:{a['action']}" for a in executed_actions)
+                if executed_actions
+                else f"已复查 {len(open_positions)} 仓，均维持持有"
+            )
+            live_hub.set_node(
+                "risk_executor",
+                "done",
+                f"持仓哨兵({trigger_tag})完成: {brief}"[:95],
+                detail=f"{ai_out.get('market_pulse', '')[:75]} ({ai_out.get('model', '')})",
+                duration_ms=ai_out.get("latency_ms", 0),
+                log_level="INFO",
+            )
+            return {
+                "status": "evaluated",
+                "trigger": trigger_tag,
+                "checked": len(open_positions),
+                "market_pulse": ai_out.get("market_pulse", ""),
+                "model": ai_out.get("model", ""),
+                "actions": executed_actions,
+                "summary": f"持仓体检完成（{brief}）",
+            }
 
     async def run_committee_cycle(
         self,
