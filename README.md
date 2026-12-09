@@ -49,6 +49,13 @@ chmod +x deploy.sh
 2. 在 **Google Gemini API Key** 处填入你的 Key（可前往 [Google AI Studio](https://aistudio.google.com/apikey) 申请），保存后即可点 **「立即召集 Gemini 投委会」** 测试！
 3. （可选）填入 **飞书群机器人 Webhook URL**（飞书群设置 → 群机器人 → 自定义机器人）或 **PushPlus Token**（微信扫码 `pushplus.plus` 获取），点击「发送测试消息」验证手机推送。
 4. **先保持默认的「模拟盘 PAPER」模式在云端挂机跑 2~4 周**，观察胜率、回撤与 AI 复盘质量，完全不冒真钱风险。
+   - 推荐默认模型：分析师 1~4 使用 `gemini-3.5-flash-lite`（原生多模态看图 + 免费额度可用），大总管使用 `gemini-3.8-flash` 或 `gemini-4-hydrogen`。
+
+### 如何一键更新到最新版本？
+在云服务器终端里执行一行命令即可拉取最新升级（不会覆盖 `data/` 目录里的密钥与历史数据）：
+```bash
+cd ~/binance-ai-quant && git pull && bash deploy.sh
+```
 
 ### 后期如何加入 DeepSeek？
 模拟盘跑顺后，只需在网页后台「模型与系统设置」中：
