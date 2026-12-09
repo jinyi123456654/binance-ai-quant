@@ -26,11 +26,11 @@ const AGENT_META = [
 ];
 
 const MODEL_SUGGESTIONS = {
-  gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+  gemini: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon"],
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
   openrouter: [
-    "google/gemini-2.5-flash",
-    "google/gemini-2.5-pro",
+    "google/gemini-3.5-flash-lite",
+    "google/gemini-3.8-flash",
     "deepseek/deepseek-chat-v3-0324",
     "deepseek/deepseek-r1",
     "anthropic/claude-3.7-sonnet",

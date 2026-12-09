@@ -21,7 +21,7 @@ CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 
 class AgentModelRoute(BaseModel):
     provider: Literal["gemini", "deepseek", "openrouter"] = "gemini"
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     temperature: float = 0.2
 
 
@@ -106,36 +106,36 @@ class LLMConfig(BaseModel):
     vision_enabled: bool = True
     routes: dict[str, AgentModelRoute] = Field(
         default_factory=lambda: {
-            "technical_vision": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
-            "derivatives_flow": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
-            "news_macro": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
-            "risk_challenger": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.3),
-            "chief_trader": AgentModelRoute(provider="gemini", model="gemini-2.5-pro", temperature=0.15),
+            "technical_vision": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
+            "derivatives_flow": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
+            "news_macro": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
+            "risk_challenger": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.3),
+            "chief_trader": AgentModelRoute(provider="gemini", model="gemini-3.8-flash", temperature=0.15),
         }
     )
 
 
 LLM_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
     "gemini_only": {
-        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
-        "derivatives_flow": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
-        "news_macro": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
-        "risk_challenger": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.3},
-        "chief_trader": {"provider": "gemini", "model": "gemini-2.5-pro", "temperature": 0.15},
+        "technical_vision": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
+        "derivatives_flow": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
+        "news_macro": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
+        "risk_challenger": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.3},
+        "chief_trader": {"provider": "gemini", "model": "gemini-3.8-flash", "temperature": 0.15},
     },
     "gemini_deepseek_hybrid": {
-        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
+        "technical_vision": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
         "derivatives_flow": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
         "news_macro": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
         "risk_challenger": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.3},
         "chief_trader": {"provider": "deepseek", "model": "deepseek-reasoner", "temperature": 0.15},
     },
     "openrouter_all": {
-        "technical_vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash", "temperature": 0.2},
+        "technical_vision": {"provider": "openrouter", "model": "google/gemini-3.5-flash-lite", "temperature": 0.2},
         "derivatives_flow": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
         "news_macro": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
         "risk_challenger": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.3},
-        "chief_trader": {"provider": "openrouter", "model": "google/gemini-2.5-pro", "temperature": 0.15},
+        "chief_trader": {"provider": "openrouter", "model": "google/gemini-3.8-flash", "temperature": 0.15},
     },
 }
 

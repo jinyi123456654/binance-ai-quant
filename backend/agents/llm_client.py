@@ -81,18 +81,34 @@ class UnifiedLLMClient:
         provider = route.provider
         model = route.model
 
-        # Automatic fallback to Gemini if secondary provider key isn't configured yet
+        # Auto-upgrade deprecated Gemini 2.0/2.5 IDs (retired for new users) to current stable replacements
+        deprecated_gemini_map = {
+            "gemini-2.5-flash": "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+            "gemini-2.0-flash": "gemini-3.5-flash-lite",
+            "gemini-2.5-pro": "gemini-3.8-flash",
+        }
+        if provider == "gemini" and model in deprecated_gemini_map:
+            new_model = deprecated_gemini_map[model]
+            logger.info("Auto-migrating deprecated Gemini model %s -> %s", model, new_model)
+            model = new_model
+
+        # Automatic fallback if primary provider key isn't configured yet
         if not self.has_key_for(llm_cfg, provider):
             if provider != "gemini" and self.has_key_for(llm_cfg, "gemini"):
                 logger.info("Provider %s key not configured; falling back to Gemini.", provider)
                 provider = "gemini"
-                model = "gemini-2.5-flash"
+                model = "gemini-3.5-flash-lite"
+            elif provider != "deepseek" and self.has_key_for(llm_cfg, "deepseek"):
+                logger.info("Provider %s key not configured; falling back to DeepSeek.", provider)
+                provider = "deepseek"
+                model = "deepseek-chat"
             elif provider != "openrouter" and self.has_key_for(llm_cfg, "openrouter"):
                 provider = "openrouter"
-                model = "google/gemini-2.5-flash"
+                model = "google/gemini-3.5-flash-lite"
             else:
                 raise LLMCallError(
-                    f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini API Key（或运行免 Key 演示演练）。"
+                    f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini 或 DeepSeek API Key（或运行免 Key 演示演练）。"
                 )
 
         use_image = image_b64 if llm_cfg.vision_enabled else None
