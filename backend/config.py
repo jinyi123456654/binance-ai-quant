@@ -1,0 +1,289 @@
+"""Dynamic configuration management with risk presets and JSON persistence."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = Path(os.environ.get("BAQ_DATA_DIR", str(BASE_DIR / "data")))
+CHARTS_DIR = DATA_DIR / "charts"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+DB_FILE = DATA_DIR / "trading.db"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+CHARTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+class AgentModelRoute(BaseModel):
+    provider: Literal["gemini", "deepseek", "openrouter"] = "gemini"
+    model: str = "gemini-2.5-flash"
+    temperature: float = 0.2
+
+
+class RiskConfig(BaseModel):
+    preset: Literal["conservative", "aggressive", "extreme", "custom"] = "aggressive"
+    risk_per_trade_pct: float = Field(default=3.0, ge=0.2, le=10.0)
+    max_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
+    max_open_positions: int = Field(default=5, ge=1, le=10)
+    max_same_dir_risk_pct: float = Field(default=10.0, ge=1.0, le=25.0)
+    daily_loss_limit_pct: float = Field(default=8.0, ge=1.0, le=25.0)
+    max_consecutive_losses: int = Field(default=5, ge=1, le=15)
+    cooldown_hours: float = Field(default=4.0, ge=0.5, le=48.0)
+    min_rr_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
+    max_sl_distance_pct: float = Field(default=8.0, ge=1.0, le=20.0)
+    min_sl_atr_multiple: float = Field(default=0.35, ge=0.1, le=3.0)
+    tp1_close_ratio: float = Field(default=0.5, ge=0.1, le=0.9)
+    auto_breakeven_after_tp1: bool = True
+    macro_blackout_enabled: bool = True
+    macro_blackout_minutes: int = Field(default=30, ge=5, le=120)
+
+
+RISK_PRESETS: dict[str, dict[str, Any]] = {
+    "conservative": {
+        "preset": "conservative",
+        "risk_per_trade_pct": 1.5,
+        "max_leverage": 3.0,
+        "max_open_positions": 3,
+        "max_same_dir_risk_pct": 4.5,
+        "daily_loss_limit_pct": 4.0,
+        "max_consecutive_losses": 3,
+        "cooldown_hours": 6.0,
+        "min_rr_ratio": 1.8,
+        "max_sl_distance_pct": 6.0,
+        "min_sl_atr_multiple": 0.45,
+        "tp1_close_ratio": 0.5,
+        "auto_breakeven_after_tp1": True,
+        "macro_blackout_enabled": True,
+        "macro_blackout_minutes": 30,
+    },
+    "aggressive": {
+        "preset": "aggressive",
+        "risk_per_trade_pct": 3.0,
+        "max_leverage": 10.0,
+        "max_open_positions": 5,
+        "max_same_dir_risk_pct": 10.0,
+        "daily_loss_limit_pct": 8.0,
+        "max_consecutive_losses": 5,
+        "cooldown_hours": 4.0,
+        "min_rr_ratio": 1.5,
+        "max_sl_distance_pct": 8.0,
+        "min_sl_atr_multiple": 0.35,
+        "tp1_close_ratio": 0.5,
+        "auto_breakeven_after_tp1": True,
+        "macro_blackout_enabled": True,
+        "macro_blackout_minutes": 30,
+    },
+    "extreme": {
+        "preset": "extreme",
+        "risk_per_trade_pct": 5.0,
+        "max_leverage": 15.0,
+        "max_open_positions": 6,
+        "max_same_dir_risk_pct": 15.0,
+        "daily_loss_limit_pct": 12.0,
+        "max_consecutive_losses": 6,
+        "cooldown_hours": 2.0,
+        "min_rr_ratio": 1.3,
+        "max_sl_distance_pct": 10.0,
+        "min_sl_atr_multiple": 0.3,
+        "tp1_close_ratio": 0.4,
+        "auto_breakeven_after_tp1": True,
+        "macro_blackout_enabled": False,
+        "macro_blackout_minutes": 15,
+    },
+}
+
+
+class LLMConfig(BaseModel):
+    profile: Literal["gemini_only", "gemini_deepseek_hybrid", "openrouter_all", "custom"] = "gemini_only"
+    gemini_api_key: str = ""
+    deepseek_api_key: str = ""
+    openrouter_api_key: str = ""
+    vision_enabled: bool = True
+    routes: dict[str, AgentModelRoute] = Field(
+        default_factory=lambda: {
+            "technical_vision": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
+            "derivatives_flow": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
+            "news_macro": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.2),
+            "risk_challenger": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.3),
+            "chief_trader": AgentModelRoute(provider="gemini", model="gemini-2.5-pro", temperature=0.15),
+        }
+    )
+
+
+LLM_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
+    "gemini_only": {
+        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
+        "derivatives_flow": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
+        "news_macro": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
+        "risk_challenger": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.3},
+        "chief_trader": {"provider": "gemini", "model": "gemini-2.5-pro", "temperature": 0.15},
+    },
+    "gemini_deepseek_hybrid": {
+        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.2},
+        "derivatives_flow": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
+        "news_macro": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
+        "risk_challenger": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.3},
+        "chief_trader": {"provider": "deepseek", "model": "deepseek-reasoner", "temperature": 0.15},
+    },
+    "openrouter_all": {
+        "technical_vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash", "temperature": 0.2},
+        "derivatives_flow": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
+        "news_macro": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
+        "risk_challenger": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.3},
+        "chief_trader": {"provider": "openrouter", "model": "google/gemini-2.5-pro", "temperature": 0.15},
+    },
+}
+
+
+class NotifyConfig(BaseModel):
+    feishu_webhook_url: str = ""
+    feishu_secret: str = ""
+    wecom_webhook_url: str = ""
+    pushplus_token: str = ""
+    notify_on_trade: bool = True
+    notify_on_risk_halt: bool = True
+    notify_daily_summary: bool = True
+
+
+class TradingConfig(BaseModel):
+    mode: Literal["paper", "testnet", "live"] = "paper"
+    live_confirmed: bool = False
+    paused: bool = False
+    initial_paper_balance: float = Field(default=10000.0, ge=100.0, le=10_000_000.0)
+    top_n_market_cap: int = Field(default=30, ge=5, le=50)
+    radar_top_k: int = Field(default=4, ge=1, le=8)
+    radar_interval_minutes: int = Field(default=15, ge=5, le=60)
+    committee_interval_minutes: int = Field(default=60, ge=15, le=240)
+    enable_alert_wakeup: bool = True
+    wakeup_score_threshold: float = Field(default=78.0, ge=50.0, le=98.0)
+    limit_order_expiry_hours: float = Field(default=4.0, ge=0.5, le=24.0)
+    maker_fee_rate: float = 0.0002
+    taker_fee_rate: float = 0.0005
+    slippage_bps: float = 3.0
+    symbol_blacklist: list[str] = Field(default_factory=list)
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
+    binance_testnet_key: str = ""
+    binance_testnet_secret: str = ""
+    cryptopanic_api_key: str = ""
+
+
+class AppSettings(BaseModel):
+    trading: TradingConfig = Field(default_factory=TradingConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    notify: NotifyConfig = Field(default_factory=NotifyConfig)
+
+
+SECRET_FIELDS = {
+    ("llm", "gemini_api_key"),
+    ("llm", "deepseek_api_key"),
+    ("llm", "openrouter_api_key"),
+    ("trading", "binance_api_key"),
+    ("trading", "binance_api_secret"),
+    ("trading", "binance_testnet_key"),
+    ("trading", "binance_testnet_secret"),
+    ("trading", "cryptopanic_api_key"),
+    ("notify", "feishu_secret"),
+    ("notify", "pushplus_token"),
+}
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 8:
+        return "****"
+    return f"{value[:4]}****{value[-4:]}"
+
+
+class ConfigManager:
+    """Thread-safe configuration loader and saver with environment overrides."""
+
+    def __init__(self, path: Path = SETTINGS_FILE) -> None:
+        self.path = path
+        self.settings = self._load()
+
+    def _load(self) -> AppSettings:
+        data: dict[str, Any] = {}
+        if self.path.exists():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        settings = AppSettings.model_validate(data)
+        self._apply_env_defaults(settings)
+        self._save(settings)
+        return settings
+
+    def _apply_env_defaults(self, s: AppSettings) -> None:
+        env_map = {
+            "GEMINI_API_KEY": ("llm", "gemini_api_key"),
+            "DEEPSEEK_API_KEY": ("llm", "deepseek_api_key"),
+            "OPENROUTER_API_KEY": ("llm", "openrouter_api_key"),
+            "BINANCE_API_KEY": ("trading", "binance_api_key"),
+            "BINANCE_API_SECRET": ("trading", "binance_api_secret"),
+            "BINANCE_TESTNET_KEY": ("trading", "binance_testnet_key"),
+            "BINANCE_TESTNET_SECRET": ("trading", "binance_testnet_secret"),
+            "FEISHU_WEBHOOK_URL": ("notify", "feishu_webhook_url"),
+            "FEISHU_SECRET": ("notify", "feishu_secret"),
+            "WECOM_WEBHOOK_URL": ("notify", "wecom_webhook_url"),
+            "PUSHPLUS_TOKEN": ("notify", "pushplus_token"),
+        }
+        for env_key, (section, field) in env_map.items():
+            val = os.environ.get(env_key, "").strip()
+            if val and not getattr(getattr(s, section), field):
+                setattr(getattr(s, section), field, val)
+
+    def _save(self, settings: AppSettings) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(
+            json.dumps(settings.model_dump(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    def get_public_dict(self) -> dict[str, Any]:
+        raw = self.settings.model_dump()
+        for section, field in SECRET_FIELDS:
+            val = raw[section].get(field, "")
+            raw[section][field] = mask_secret(val)
+            raw[section][f"{field}_configured"] = bool(val)
+        return raw
+
+    def update(self, patch: dict[str, Any]) -> AppSettings:
+        current = self.settings.model_dump()
+        for section, values in patch.items():
+            if section not in current or not isinstance(values, dict):
+                continue
+            for key, val in values.items():
+                if (section, key) in SECRET_FIELDS:
+                    # Keep existing secret if frontend submits masked placeholder or empty unchanged marker
+                    if isinstance(val, str) and ("****" in val or val == "__UNCHANGED__"):
+                        continue
+                if key == "routes" and section == "llm" and isinstance(val, dict):
+                    current["llm"]["routes"].update(val)
+                elif key in current[section]:
+                    current[section][key] = val
+
+        # Apply preset if requested explicitly without custom overrides
+        if "risk" in patch and isinstance(patch["risk"], dict):
+            req_preset = patch["risk"].get("preset")
+            if req_preset in RISK_PRESETS and len(patch["risk"]) == 1:
+                current["risk"] = dict(RISK_PRESETS[req_preset])
+
+        if "llm" in patch and isinstance(patch["llm"], dict):
+            req_profile = patch["llm"].get("profile")
+            if req_profile in LLM_PROFILES and "routes" not in patch["llm"]:
+                current["llm"]["routes"] = dict(LLM_PROFILES[req_profile])
+
+        self.settings = AppSettings.model_validate(current)
+        self._save(self.settings)
+        return self.settings
+
+
+config_manager = ConfigManager()

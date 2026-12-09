@@ -1,0 +1,566 @@
+"""Async SQLite persistence layer for positions, orders, AI committee logs, lessons, and equity."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import aiosqlite
+
+from backend.config import DB_FILE
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS account_state (
+    mode TEXT PRIMARY KEY,
+    wallet_balance REAL NOT NULL,
+    initial_balance REAL NOT NULL,
+    daily_start_equity REAL NOT NULL,
+    daily_start_date TEXT NOT NULL,
+    consecutive_losses INTEGER NOT NULL DEFAULT 0,
+    cooldown_until TEXT,
+    halted_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    mark_price REAL NOT NULL,
+    quantity REAL NOT NULL,
+    remaining_qty REAL NOT NULL,
+    notional_usdt REAL NOT NULL,
+    margin_usdt REAL NOT NULL,
+    leverage REAL NOT NULL,
+    stop_loss REAL NOT NULL,
+    initial_stop_loss REAL NOT NULL,
+    tp1_price REAL NOT NULL,
+    tp2_price REAL NOT NULL,
+    tp1_hit INTEGER NOT NULL DEFAULT 0,
+    breakeven_moved INTEGER NOT NULL DEFAULT 0,
+    realized_pnl REAL NOT NULL DEFAULT 0.0,
+    unrealized_pnl REAL NOT NULL DEFAULT 0.0,
+    fees_paid REAL NOT NULL DEFAULT 0.0,
+    funding_paid REAL NOT NULL DEFAULT 0.0,
+    risk_usdt REAL NOT NULL DEFAULT 0.0,
+    rr_ratio REAL NOT NULL DEFAULT 0.0,
+    decision_id INTEGER,
+    exchange_order_id TEXT,
+    exchange_sl_id TEXT,
+    exchange_tp_id TEXT,
+    close_reason TEXT,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS pending_orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    order_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    limit_price REAL NOT NULL,
+    quantity REAL NOT NULL,
+    notional_usdt REAL NOT NULL,
+    margin_usdt REAL NOT NULL,
+    leverage REAL NOT NULL,
+    stop_loss REAL NOT NULL,
+    tp1_price REAL NOT NULL,
+    tp2_price REAL NOT NULL,
+    risk_usdt REAL NOT NULL,
+    rr_ratio REAL NOT NULL,
+    decision_id INTEGER,
+    exchange_order_id TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS committee_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    trigger_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    candidate_symbols_json TEXT NOT NULL,
+    chosen_symbol TEXT,
+    market_regime TEXT,
+    selected_strategy TEXT,
+    action TEXT NOT NULL,
+    confidence INTEGER NOT NULL DEFAULT 0,
+    chart_paths_json TEXT NOT NULL,
+    technical_reports_json TEXT NOT NULL,
+    derivatives_reports_json TEXT NOT NULL,
+    news_report_json TEXT NOT NULL,
+    challenger_report_json TEXT NOT NULL,
+    chief_decision_json TEXT NOT NULL,
+    risk_passed INTEGER NOT NULL DEFAULT 0,
+    risk_audit_json TEXT NOT NULL,
+    execution_summary TEXT,
+    latency_ms INTEGER NOT NULL DEFAULT 0,
+    models_used_json TEXT NOT NULL,
+    token_usage_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trade_lessons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    position_id INTEGER,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    pnl_usdt REAL NOT NULL,
+    pnl_pct REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    close_reason TEXT NOT NULL,
+    lesson_summary TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS equity_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    wallet_balance REAL NOT NULL,
+    unrealized_pnl REAL NOT NULL,
+    equity REAL NOT NULL,
+    open_positions INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS radar_scans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    universe_size INTEGER NOT NULL,
+    btc_price REAL NOT NULL,
+    btc_change_24h REAL NOT NULL,
+    top_candidates_json TEXT NOT NULL,
+    all_scores_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS system_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    level TEXT NOT NULL,
+    category TEXT NOT NULL,
+    message TEXT NOT NULL,
+    meta_json TEXT
+);
+"""
+
+
+class Database:
+    """Async SQLite manager."""
+
+    def __init__(self, db_path: Path = DB_FILE) -> None:
+        self.db_path = db_path
+        self._initialized = False
+
+    async def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.executescript(SCHEMA_SQL)
+            await db.commit()
+        self._initialized = True
+
+    async def _connect(self) -> aiosqlite.Connection:
+        if not self._initialized:
+            await self.init()
+        conn = await aiosqlite.connect(self.db_path)
+        conn.row_factory = aiosqlite.Row
+        return conn
+
+    # ---- Account State ----
+    async def ensure_account(self, mode: str, initial_balance: float) -> dict[str, Any]:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        now = utc_now_iso()
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM account_state WHERE mode = ?", (mode,))
+            row = await cur.fetchone()
+            if row is None:
+                await conn.execute(
+                    """
+                    INSERT INTO account_state
+                    (mode, wallet_balance, initial_balance, daily_start_equity, daily_start_date, consecutive_losses, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 0, ?)
+                    """,
+                    (mode, initial_balance, initial_balance, initial_balance, today, now),
+                )
+                await conn.commit()
+                cur = await conn.execute("SELECT * FROM account_state WHERE mode = ?", (mode,))
+                row = await cur.fetchone()
+            return dict(row)
+        finally:
+            await conn.close()
+
+    async def update_account(self, mode: str, **fields: Any) -> dict[str, Any]:
+        if not fields:
+            return await self.ensure_account(mode, 10000.0)
+        fields["updated_at"] = utc_now_iso()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [mode]
+        conn = await self._connect()
+        try:
+            await conn.execute(f"UPDATE account_state SET {cols} WHERE mode = ?", vals)
+            await conn.commit()
+            cur = await conn.execute("SELECT * FROM account_state WHERE mode = ?", (mode,))
+            row = await cur.fetchone()
+            return dict(row)
+        finally:
+            await conn.close()
+
+    async def reset_paper_account(self, initial_balance: float) -> None:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        now = utc_now_iso()
+        conn = await self._connect()
+        try:
+            await conn.execute("DELETE FROM positions WHERE mode = 'paper'")
+            await conn.execute("DELETE FROM pending_orders WHERE mode = 'paper'")
+            await conn.execute("DELETE FROM equity_snapshots WHERE mode = 'paper'")
+            await conn.execute("DELETE FROM trade_lessons WHERE mode = 'paper'")
+            await conn.execute(
+                """
+                INSERT INTO account_state
+                (mode, wallet_balance, initial_balance, daily_start_equity, daily_start_date, consecutive_losses, cooldown_until, halted_reason, updated_at)
+                VALUES ('paper', ?, ?, ?, ?, 0, NULL, NULL, ?)
+                ON CONFLICT(mode) DO UPDATE SET
+                    wallet_balance = excluded.wallet_balance,
+                    initial_balance = excluded.initial_balance,
+                    daily_start_equity = excluded.daily_start_equity,
+                    daily_start_date = excluded.daily_start_date,
+                    consecutive_losses = 0,
+                    cooldown_until = NULL,
+                    halted_reason = NULL,
+                    updated_at = excluded.updated_at
+                """,
+                (initial_balance, initial_balance, initial_balance, today, now),
+            )
+            await conn.execute(
+                """
+                INSERT INTO equity_snapshots (mode, timestamp, wallet_balance, unrealized_pnl, equity, open_positions)
+                VALUES ('paper', ?, ?, 0.0, ?, 0)
+                """,
+                (now, initial_balance, initial_balance),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    # ---- Positions ----
+    async def create_position(self, data: dict[str, Any]) -> int:
+        cols = ", ".join(data.keys())
+        placeholders = ", ".join("?" for _ in data)
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                f"INSERT INTO positions ({cols}) VALUES ({placeholders})",
+                list(data.values()),
+            )
+            await conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def update_position(self, position_id: int, **fields: Any) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [position_id]
+        conn = await self._connect()
+        try:
+            await conn.execute(f"UPDATE positions SET {cols} WHERE id = ?", vals)
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def get_open_positions(self, mode: str) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM positions WHERE mode = ? AND status = 'OPEN' ORDER BY opened_at DESC",
+                (mode,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    async def get_position(self, position_id: int) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM positions WHERE id = ?", (position_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+        finally:
+            await conn.close()
+
+    async def get_closed_positions(self, mode: str, limit: int = 100) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM positions WHERE mode = ? AND status = 'CLOSED' ORDER BY closed_at DESC LIMIT ?",
+                (mode, limit),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    # ---- Pending Orders ----
+    async def create_pending_order(self, data: dict[str, Any]) -> int:
+        cols = ", ".join(data.keys())
+        placeholders = ", ".join("?" for _ in data)
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                f"INSERT INTO pending_orders ({cols}) VALUES ({placeholders})",
+                list(data.values()),
+            )
+            await conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def get_pending_orders(self, mode: str) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM pending_orders WHERE mode = ? AND status = 'PENDING' ORDER BY created_at DESC",
+                (mode,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    async def update_pending_order(self, order_id: int, **fields: Any) -> None:
+        fields["updated_at"] = utc_now_iso()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        vals = list(fields.values()) + [order_id]
+        conn = await self._connect()
+        try:
+            await conn.execute(f"UPDATE pending_orders SET {cols} WHERE id = ?", vals)
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    # ---- Committee Sessions ----
+    async def save_committee_session(self, data: dict[str, Any]) -> int:
+        payload = {
+            "mode": data["mode"],
+            "trigger_type": data["trigger_type"],
+            "created_at": data.get("created_at") or utc_now_iso(),
+            "candidate_symbols_json": json.dumps(data.get("candidate_symbols", []), ensure_ascii=False),
+            "chosen_symbol": data.get("chosen_symbol"),
+            "market_regime": data.get("market_regime"),
+            "selected_strategy": data.get("selected_strategy"),
+            "action": data.get("action", "HOLD"),
+            "confidence": int(data.get("confidence", 0)),
+            "chart_paths_json": json.dumps(data.get("chart_paths", {}), ensure_ascii=False),
+            "technical_reports_json": json.dumps(data.get("technical_reports", {}), ensure_ascii=False),
+            "derivatives_reports_json": json.dumps(data.get("derivatives_reports", {}), ensure_ascii=False),
+            "news_report_json": json.dumps(data.get("news_report", {}), ensure_ascii=False),
+            "challenger_report_json": json.dumps(data.get("challenger_report", {}), ensure_ascii=False),
+            "chief_decision_json": json.dumps(data.get("chief_decision", {}), ensure_ascii=False),
+            "risk_passed": 1 if data.get("risk_passed") else 0,
+            "risk_audit_json": json.dumps(data.get("risk_audit", {}), ensure_ascii=False),
+            "execution_summary": data.get("execution_summary", ""),
+            "latency_ms": int(data.get("latency_ms", 0)),
+            "models_used_json": json.dumps(data.get("models_used", {}), ensure_ascii=False),
+            "token_usage_json": json.dumps(data.get("token_usage", {}), ensure_ascii=False),
+        }
+        cols = ", ".join(payload.keys())
+        placeholders = ", ".join("?" for _ in payload)
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                f"INSERT INTO committee_sessions ({cols}) VALUES ({placeholders})",
+                list(payload.values()),
+            )
+            await conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def get_committee_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM committee_sessions ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+            rows = await cur.fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                for key in [
+                    "candidate_symbols",
+                    "chart_paths",
+                    "technical_reports",
+                    "derivatives_reports",
+                    "news_report",
+                    "challenger_report",
+                    "chief_decision",
+                    "risk_audit",
+                    "models_used",
+                    "token_usage",
+                ]:
+                    raw_val = d.pop(f"{key}_json", "{}")
+                    try:
+                        d[key] = json.loads(raw_val)
+                    except Exception:
+                        d[key] = {}
+                d["risk_passed"] = bool(d["risk_passed"])
+                out.append(d)
+            return out
+        finally:
+            await conn.close()
+
+    # ---- Trade Lessons ----
+    async def save_lesson(self, data: dict[str, Any]) -> int:
+        data.setdefault("created_at", utc_now_iso())
+        cols = ", ".join(data.keys())
+        placeholders = ", ".join("?" for _ in data)
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                f"INSERT INTO trade_lessons ({cols}) VALUES ({placeholders})",
+                list(data.values()),
+            )
+            await conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def get_recent_lessons(self, mode: str, limit: int = 12) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM trade_lessons WHERE mode = ? ORDER BY id DESC LIMIT ?",
+                (mode, limit),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    # ---- Equity Snapshots ----
+    async def add_equity_snapshot(
+        self, mode: str, wallet_balance: float, unrealized_pnl: float, equity: float, open_positions: int
+    ) -> None:
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                """
+                INSERT INTO equity_snapshots (mode, timestamp, wallet_balance, unrealized_pnl, equity, open_positions)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (mode, utc_now_iso(), wallet_balance, unrealized_pnl, equity, open_positions),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def get_equity_curve(self, mode: str, limit: int = 300) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM equity_snapshots WHERE mode = ? ORDER BY id DESC LIMIT ?
+                ) ORDER BY id ASC
+                """,
+                (mode, limit),
+            )
+            return [dict(r) for r in await cur.fetchall()]
+        finally:
+            await conn.close()
+
+    # ---- Radar Scans ----
+    async def save_radar_scan(
+        self,
+        universe_size: int,
+        btc_price: float,
+        btc_change_24h: float,
+        top_candidates: list[dict[str, Any]],
+        all_scores: list[dict[str, Any]],
+    ) -> int:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                """
+                INSERT INTO radar_scans (timestamp, universe_size, btc_price, btc_change_24h, top_candidates_json, all_scores_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    utc_now_iso(),
+                    universe_size,
+                    btc_price,
+                    btc_change_24h,
+                    json.dumps(top_candidates, ensure_ascii=False),
+                    json.dumps(all_scores, ensure_ascii=False),
+                ),
+            )
+            await conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def get_latest_radar_scan(self) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM radar_scans ORDER BY id DESC LIMIT 1")
+            row = await cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["top_candidates"] = json.loads(d.pop("top_candidates_json", "[]"))
+            d["all_scores"] = json.loads(d.pop("all_scores_json", "[]"))
+            return d
+        finally:
+            await conn.close()
+
+    # ---- System Events ----
+    async def log_event(self, level: str, category: str, message: str, meta: dict[str, Any] | None = None) -> None:
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                "INSERT INTO system_events (timestamp, level, category, message, meta_json) VALUES (?, ?, ?, ?, ?)",
+                (utc_now_iso(), level, category, message, json.dumps(meta or {}, ensure_ascii=False)),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def get_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM system_events ORDER BY id DESC LIMIT ?", (limit,))
+            rows = []
+            for r in await cur.fetchall():
+                d = dict(r)
+                try:
+                    d["meta"] = json.loads(d.pop("meta_json") or "{}")
+                except Exception:
+                    d["meta"] = {}
+                rows.append(d)
+            return rows
+        finally:
+            await conn.close()
+
+
+db = Database()

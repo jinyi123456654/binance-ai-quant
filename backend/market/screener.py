@@ -1,0 +1,269 @@
+"""Top-30 non-stablecoin market-cap dynamic universe & L1 quantitative radar screener."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+import httpx
+
+from backend.market.binance_data import BinanceMarketClient
+from backend.market.indicators import summarize_timeframe
+
+logger = logging.getLogger(__name__)
+
+STABLECOINS_AND_WRAPPED = {
+    "USDT", "USDC", "FDUSD", "USDE", "DAI", "TUSD", "USDD", "PYUSD", "FRAX",
+    "BUSD", "GUSD", "RLUSD", "USD1", "USDP", "EURC", "EURT", "CRVUSD", "LUSD",
+    "WBTC", "STETH", "WSTETH", "WETH", "WEETH", "CBETH", "RETH", "WBETH", "USDS",
+    "SUSDE", "SUSDS", "CBBTC", "JITOSOL", "BNSOL", "LEO", "FIGR_HELOC",
+}
+
+FALLBACK_TOP30: list[dict[str, Any]] = [
+    {"symbol": "BTCUSDT", "base": "BTC", "name": "Bitcoin", "rank": 1, "market_cap": 1_850_000_000_000, "fdv": 1_980_000_000_000},
+    {"symbol": "ETHUSDT", "base": "ETH", "name": "Ethereum", "rank": 2, "market_cap": 410_000_000_000, "fdv": 410_000_000_000},
+    {"symbol": "XRPUSDT", "base": "XRP", "name": "XRP", "rank": 3, "market_cap": 135_000_000_000, "fdv": 235_000_000_000},
+    {"symbol": "BNBUSDT", "base": "BNB", "name": "BNB", "rank": 4, "market_cap": 98_000_000_000, "fdv": 98_000_000_000},
+    {"symbol": "SOLUSDT", "base": "SOL", "name": "Solana", "rank": 5, "market_cap": 95_000_000_000, "fdv": 118_000_000_000},
+    {"symbol": "DOGEUSDT", "base": "DOGE", "name": "Dogecoin", "rank": 6, "market_cap": 52_000_000_000, "fdv": 52_000_000_000},
+    {"symbol": "ADAUSDT", "base": "ADA", "name": "Cardano", "rank": 7, "market_cap": 34_000_000_000, "fdv": 43_000_000_000},
+    {"symbol": "TRXUSDT", "base": "TRX", "name": "TRON", "rank": 8, "market_cap": 24_000_000_000, "fdv": 24_000_000_000},
+    {"symbol": "AVAXUSDT", "base": "AVAX", "name": "Avalanche", "rank": 9, "market_cap": 17_500_000_000, "fdv": 19_000_000_000},
+    {"symbol": "LINKUSDT", "base": "LINK", "name": "Chainlink", "rank": 10, "market_cap": 15_800_000_000, "fdv": 25_000_000_000},
+    {"symbol": "SUIUSDT", "base": "SUI", "name": "Sui", "rank": 11, "market_cap": 13_500_000_000, "fdv": 42_000_000_000},
+    {"symbol": "XLMUSDT", "base": "XLM", "name": "Stellar", "rank": 12, "market_cap": 12_800_000_000, "fdv": 21_000_000_000},
+    {"symbol": "TONUSDT", "base": "TON", "name": "Toncoin", "rank": 13, "market_cap": 12_200_000_000, "fdv": 24_000_000_000},
+    {"symbol": "HBARUSDT", "base": "HBAR", "name": "Hedera", "rank": 14, "market_cap": 11_500_000_000, "fdv": 15_000_000_000},
+    {"symbol": "DOTUSDT", "base": "DOT", "name": "Polkadot", "rank": 15, "market_cap": 10_800_000_000, "fdv": 10_800_000_000},
+    {"symbol": "BCHUSDT", "base": "BCH", "name": "Bitcoin Cash", "rank": 16, "market_cap": 9_600_000_000, "fdv": 10_200_000_000},
+    {"symbol": "LTCUSDT", "base": "LTC", "name": "Litecoin", "rank": 17, "market_cap": 8_900_000_000, "fdv": 9_800_000_000},
+    {"symbol": "UNIUSDT", "base": "UNI", "name": "Uniswap", "rank": 18, "market_cap": 8_200_000_000, "fdv": 13_500_000_000},
+    {"symbol": "NEARUSDT", "base": "NEAR", "name": "NEAR", "rank": 19, "market_cap": 6_900_000_000, "fdv": 7_400_000_000},
+    {"symbol": "APTUSDT", "base": "APT", "name": "Aptos", "rank": 20, "market_cap": 6_400_000_000, "fdv": 12_500_000_000},
+    {"symbol": "ICPUSDT", "base": "ICP", "name": "Internet Computer", "rank": 21, "market_cap": 5_800_000_000, "fdv": 6_200_000_000},
+    {"symbol": "AAVEUSDT", "base": "AAVE", "name": "Aave", "rank": 22, "market_cap": 5_400_000_000, "fdv": 5_700_000_000},
+    {"symbol": "ETCUSDT", "base": "ETC", "name": "Ethereum Classic", "rank": 23, "market_cap": 4_600_000_000, "fdv": 6_400_000_000},
+    {"symbol": "RENDERUSDT", "base": "RENDER", "name": "Render", "rank": 24, "market_cap": 4_200_000_000, "fdv": 4_400_000_000},
+    {"symbol": "TAOUSDT", "base": "TAO", "name": "Bittensor", "rank": 25, "market_cap": 4_000_000_000, "fdv": 10_500_000_000},
+    {"symbol": "FETUSDT", "base": "FET", "name": "ASI Alliance", "rank": 26, "market_cap": 3_700_000_000, "fdv": 4_000_000_000},
+    {"symbol": "ARBUSDT", "base": "ARB", "name": "Arbitrum", "rank": 27, "market_cap": 3_500_000_000, "fdv": 8_600_000_000},
+    {"symbol": "FILUSDT", "base": "FIL", "name": "Filecoin", "rank": 28, "market_cap": 3_300_000_000, "fdv": 11_000_000_000},
+    {"symbol": "ATOMUSDT", "base": "ATOM", "name": "Cosmos", "rank": 29, "market_cap": 3_100_000_000, "fdv": 3_100_000_000},
+    {"symbol": "INJUSDT", "base": "INJ", "name": "Injective", "rank": 30, "market_cap": 2_800_000_000, "fdv": 2_900_000_000},
+]
+
+
+class Top30Screener:
+    """Maintains dynamic Top-30 non-stablecoin market cap universe and runs L1 quantitative radar."""
+
+    def __init__(self, market: BinanceMarketClient) -> None:
+        self.market = market
+        self._universe_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+    async def get_top_n_universe(
+        self, top_n: int = 30, blacklist: list[str] | None = None, force_refresh: bool = False
+    ) -> list[dict[str, Any]]:
+        now = time.time()
+        blacklist_set = {s.upper() for s in (blacklist or [])}
+        cached_ts, cached_list = self._universe_cache
+        if not force_refresh and cached_list and (now - cached_ts) < 21600:  # 6 hours cache
+            return [c for c in cached_list if c["symbol"] not in blacklist_set][:top_n]
+
+        active_perps = await self.market.get_active_usdt_perpetuals()
+        universe: list[dict[str, Any]] = []
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                resp = await client.get(
+                    "https://api.coingecko.com/api/v3/coins/markets",
+                    params={
+                        "vs_currency": "usd",
+                        "order": "market_cap_desc",
+                        "per_page": 70,
+                        "page": 1,
+                        "sparkline": "false",
+                    },
+                )
+                if resp.status_code == 200:
+                    rank_idx = 0
+                    for coin in resp.json():
+                        base = str(coin.get("symbol", "")).upper().strip()
+                        if not base or base in STABLECOINS_AND_WRAPPED:
+                            continue
+                        sym = f"{base}USDT"
+                        if active_perps and sym not in active_perps:
+                            # Handle 1000-prefixed Binance perp tickers like 1000PEPEUSDT / 1000SHIBUSDT
+                            alt_sym = f"1000{base}USDT"
+                            if alt_sym in active_perps:
+                                sym = alt_sym
+                            else:
+                                continue
+                        rank_idx += 1
+                        mcap = float(coin.get("market_cap") or 0)
+                        fdv = float(coin.get("fully_diluted_valuation") or mcap or 0)
+                        circ_ratio = round(mcap / fdv, 3) if fdv > 0 else 1.0
+                        universe.append(
+                            {
+                                "symbol": sym,
+                                "base": base,
+                                "name": coin.get("name", base),
+                                "rank": rank_idx,
+                                "market_cap": mcap,
+                                "fdv": fdv,
+                                "circulating_ratio": circ_ratio,
+                            }
+                        )
+                        if len(universe) >= 45:
+                            break
+        except Exception as exc:
+            logger.warning("CoinGecko Top-30 fetch failed, falling back to curated list: %s", exc)
+
+        if len(universe) < 10:
+            universe = []
+            for item in FALLBACK_TOP30:
+                entry = dict(item)
+                mcap = entry["market_cap"]
+                fdv = entry["fdv"]
+                entry["circulating_ratio"] = round(mcap / fdv, 3) if fdv > 0 else 1.0
+                if not active_perps or entry["symbol"] in active_perps:
+                    universe.append(entry)
+
+        self._universe_cache = (now, universe)
+        return [c for c in universe if c["symbol"] not in blacklist_set][:top_n]
+
+    async def run_radar_scan(
+        self,
+        top_n: int = 30,
+        top_k: int = 4,
+        blacklist: list[str] | None = None,
+        news_mentions: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        """L1 quantitative radar scan across Top-30 universe to pick highest-opportunity Top-K coins."""
+        universe = await self.get_top_n_universe(top_n=top_n, blacklist=blacklist)
+        tickers = await self.market.get_24h_tickers()
+        news_mentions = news_mentions or {}
+
+        btc_ticker = tickers.get("BTCUSDT", {"price": 0.0, "change_pct": 0.0})
+        btc_price = float(btc_ticker.get("price", 0.0))
+        btc_chg = float(btc_ticker.get("change_pct", 0.0))
+
+        sem = asyncio.Semaphore(6)
+
+        async def score_coin(coin: dict[str, Any]) -> dict[str, Any]:
+            sym = coin["symbol"]
+            async with sem:
+                df_1h = await self.market.get_klines(sym, interval="1h", limit=80)
+                t = tickers.get(sym, {})
+                price = float(t.get("price") or (df_1h["Close"].iloc[-1] if not df_1h.empty else 0.0))
+                chg = float(t.get("change_pct") or 0.0)
+                qvol = float(t.get("quote_volume") or 0.0)
+                if not t and len(df_1h) >= 24:
+                    p24 = float(df_1h["Close"].iloc[-24])
+                    chg = round((price - p24) / p24 * 100.0, 2) if p24 > 0 else 0.0
+                    qvol = float(df_1h["quote_volume"].tail(24).sum())
+
+                summary = summarize_timeframe(df_1h, "1h")
+                score = 30.0
+                signals: list[str] = []
+
+                # 1. Proximity to Support or Resistance (ideal wave entry zones)
+                d_sup = abs(summary["dist_to_support_pct"])
+                d_res = abs(summary["dist_to_resistance_pct"])
+                if d_sup <= 1.25:
+                    score += 22.0
+                    signals.append(f"贴近强支撑({d_sup:.1f}%)")
+                elif d_res <= 1.25:
+                    score += 22.0
+                    signals.append(f"贴近强压力({d_res:.1f}%)")
+                elif min(d_sup, d_res) <= 2.2:
+                    score += 10.0
+
+                # 2. Volume expansion
+                vr = summary["vol_ratio"]
+                if vr >= 2.0:
+                    score += 18.0
+                    signals.append(f"放量{vr:.1f}x")
+                elif vr >= 1.4:
+                    score += 10.0
+                    signals.append(f"温和放量{vr:.1f}x")
+
+                # 3. Trend strength / breakout / squeeze
+                adx = summary["adx14"]
+                if adx >= 28:
+                    score += 12.0
+                    signals.append(f"强趋势ADX={adx:.0f}")
+                if summary["bb_width_pct"] > 0 and summary["bb_width_pct"] < 3.5:
+                    score += 10.0
+                    signals.append("布林极度收口变盘")
+
+                # 4. RSI extreme or momentum inflection
+                rsi = summary["rsi14"]
+                if rsi <= 32:
+                    score += 14.0
+                    signals.append(f"RSI超卖({rsi:.0f})")
+                elif rsi >= 68:
+                    score += 14.0
+                    signals.append(f"RSI超买({rsi:.0f})")
+
+                # 5. Candlestick pattern bonus
+                if summary["patterns"]:
+                    score += 14.0
+                    signals.extend(summary["patterns"][:2])
+
+                # 6. Relative strength / divergence vs BTC
+                rel = chg - btc_chg
+                if abs(rel) >= 3.5:
+                    score += 9.0
+                    signals.append(f"相对BTC{rel:+.1f}%")
+
+                # 7. News mention boost
+                mentions = news_mentions.get(coin["base"], 0)
+                if mentions > 0:
+                    score += min(14.0, mentions * 7.0)
+                    signals.append(f"新闻热点({mentions}条)")
+
+                turnover = (qvol / coin["market_cap"] * 100.0) if coin["market_cap"] > 0 else 0.0
+                final_score = round(min(100.0, score), 1)
+
+                return {
+                    "symbol": sym,
+                    "base": coin["base"],
+                    "name": coin["name"],
+                    "rank": coin["rank"],
+                    "price": price,
+                    "change_24h_pct": round(chg, 2),
+                    "quote_volume_24h": round(qvol, 2),
+                    "market_cap": coin["market_cap"],
+                    "fdv": coin["fdv"],
+                    "circulating_ratio": coin["circulating_ratio"],
+                    "turnover_24h_pct": round(turnover, 2),
+                    "rsi14": rsi,
+                    "adx14": adx,
+                    "vol_ratio": vr,
+                    "ema_alignment": summary["ema_alignment"],
+                    "nearest_support": summary["nearest_support"],
+                    "nearest_resistance": summary["nearest_resistance"],
+                    "score": final_score,
+                    "signals": signals or ["常规震荡观察"],
+                }
+
+        results = await asyncio.gather(*(score_coin(c) for c in universe))
+        results.sort(key=lambda x: x["score"], reverse=True)
+
+        if btc_price == 0.0:
+            btc_item = next((r for r in results if r["symbol"] == "BTCUSDT"), None)
+            if btc_item:
+                btc_price = btc_item["price"]
+                btc_chg = btc_item["change_24h_pct"]
+
+        top_candidates = results[:top_k]
+        return {
+            "universe_size": len(results),
+            "data_source": self.market.last_source,
+            "btc_price": btc_price,
+            "btc_change_24h": btc_chg,
+            "top_candidates": top_candidates,
+            "all_scores": results,
+        }

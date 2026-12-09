@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Binance AI Quant — 多智能体永续合约量化控制台</title>
+  <meta name="description" content="币安 USDT 永续合约多智能体 AI 波段量化交易系统：Gemini 多模态 K 线看图、市值前 30 雷达初筛、铁血风控与全自动模拟/实盘控制台。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AQ</div>
+        <div class="brand-text">
+          <div class="brand-title">Binance AI Quant</div>
+          <div class="brand-sub">多智能体合约控制台</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu" aria-label="主导航">
+        <button class="nav-item active" data-tab="overview" id="nav-overview">
+          <span class="nav-icon">◈</span>
+          <span>总览看板</span>
+        </button>
+        <button class="nav-item" data-tab="positions" id="nav-positions">
+          <span class="nav-icon">⇄</span>
+          <span>持仓与挂单</span>
+          <span class="nav-count" id="nav-pos-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="committee" id="nav-committee">
+          <span class="nav-icon">◎</span>
+          <span>AI 投委会直播室</span>
+        </button>
+        <button class="nav-item" data-tab="risk" id="nav-risk">
+          <span class="nav-icon">⛨</span>
+          <span>风控与策略中心</span>
+        </button>
+        <button class="nav-item" data-tab="settings" id="nav-settings">
+          <span class="nav-icon">⚙</span>
+          <span>模型与系统设置</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span class="status-label">数据源</span>
+          <span class="mono status-val" id="sidebar-datasource">--</span>
+        </div>
+        <div class="status-row">
+          <span class="status-label">当前大脑</span>
+          <span class="mono status-val" id="sidebar-profile">Gemini 视觉</span>
+        </div>
+        <div class="status-row">
+          <span class="status-label">风控档位</span>
+          <span class="mono status-val accent-gold" id="sidebar-risk-preset">进取档 10x</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <!-- Top Control Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="切换菜单">☰</button>
+          <h1 class="page-title" id="page-title">总览看板</h1>
+          <span class="mode-badge mode-paper" id="mode-badge">模拟盘 PAPER</span>
+          <span class="halt-badge hidden" id="halt-badge">风控熔断中</span>
+        </div>
+
+        <div class="topbar-right">
+          <div class="quick-equity">
+            <span class="qe-label">总权益</span>
+            <span class="qe-value mono" id="top-equity">$10,000.00</span>
+            <span class="qe-delta mono" id="top-daily-pnl">+0.00%</span>
+          </div>
+          <button class="btn btn-secondary" id="btn-toggle-pause">暂停自动开单</button>
+          <button class="btn btn-danger" id="btn-emergency-close">紧急全平</button>
+        </div>
+      </header>
+
+      <!-- Global Notice Toast -->
+      <div class="toast hidden" id="toast"></div>
+
+      <!-- TAB 1: OVERVIEW -->
+      <main class="content">
+        <section class="tab-panel active" id="tab-overview">
+          <!-- KPI Metrics Strip -->
+          <div class="kpi-grid">
+            <article class="metric-card">
+              <div class="metric-label">账户净值 (Equity)</div>
+              <div class="metric-val mono" id="kpi-equity">$10,000.00</div>
+              <div class="metric-sub mono" id="kpi-total-pnl">累计收益 +$0.00 (+0.00%)</div>
+            </article>
+            <article class="metric-card">
+              <div class="metric-label">今日盈亏 (UTC)</div>
+              <div class="metric-val mono" id="kpi-daily-pnl">+$0.00</div>
+              <div class="metric-sub mono" id="kpi-unrealized">当前浮盈 $0.00 · 可用 $10,000.00</div>
+            </article>
+            <article class="metric-card">
+              <div class="metric-label">历史胜率 / 盈亏比</div>
+              <div class="metric-val mono" id="kpi-winrate">0.0%</div>
+              <div class="metric-sub mono" id="kpi-rr">0 笔已平仓 · 实际盈亏比 0.00:1</div>
+            </article>
+            <article class="metric-card">
+              <div class="metric-label">最大回撤 / 累计手续费</div>
+              <div class="metric-val mono" id="kpi-drawdown">0.00%</div>
+              <div class="metric-sub mono" id="kpi-fees">手续费消耗 $0.00 · 盈利因子 0.00</div>
+            </article>
+          </div>
+
+          <!-- Quick Action Strip -->
+          <div class="action-bar">
+            <div class="action-bar-info">
+              <span class="btc-ticker mono" id="btc-benchmark">BTC --</span>
+              <span class="divider-dot">·</span>
+              <span class="muted" id="radar-updated">尚未扫描前 30 币种雷达</span>
+            </div>
+            <div class="action-bar-btns">
+              <button class="btn btn-secondary" id="btn-run-radar">立即扫描前 30 雷达</button>
+              <button class="btn btn-secondary" id="btn-run-demo">免 Key 演示演练 (看图+模拟开单)</button>
+              <button class="btn btn-primary" id="btn-run-committee">立即召集 Gemini 投委会</button>
+            </div>
+          </div>
+
+          <!-- Equity Curve + Strategy Breakdown -->
+          <div class="two-col-main">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>净值曲线 (Equity Curve)</h2>
+                <span class="panel-meta mono" id="curve-meta">模拟盘实时跟踪</span>
+              </div>
+              <div class="chart-box">
+                <canvas id="equity-canvas" height="240"></canvas>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2>各策略盈亏归因</h2>
+                <span class="panel-meta">大总管自动切换统计</span>
+              </div>
+              <div class="strategy-list" id="strategy-stats">
+                <div class="empty-state">平仓记录产生后，这里将按策略（趋势回踩 / 突破跟随 / 支撑阻力反转）自动汇总胜率与净利。</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Top-30 Radar Table + System Activity -->
+          <div class="two-col-main">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>市值前 30 量化雷达（剔除稳定币）</h2>
+                <span class="panel-meta" id="radar-count">Top 30 实时筛选</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>排名/币种</th>
+                      <th>最新价</th>
+                      <th>24H涨跌</th>
+                      <th>RSI / ADX</th>
+                      <th>近期支撑 / 压力</th>
+                      <th>雷达评分</th>
+                      <th>触发信号</th>
+                    </tr>
+                  </thead>
+                  <tbody id="radar-tbody">
+                    <tr><td colspan="7" class="empty-cell">点击上方「立即扫描前 30 雷达」拉取最新行情与评分</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2>系统运行日志</h2>
+                <span class="panel-meta">24/7 自动审计</span>
+              </div>
+              <div class="event-feed" id="event-feed">
+                <div class="empty-state">暂无事件</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: POSITIONS & ORDERS -->
+        <section class="tab-panel" id="tab-positions">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>当前活跃持仓</h2>
+              <div class="panel-actions">
+                <button class="btn btn-secondary btn-sm" id="btn-reset-paper">重置模拟资金</button>
+              </div>
+            </div>
+            <div class="positions-grid" id="open-positions-list">
+              <div class="empty-state">当前空仓。系统每小时自动巡检前 30 币种，或在触发异动时提前唤醒 AI 投委会。</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>挂单中的限价委托 (等待回踩/反抽成交)</h2>
+              <span class="panel-meta">超时自动撤单保护</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>币种 / 方向</th>
+                    <th>策略</th>
+                    <th>挂单价</th>
+                    <th>止损 / TP1 / TP2</th>
+                    <th>杠杆 / 名义价值</th>
+                    <th>过期时间 (UTC)</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="pending-orders-tbody">
+                  <tr><td colspan="7" class="empty-cell">当前无限价挂单</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="two-col-equal">
+            <div class="panel">
+              <div class="panel-header">
+                <h2>已平仓历史交易</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>币种</th>
+                      <th>策略</th>
+                      <th>入场 → 出场</th>
+                      <th>净盈亏</th>
+                      <th>平仓原因</th>
+                    </tr>
+                  </thead>
+                  <tbody id="closed-trades-tbody">
+                    <tr><td colspan="5" class="empty-cell">暂无已平仓历史</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2>AI 自动复盘经验记忆库</h2>
+                <span class="panel-meta">每次会诊自动喂给大总管</span>
+              </div>
+              <div class="lessons-list" id="lessons-list">
+                <div class="empty-state">每笔交易结束后，系统会自动沉淀盈亏原因供大总管学习避坑。</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: AI COMMITTEE LIVE ROOM -->
+        <section class="tab-panel" id="tab-committee">
+          <div class="committee-toolbar">
+            <div>
+              <h2>AI 投委会决策直播室</h2>
+              <p class="muted">透明回放每一轮会诊：Gemini 看到的 4H+1H K 线原图、5 位智能体辩论记录与硬代码风控逐项安检结果。</p>
+            </div>
+            <div class="action-bar-btns">
+              <button class="btn btn-secondary" id="btn-committee-demo">运行免 Key 演示演练</button>
+              <button class="btn btn-primary" id="btn-committee-live">召集真实 Gemini 投委会</button>
+            </div>
+          </div>
+
+          <div class="committee-layout">
+            <aside class="session-sidebar panel">
+              <div class="panel-header">
+                <h3>历史会诊记录</h3>
+              </div>
+              <div class="session-list" id="session-list">
+                <div class="empty-state">暂无会诊记录，点击右上角按钮立即演练一次！</div>
+              </div>
+            </aside>
+
+            <div class="session-detail" id="session-detail">
+              <div class="panel empty-state">选择左侧任意一次会诊记录，或点击「运行免 Key 演示演练」查看 Gemini 看图与 5 智能体完整辩论。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: RISK & STRATEGY CENTER -->
+        <section class="tab-panel" id="tab-risk">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2>铁血风控红线（纯代码写死，AI 无法绕过）</h2>
+                <p class="muted">系统始终采用「以损定仓」：高杠杆只用于窄止损高盈亏比点位，单笔打止损绝不超过设定风险比例。</p>
+              </div>
+              <button class="btn btn-secondary hidden" id="btn-clear-halt">人工解除熔断/冷静期</button>
+            </div>
+
+            <div class="preset-cards">
+              <button class="preset-card" data-preset="conservative" id="preset-conservative">
+                <div class="preset-title">稳健档</div>
+                <div class="preset-specs mono">单笔风险 1.5% · 最高 3x · 最多 3 仓 · 日熔断 4%</div>
+                <div class="preset-desc">适合初期实盘小资金磨合，波动极平稳。</div>
+              </button>
+              <button class="preset-card" data-preset="aggressive" id="preset-aggressive">
+                <div class="preset-title">进取档（为你默认开启）</div>
+                <div class="preset-specs mono">单笔风险 3.0% · 最高 10x · 最多 5 仓 · 日熔断 8%</div>
+                <div class="preset-desc">资金利用率高，依托以损定仓与 TP1 自动移保本损严控爆仓。</div>
+              </button>
+              <button class="preset-card" data-preset="extreme" id="preset-extreme">
+                <div class="preset-title">极速激进档</div>
+                <div class="preset-specs mono">单笔风险 5.0% · 最高 15x · 最多 6 仓 · 日熔断 12%</div>
+                <div class="preset-desc">高波动博弈，强烈建议仅用于模拟盘压力测试。</div>
+              </button>
+            </div>
+
+            <form class="form-grid" id="risk-form">
+              <div class="field">
+                <label for="risk_per_trade_pct">单笔最大亏损占本金 (%)</label>
+                <input type="number" step="0.1" min="0.2" max="10" id="risk_per_trade_pct" />
+              </div>
+              <div class="field">
+                <label for="max_leverage">最大杠杆上限 (x)</label>
+                <input type="number" step="1" min="1" max="20" id="max_leverage" />
+              </div>
+              <div class="field">
+                <label for="max_open_positions">最大同时持仓币种数</label>
+                <input type="number" step="1" min="1" max="10" id="max_open_positions" />
+              </div>
+              <div class="field">
+                <label for="max_same_dir_risk_pct">同方向最大总风险敞口 (%)</label>
+                <input type="number" step="0.5" min="1" max="25" id="max_same_dir_risk_pct" />
+              </div>
+              <div class="field">
+                <label for="daily_loss_limit_pct">单日亏损熔断停机线 (%)</label>
+                <input type="number" step="0.5" min="1" max="25" id="daily_loss_limit_pct" />
+              </div>
+              <div class="field">
+                <label for="max_consecutive_losses">连亏触发冷静期次数</label>
+                <input type="number" step="1" min="1" max="15" id="max_consecutive_losses" />
+              </div>
+              <div class="field">
+                <label for="min_rr_ratio">最低盈亏比硬门槛 (例如 1.5)</label>
+                <input type="number" step="0.1" min="1.0" max="5.0" id="min_rr_ratio" />
+              </div>
+              <div class="field">
+                <label for="tp1_close_ratio">TP1 到达自动止盈比例 (0.1~0.9)</label>
+                <input type="number" step="0.1" min="0.1" max="0.9" id="tp1_close_ratio" />
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="auto_breakeven_after_tp1" /> TP1 止盈后自动将剩余仓位止损移至保本位</label>
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="macro_blackout_enabled" /> 开启美国重大宏观数据发布窗口自动禁开新仓</label>
+              </div>
+              <div class="form-footer">
+                <button type="submit" class="btn btn-primary">保存风控红线配置</button>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- TAB 5: MODELS & SETTINGS -->
+        <section class="tab-panel" id="tab-settings">
+          <div class="two-col-equal">
+            <!-- LLM & Vision Config -->
+            <div class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2>第一步：大模型与 K 线视觉配置</h2>
+                  <p class="muted">首期只需填写一个 Google Gemini API Key 即可跑通全部 5 智能体看图决策；后期可随时接入 DeepSeek。</p>
+                </div>
+              </div>
+              <form class="stack-form" id="llm-form">
+                <div class="field">
+                  <label for="llm_profile">一键模型方案</label>
+                  <select id="llm_profile">
+                    <option value="gemini_only">首期推荐：纯 Gemini 多模态方案 (1个 Key 搞定全员)</option>
+                    <option value="gemini_deepseek_hybrid">后期升级：Gemini 看图 + DeepSeek 深度推理混搭</option>
+                    <option value="openrouter_all">聚合方案：OpenRouter 单 Key 统管所有模型</option>
+                    <option value="custom">自定义各智能体模型</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="gemini_api_key">Google Gemini API Key <span class="badge-inline" id="badge-gemini-key">未配置</span></label>
+                  <input type="password" id="gemini_api_key" placeholder="AIzaSy... (在 Google AI Studio 免费申请/充值)" autocomplete="off" />
+                </div>
+                <div class="field checkbox-field">
+                  <label><input type="checkbox" id="vision_enabled" /> 开启双周期 K 线图视觉识别（将 4H+1H 渲染图直接发给 Gemini 看图）</label>
+                </div>
+
+                <div class="section-divider">后期扩展（跑通后再按需填写）</div>
+                <div class="field">
+                  <label for="deepseek_api_key">DeepSeek API Key (预留热插拔) <span class="badge-inline" id="badge-deepseek-key">未配置</span></label>
+                  <input type="password" id="deepseek_api_key" placeholder="sk-... (后期接入 DeepSeek-V3 / Reasoner)" autocomplete="off" />
+                </div>
+                <div class="field">
+                  <label for="openrouter_api_key">OpenRouter API Key (可选聚合) <span class="badge-inline" id="badge-openrouter-key">未配置</span></label>
+                  <input type="password" id="openrouter_api_key" placeholder="sk-or-..." autocomplete="off" />
+                </div>
+
+                <div class="section-divider">5 智能体独立模型路由</div>
+                <div class="routes-grid" id="agent-routes-grid"></div>
+
+                <div class="form-footer">
+                  <button type="submit" class="btn btn-primary">保存模型配置</button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Trading Mode & Notifications -->
+            <div class="stack-col">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2>运行模式与币安接口</h2>
+                </div>
+                <form class="stack-form" id="trading-form">
+                  <div class="field">
+                    <label for="trading_mode">当前交易模式</label>
+                    <select id="trading_mode">
+                      <option value="paper">模拟盘 Paper Trading（接真实行情、零风险、强烈推荐先跑 2~4 周）</option>
+                      <option value="testnet">币安官方合约测试网 Testnet（真实 API 联调、虚拟资金）</option>
+                      <option value="live">实盘 Live Trading（真实资金，需二次确认）</option>
+                    </select>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="top_n_market_cap">监控市值前 N 币种</label>
+                      <input type="number" id="top_n_market_cap" min="5" max="50" />
+                    </div>
+                    <div class="field">
+                      <label for="radar_top_k">每次精研 Top K 候选</label>
+                      <input type="number" id="radar_top_k" min="1" max="8" />
+                    </div>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="committee_interval_minutes">定时会诊周期 (分钟)</label>
+                      <input type="number" id="committee_interval_minutes" min="15" max="240" />
+                    </div>
+                    <div class="field">
+                      <label for="limit_order_expiry_hours">限价单超时撤单 (小时)</label>
+                      <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="binance_testnet_key">Binance Testnet API Key (阶段二联调用)</label>
+                    <input type="password" id="binance_testnet_key" placeholder="可选，仅测试网需要" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label for="binance_testnet_secret">Binance Testnet Secret</label>
+                    <input type="password" id="binance_testnet_secret" placeholder="可选，仅测试网需要" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label for="binance_api_key">Binance Live API Key (严禁开启提现权限)</label>
+                    <input type="password" id="binance_api_key" placeholder="仅实盘需要，务必绑定服务器 IP 白名单" autocomplete="off" />
+                  </div>
+                  <div class="field">
+                    <label for="binance_api_secret">Binance Live Secret</label>
+                    <input type="password" id="binance_api_secret" placeholder="仅实盘需要" autocomplete="off" />
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="live_confirmed" /> 我已了解期货杠杆风险，允许切换到实盘（模拟盘无需勾选）</label>
+                  </div>
+                  <div class="form-footer">
+                    <button type="submit" class="btn btn-primary">保存交易设置</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <h2>飞书 + 微信手机通知</h2>
+                  <button class="btn btn-secondary btn-sm" id="btn-test-notify">发送测试消息</button>
+                </div>
+                <form class="stack-form" id="notify-form">
+                  <div class="field">
+                    <label for="feishu_webhook_url">飞书群自定义机器人 Webhook URL（推荐，彩色卡片）</label>
+                    <input type="text" id="feishu_webhook_url" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                  </div>
+                  <div class="field">
+                    <label for="feishu_secret">飞书签名密钥 (可选)</label>
+                    <input type="password" id="feishu_secret" placeholder="如开启签名校验则填写" />
+                  </div>
+                  <div class="field">
+                    <label for="pushplus_token">微信推送 PushPlus Token（合规推个人微信，不封号）</label>
+                    <input type="password" id="pushplus_token" placeholder="在 pushplus.plus 扫码获取 Token" />
+                  </div>
+                  <div class="field">
+                    <label for="wecom_webhook_url">企业微信群机器人 Webhook URL (可选)</label>
+                    <input type="text" id="wecom_webhook_url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." />
+                  </div>
+                  <div class="form-footer">
+                    <button type="submit" class="btn btn-primary">保存通知设置</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Chart Lightbox Modal -->
+  <div class="modal hidden" id="chart-modal">
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-box">
+      <button class="modal-close" id="modal-close" aria-label="关闭大图">✕</button>
+      <img id="modal-img" src="" alt="K线视觉分析大图" />
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

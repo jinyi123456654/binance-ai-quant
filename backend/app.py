@@ -1,0 +1,245 @@
+"""FastAPI application serving the Web Dashboard, K-line chart snapshots, and Trading Engine API."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from backend.agents.llm_client import LLMCallError
+from backend.config import BASE_DIR, CHARTS_DIR, LLM_PROFILES, RISK_PRESETS, config_manager
+from backend.database import db
+from backend.trading.engine import engine
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await engine.start()
+    yield
+    await engine.stop()
+
+
+app = FastAPI(
+    title="Binance AI Quant — 多智能体永续合约量化交易系统",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+CHARTS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/charts", StaticFiles(directory=str(CHARTS_DIR)), name="charts")
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+class CommitteeRunRequest(BaseModel):
+    demo_mode: bool = False
+
+
+class PauseRequest(BaseModel):
+    paused: bool
+
+
+class ResetPaperRequest(BaseModel):
+    initial_balance: float = 10000.0
+
+
+@app.get("/")
+async def index():
+    index_file = FRONTEND_DIR / "index.html"
+    if not index_file.exists():
+        return {"status": "ok", "message": "Binance AI Quant API running"}
+    return FileResponse(str(index_file))
+
+
+@app.get("/api/health")
+async def health():
+    return {"status": "ok", "mode": config_manager.settings.trading.mode, "paused": config_manager.settings.trading.paused}
+
+
+@app.get("/api/dashboard")
+async def get_dashboard() -> dict[str, Any]:
+    mode = config_manager.settings.trading.mode
+    account = await engine.get_account_summary()
+    performance = await engine.get_performance_metrics()
+    open_positions = await db.get_open_positions(mode)
+    pending_orders = await db.get_pending_orders(mode)
+    equity_curve = await db.get_equity_curve(mode, limit=240)
+    latest_radar = await db.get_latest_radar_scan()
+    events = await db.get_events(limit=30)
+    sessions = await db.get_committee_sessions(limit=5)
+    return {
+        "account": account,
+        "performance": performance,
+        "open_positions": open_positions,
+        "pending_orders": pending_orders,
+        "equity_curve": equity_curve,
+        "latest_radar": latest_radar,
+        "events": events,
+        "recent_sessions": sessions,
+        "settings": config_manager.get_public_dict(),
+        "risk_presets": RISK_PRESETS,
+        "llm_profiles": LLM_PROFILES,
+        "data_source": engine.market.last_source,
+    }
+
+
+@app.get("/api/sessions")
+async def get_sessions(limit: int = 30) -> dict[str, Any]:
+    return {"sessions": await db.get_committee_sessions(limit=min(limit, 100))}
+
+
+@app.get("/api/trades/history")
+async def get_trade_history(limit: int = 100) -> dict[str, Any]:
+    mode = config_manager.settings.trading.mode
+    return {
+        "closed_positions": await db.get_closed_positions(mode, limit=min(limit, 200)),
+        "lessons": await db.get_recent_lessons(mode, limit=30),
+    }
+
+
+@app.get("/api/settings")
+async def get_settings() -> dict[str, Any]:
+    return {
+        "settings": config_manager.get_public_dict(),
+        "risk_presets": RISK_PRESETS,
+        "llm_profiles": LLM_PROFILES,
+    }
+
+
+@app.post("/api/settings")
+async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    try:
+        config_manager.update(patch)
+        await db.log_event("INFO", "CONFIG", "用户通过网页后台更新了系统配置")
+        return {"ok": True, "settings": config_manager.get_public_dict()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"配置更新失败: {exc}") from exc
+
+
+@app.post("/api/actions/radar")
+async def trigger_radar() -> dict[str, Any]:
+    scan = await engine.run_radar_scan()
+    return {"ok": True, "scan": scan}
+
+
+@app.post("/api/actions/committee")
+async def trigger_committee(req: CommitteeRunRequest) -> dict[str, Any]:
+    try:
+        result = await engine.run_committee_cycle(
+            trigger_type="manual_demo" if req.demo_mode else "manual",
+            demo_mode=req.demo_mode,
+        )
+        return {"ok": True, "result": result}
+    except LLMCallError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Manual committee trigger failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"会诊执行失败: {exc}") from exc
+
+
+@app.post("/api/actions/pause")
+async def toggle_pause(req: PauseRequest) -> dict[str, Any]:
+    config_manager.update({"trading": {"paused": req.paused}})
+    await db.log_event("WARN" if req.paused else "INFO", "CONTROL", "交易系统已暂停自动开单" if req.paused else "交易系统已恢复自动运行")
+    return {"ok": True, "paused": config_manager.settings.trading.paused}
+
+
+@app.post("/api/actions/clear-halt")
+async def clear_halt() -> dict[str, Any]:
+    mode = config_manager.settings.trading.mode
+    await db.update_account(mode, halted_reason=None, cooldown_until=None, consecutive_losses=0)
+    await db.log_event("INFO", "RISK", f"已人工解除 {mode.upper()} 账户风控熔断与连亏冷静期")
+    return {"ok": True}
+
+
+@app.post("/api/actions/close-position/{position_id}")
+async def close_single_position(position_id: int) -> dict[str, Any]:
+    settings = config_manager.settings
+    pos = await db.get_position(position_id)
+    if not pos or pos["status"] != "OPEN":
+        raise HTTPException(status_code=404, detail="持仓不存在或已平仓")
+    if pos["mode"] == "paper":
+        prices = await engine.market.get_mark_prices([pos["symbol"]])
+        px = prices.get(pos["symbol"]) or float(pos["mark_price"])
+        res = await engine.paper_broker.close_position(settings, position_id, px, reason="网页后台手动平仓")
+    else:
+        res = await engine.binance_broker.execute_order(
+            settings, pos["mode"], {"action": "CLOSE_POSITION", "symbol": pos["symbol"]}
+        )
+    await db.log_event("INFO", "MANUAL", res.get("summary", "手动平仓完成"))
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/actions/cancel-order/{order_id}")
+async def cancel_single_order(order_id: int) -> dict[str, Any]:
+    res = await engine.paper_broker.cancel_pending_order(order_id)
+    await db.log_event("INFO", "MANUAL", f"已撤销限价挂单 #{order_id}")
+    return {"ok": True, "result": res}
+
+
+@app.post("/api/actions/emergency-close-all")
+async def emergency_close_all() -> dict[str, Any]:
+    settings = config_manager.settings
+    config_manager.update({"trading": {"paused": True}})
+    mode = settings.trading.mode
+    if mode == "paper":
+        open_pos = await db.get_open_positions("paper")
+        prices = await engine.market.get_mark_prices([p["symbol"] for p in open_pos]) if open_pos else {}
+        results = await engine.paper_broker.emergency_close_all(settings, prices)
+    else:
+        results = await engine.binance_broker.emergency_close_all(settings, mode)
+    await db.log_event("WARN", "EMERGENCY", f"用户触发一键紧急全平并暂停交易（处理 {len(results)} 笔）")
+    await engine.notify.send_alert(
+        settings.notify,
+        "紧急全平执行完成",
+        [f"模式: `{mode.upper()}`", f"已处理持仓/挂单: `{len(results)} 笔`", "自动交易已切换为暂停状态。"],
+        color="red",
+    )
+    return {"ok": True, "closed": results}
+
+
+@app.post("/api/actions/reset-paper")
+async def reset_paper(req: ResetPaperRequest) -> dict[str, Any]:
+    if req.initial_balance < 100:
+        raise HTTPException(status_code=400, detail="初始模拟资金不得低于 100 USDT")
+    config_manager.update({"trading": {"initial_paper_balance": req.initial_balance}})
+    await db.reset_paper_account(req.initial_balance)
+    await db.log_event("INFO", "PAPER", f"模拟盘账户已重置，初始资金 ${req.initial_balance:,.2f}")
+    return {"ok": True}
+
+
+@app.post("/api/actions/test-notify")
+async def test_notify() -> dict[str, Any]:
+    res = await engine.notify.send_alert(
+        config_manager.settings.notify,
+        "通知通道联调成功",
+        [
+            "你的 **Binance AI Quant** 量化交易系统通知已连通！",
+            f"当前运行模式: `{config_manager.settings.trading.mode.upper()}`",
+            f"当前风控档位: `{config_manager.settings.risk.preset}`（单笔风险 {config_manager.settings.risk.risk_per_trade_pct}% / 最高 {config_manager.settings.risk.max_leverage:.0f}x 杠杆）",
+        ],
+        color="green",
+    )
+    return {"ok": True, "result": res}

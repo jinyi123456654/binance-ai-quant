@@ -1,0 +1,373 @@
+"""5-Agent AI Committee orchestrator (Parallel Analysts -> Risk Challenger -> Chief Trader)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any
+
+from backend.agents.llm_client import LLMCallError, UnifiedLLMClient, llm_client
+from backend.agents.prompts import (
+    CHIEF_TRADER_SYSTEM,
+    DERIVATIVES_FLOW_SYSTEM,
+    NEWS_MACRO_SYSTEM,
+    RISK_CHALLENGER_SYSTEM,
+    TECHNICAL_VISION_SYSTEM,
+    build_challenger_user_prompt,
+    build_chief_user_prompt,
+    build_derivatives_user_prompt,
+    build_news_user_prompt,
+    build_technical_user_prompt,
+)
+from backend.config import AppSettings
+from backend.market.binance_data import BinanceMarketClient
+from backend.market.chart_gen import render_dual_kline_chart
+from backend.market.indicators import _smart_round, summarize_timeframe
+from backend.market.news_macro import NewsMacroService
+
+logger = logging.getLogger(__name__)
+
+
+class TradingCommittee:
+    """Runs the 5-agent multi-disciplinary investment committee for shortlisted candidates."""
+
+    def __init__(
+        self,
+        market: BinanceMarketClient,
+        news_service: NewsMacroService,
+        client: UnifiedLLMClient = llm_client,
+    ) -> None:
+        self.market = market
+        self.news_service = news_service
+        self.client = client
+
+    async def convene(
+        self,
+        settings: AppSettings,
+        candidates: list[dict[str, Any]],
+        btc_context: dict[str, Any],
+        account_summary: dict[str, Any],
+        open_positions: list[dict[str, Any]],
+        pending_orders: list[dict[str, Any]],
+        recent_lessons: list[dict[str, Any]],
+        demo_mode: bool = False,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        llm_cfg = settings.llm
+
+        # Limit deep analysis to top 3 candidates + any open positions not already in list (max 4 total)
+        open_pos_map = {p["symbol"]: p for p in open_positions}
+        selected_items: list[dict[str, Any]] = list(candidates[:3])
+        selected_syms = {c["symbol"] for c in selected_items}
+        for pos in open_positions:
+            if pos["symbol"] not in selected_syms and len(selected_items) < 4:
+                selected_items.append(
+                    {
+                        "symbol": pos["symbol"],
+                        "base": pos["symbol"].replace("USDT", ""),
+                        "rank": 0,
+                        "price": pos["mark_price"],
+                        "change_24h_pct": 0.0,
+                        "market_cap": 0.0,
+                        "fdv": 0.0,
+                        "circulating_ratio": 1.0,
+                        "quote_volume_24h": 0.0,
+                        "turnover_24h_pct": 0.0,
+                    }
+                )
+                selected_syms.add(pos["symbol"])
+
+        symbols = [c["symbol"] for c in selected_items]
+        bases = [c.get("base") or c["symbol"].replace("USDT", "") for c in selected_items]
+
+        # Step 1: Collect multi-timeframe OHLCV, derivatives, dual K-line charts, and news concurrently
+        async def prep_symbol(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            sym = item["symbol"]
+            df_4h, df_1h, df_15m, deriv = await asyncio.gather(
+                self.market.get_klines(sym, "4h", 100),
+                self.market.get_klines(sym, "1h", 120),
+                self.market.get_klines(sym, "15m", 90),
+                self.market.get_derivatives_metrics(sym),
+            )
+            tf_4h = summarize_timeframe(df_4h, "4h")
+            tf_1h = summarize_timeframe(df_1h, "1h")
+            tf_15m = summarize_timeframe(df_15m, "15m")
+
+            chart_meta = {
+                "change_pct": item.get("change_24h_pct", 0.0),
+                "funding_rate_pct": deriv.get("funding_rate_pct"),
+            }
+            chart_info = await asyncio.to_thread(
+                render_dual_kline_chart,
+                sym,
+                df_4h,
+                df_1h,
+                chart_meta,
+                open_pos_map.get(sym),
+            )
+            return sym, {
+                "radar": item,
+                "tf_4h": tf_4h,
+                "tf_1h": tf_1h,
+                "tf_15m": tf_15m,
+                "derivatives": deriv,
+                "chart": chart_info,
+            }
+
+        prep_results, news_bundle = await asyncio.gather(
+            asyncio.gather(*(prep_symbol(item) for item in selected_items)),
+            self.news_service.fetch_news(
+                target_bases=bases,
+                cryptopanic_key=settings.trading.cryptopanic_api_key,
+            ),
+        )
+        sym_bundles: dict[str, dict[str, Any]] = dict(prep_results)
+        chart_paths = {sym: b["chart"]["web_url"] for sym, b in sym_bundles.items()}
+
+        if demo_mode:
+            return self._synthesize_demo_session(
+                symbols=symbols,
+                sym_bundles=sym_bundles,
+                news_bundle=news_bundle,
+                chart_paths=chart_paths,
+                t0=t0,
+            )
+
+        total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        models_used: dict[str, str] = {}
+
+        def _acc_usage(role: str, res: dict[str, Any]) -> None:
+            models_used[role] = f"{res['provider']}/{res['model']}"
+            u = res.get("usage", {})
+            for k in total_usage:
+                total_usage[k] += int(u.get(k, 0))
+
+        # Step 2: Run Agents 1 (Vision Technical), 2 (Derivatives/Flow), 3 (News/Macro) in parallel
+        tech_route = llm_cfg.routes["technical_vision"]
+        deriv_route = llm_cfg.routes["derivatives_flow"]
+        news_route = llm_cfg.routes["news_macro"]
+        challenger_route = llm_cfg.routes["risk_challenger"]
+        chief_route = llm_cfg.routes["chief_trader"]
+
+        async def run_tech(sym: str) -> tuple[str, dict[str, Any]]:
+            b = sym_bundles[sym]
+            prompt = build_technical_user_prompt(
+                sym, b["tf_4h"], b["tf_1h"], b["tf_15m"], has_image=llm_cfg.vision_enabled
+            )
+            res = await self.client.call_json(
+                llm_cfg,
+                tech_route,
+                TECHNICAL_VISION_SYSTEM,
+                prompt,
+                image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
+            )
+            _acc_usage("technical_vision", res)
+            return sym, res["data"]
+
+        async def run_deriv(sym: str) -> tuple[str, dict[str, Any]]:
+            b = sym_bundles[sym]
+            prompt = build_derivatives_user_prompt(sym, b["radar"], b["derivatives"], btc_context)
+            res = await self.client.call_json(llm_cfg, deriv_route, DERIVATIVES_FLOW_SYSTEM, prompt)
+            _acc_usage("derivatives_flow", res)
+            return sym, res["data"]
+
+        async def run_news() -> dict[str, Any]:
+            prompt = build_news_user_prompt(symbols, news_bundle, btc_context)
+            res = await self.client.call_json(llm_cfg, news_route, NEWS_MACRO_SYSTEM, prompt)
+            _acc_usage("news_macro", res)
+            return res["data"]
+
+        tech_list, deriv_list, news_report = await asyncio.gather(
+            asyncio.gather(*(run_tech(s) for s in symbols)),
+            asyncio.gather(*(run_deriv(s) for s in symbols)),
+            run_news(),
+        )
+        tech_reports = dict(tech_list)
+        deriv_reports = dict(deriv_list)
+
+        # Step 3: Agent 4 — Risk Challenger (Devil's Advocate)
+        challenger_prompt = build_challenger_user_prompt(
+            tech_reports, deriv_reports, news_report, btc_context, open_positions
+        )
+        challenger_res = await self.client.call_json(
+            llm_cfg, challenger_route, RISK_CHALLENGER_SYSTEM, challenger_prompt
+        )
+        _acc_usage("risk_challenger", challenger_res)
+        challenger_report = challenger_res["data"]
+
+        # Step 4: Agent 5 — Chief Trader / Portfolio Manager
+        precise_levels = {
+            sym: {
+                "current_price": b["tf_1h"]["price"],
+                "atr_1h": b["tf_1h"]["atr14"],
+                "atr_1h_pct": b["tf_1h"]["atr_pct"],
+                "supports_1h": b["tf_1h"]["supports"],
+                "resistances_1h": b["tf_1h"]["resistances"],
+                "supports_4h": b["tf_4h"]["supports"],
+                "resistances_4h": b["tf_4h"]["resistances"],
+                "funding_rate_pct": b["derivatives"].get("funding_rate_pct"),
+            }
+            for sym, b in sym_bundles.items()
+        }
+        chief_prompt = build_chief_user_prompt(
+            candidates_market_data=precise_levels,
+            tech_reports=tech_reports,
+            deriv_reports=deriv_reports,
+            news_report=news_report,
+            challenger_report=challenger_report,
+            account_summary=account_summary,
+            open_positions=open_positions,
+            pending_orders=pending_orders,
+            recent_lessons=recent_lessons,
+            risk_rules=settings.risk.model_dump(),
+        )
+        chief_res = await self.client.call_json(llm_cfg, chief_route, CHIEF_TRADER_SYSTEM, chief_prompt)
+        _acc_usage("chief_trader", chief_res)
+        chief_decision = chief_res["data"]
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "candidate_symbols": symbols,
+            "chart_paths": chart_paths,
+            "technical_reports": tech_reports,
+            "derivatives_reports": deriv_reports,
+            "news_report": news_report,
+            "challenger_report": challenger_report,
+            "chief_decision": chief_decision,
+            "sym_bundles": sym_bundles,
+            "macro_blackout": news_bundle.get("macro_blackout", {"active": False}),
+            "models_used": models_used,
+            "token_usage": total_usage,
+            "latency_ms": latency_ms,
+        }
+
+    def _synthesize_demo_session(
+        self,
+        symbols: list[str],
+        sym_bundles: dict[str, dict[str, Any]],
+        news_bundle: dict[str, Any],
+        chart_paths: dict[str, str],
+        t0: float,
+    ) -> dict[str, Any]:
+        """Deterministic high-fidelity dry-run output so users can preview K-line charts, 5 agents & paper fills before adding an API key."""
+        tech_reports: dict[str, Any] = {}
+        deriv_reports: dict[str, Any] = {}
+        best_sym = symbols[0]
+        best_score = -1.0
+        best_side = "OPEN_LONG"
+
+        for sym in symbols:
+            b = sym_bundles[sym]
+            t1 = b["tf_1h"]
+            t4 = b["tf_4h"]
+            d = b["derivatives"]
+            bullish = t1["price"] >= t1["ema20"] and t1["rsi14"] < 68
+            bias = "BULLISH" if bullish else "BEARISH"
+            score = 76 if bullish else 68
+            if t1["dist_to_support_pct"] <= 1.8 and bullish:
+                score += 10
+            if score > best_score:
+                best_score = score
+                best_sym = sym
+                best_side = "OPEN_LONG" if bullish else "OPEN_SHORT"
+
+            tech_reports[sym] = {
+                "symbol": sym,
+                "bias": bias,
+                "chart_pattern": f"[演示视觉解析] 4H 呈现 {t4['ema_alignment']}，1H 在支撑 {t1['nearest_support']} 与阻力 {t1['nearest_resistance']} 间运行，当前量比 {t1['vol_ratio']}x。",
+                "structure_4h": f"4H EMA20={t4['ema20']}, ADX={t4['adx14']}, RSI={t4['rsi14']}",
+                "structure_1h": f"1H 现价 {t1['price']}，距支撑 {t1['dist_to_support_pct']}%，距阻力 {t1['dist_to_resistance_pct']}%",
+                "key_support": t1["nearest_support"],
+                "key_resistance": t1["nearest_resistance"],
+                "ideal_entry_zone": f"{t1['nearest_support']} ~ {t1['price']}" if bullish else f"{t1['price']} ~ {t1['nearest_resistance']}",
+                "invalidation_price": t1["nearest_support"] if bullish else t1["nearest_resistance"],
+                "tech_score": score,
+                "summary": f"{sym} 技术结构清晰，{'多头占优，适合依托支撑位做波段' if bullish else '上方压制明显，留意阻力位承压回落'}。",
+            }
+            fr_pct = d.get("funding_rate_pct") or 0.01
+            deriv_reports[sym] = {
+                "symbol": sym,
+                "flow_bias": bias,
+                "crowding_risk": "HIGH" if abs(fr_pct) > 0.04 else "LOW",
+                "oi_interpretation": f"资金费率 {fr_pct:+.4f}%，4H OI变化 {d.get('oi_change_4h_pct') or 0.0:+.2f}%，大户多空比 {d.get('top_long_short_ratio') or 1.05}。",
+                "tokenomics_note": f"市值排名 #{b['radar'].get('rank', '-')}，流通率 {round((b['radar'].get('circulating_ratio') or 1.0) * 100, 1)}%，流动性充足。",
+                "squeeze_potential": "SHORT_SQUEEZE" if fr_pct < 0 else "NONE",
+                "flow_score": 74 if abs(fr_pct) <= 0.04 else 52,
+                "summary": f"合约费率健康未见极端拥挤，盘面流动性良好，支持波段执行。",
+            }
+
+        news_report = {
+            "macro_regime": "RISK_ON",
+            "sentiment_score": 3,
+            "coin_catalysts": {s: "无重大利空，跟随主流板块轮动" for s in symbols},
+            "event_risk_warning": "宏观日历暂未处于高危数据静默期" if not news_bundle.get("macro_blackout", {}).get("active") else "注意即将公布美国宏观数据",
+            "summary": f"[演示新闻研判] 已扫描 {news_bundle.get('total_headlines', 0)} 条加密资讯，整体情绪平稳偏暖，未见突发黑天鹅。",
+        }
+
+        challenger_report = {
+            "overall_risk_level": "MEDIUM",
+            "top_threats": [
+                "若 BTC 突然插针跌破 1H 均线，所有前 30 山寨币会同步承压",
+                "高进取风控下若止损设得过近，容易被正常波动扫损",
+                "建议等待明确结构并严格执行 TP1 后自动移保本损",
+            ],
+            "per_symbol_objections": {
+                best_sym: f"注意 {best_sym} 波动率 ATR 为 {sym_bundles[best_sym]['tf_1h']['atr_pct']}%，止损必须留足至少 1.2 倍 ATR 缓冲。"
+            },
+            "recommended_caution": "严格遵循以损定仓与 1.5 以上盈亏比，绝不追高。",
+        }
+
+        chosen = sym_bundles[best_sym]["tf_1h"]
+        price = float(chosen["price"])
+        atr = max(float(chosen["atr14"]), price * 0.008)
+        if best_side == "OPEN_LONG":
+            entry = price
+            sl = _smart_round(price - 1.5 * atr)
+            tp1 = _smart_round(price + 2.2 * atr)
+            tp2 = _smart_round(price + 4.0 * atr)
+            regime = "TRENDING_UP"
+            strategy = "TREND_PULLBACK"
+        else:
+            entry = price
+            sl = _smart_round(price + 1.5 * atr)
+            tp1 = _smart_round(price - 2.2 * atr)
+            tp2 = _smart_round(price - 4.0 * atr)
+            regime = "TRENDING_DOWN"
+            strategy = "SR_REVERSAL"
+
+        chief_decision = {
+            "market_regime": regime,
+            "selected_strategy": strategy,
+            "action": best_side,
+            "symbol": best_sym,
+            "order_type": "MARKET",
+            "entry_price": entry,
+            "stop_loss": sl,
+            "take_profit_1": tp1,
+            "take_profit_2": tp2,
+            "confidence": 79,
+            "invalidation_condition": f"1H 收盘有效跌破/突破结构止损位 {sl}",
+            "reasoning": f"[演示演练模式 - 填入 Gemini API Key 后将由真实 Gemini 看图决策] 综合 5 智能体会诊，{best_sym} 在候选池中结构最清晰，结合 4H/1H K 线图与支撑阻力测算，采用 {strategy} 策略入场 {entry}，止损 {sl}（保留 1.5x ATR 抗插针缓冲），第一止盈 {tp1} 兑现半仓并自动移保本损，第二止盈 {tp2} 博弈波段延展。",
+        }
+
+        return {
+            "candidate_symbols": symbols,
+            "chart_paths": chart_paths,
+            "technical_reports": tech_reports,
+            "derivatives_reports": deriv_reports,
+            "news_report": news_report,
+            "challenger_report": challenger_report,
+            "chief_decision": chief_decision,
+            "sym_bundles": sym_bundles,
+            "macro_blackout": news_bundle.get("macro_blackout", {"active": False}),
+            "models_used": {
+                "technical_vision": "demo/kline-vision-simulator",
+                "derivatives_flow": "demo/flow-simulator",
+                "news_macro": "demo/news-simulator",
+                "risk_challenger": "demo/challenger-simulator",
+                "chief_trader": "demo/chief-simulator",
+            },
+            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            "latency_ms": int((time.perf_counter() - t0) * 1000),
+        }

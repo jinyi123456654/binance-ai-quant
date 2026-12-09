@@ -1,0 +1,959 @@
+/* Binance AI Quant — Frontend Controller */
+
+const STATE = {
+  dashboard: null,
+  sessions: [],
+  selectedSessionId: null,
+  history: null,
+  activeTab: "overview",
+  settingsLoaded: false,
+};
+
+const TAB_TITLES = {
+  overview: "总览看板",
+  positions: "持仓与挂单",
+  committee: "AI 投委会直播室",
+  risk: "风控与策略中心",
+  settings: "模型与系统设置",
+};
+
+const AGENT_META = [
+  { key: "technical_vision", label: "1. 视觉技术分析师" },
+  { key: "derivatives_flow", label: "2. 合约资金分析师" },
+  { key: "news_macro", label: "3. 外部新闻分析师" },
+  { key: "risk_challenger", label: "4. 风险挑刺员" },
+  { key: "chief_trader", label: "5. 大总管 / 首席交易官" },
+];
+
+const MODEL_SUGGESTIONS = {
+  gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  openrouter: [
+    "google/gemini-2.5-flash",
+    "google/gemini-2.5-pro",
+    "deepseek/deepseek-chat-v3-0324",
+    "deepseek/deepseek-r1",
+    "anthropic/claude-3.7-sonnet",
+  ],
+};
+
+const PRESET_LABELS = {
+  conservative: "稳健档 3x",
+  aggressive: "进取档 10x",
+  extreme: "激进档 15x",
+  custom: "自定义风控",
+};
+
+function fmtUSD(v) {
+  const n = Number(v || 0);
+  const sign = n < 0 ? "-" : "";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtSignedUSD(v) {
+  const n = Number(v || 0);
+  const sign = n >= 0 ? "+" : "-";
+  return `${sign}$${Math.abs(n).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function fmtPrice(v) {
+  const n = Number(v || 0);
+  if (!n) return "--";
+  if (n >= 1000) return n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (n >= 10) return n.toFixed(3);
+  if (n >= 0.5) return n.toFixed(4);
+  return n.toFixed(6);
+}
+
+function fmtTime(iso) {
+  if (!iso) return "--";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  } catch {
+    return iso;
+  }
+}
+
+function esc(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function showToast(msg, isError = false) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.style.borderColor = isError ? "rgba(246,70,93,0.6)" : "rgba(240,185,11,0.55)";
+  el.classList.remove("hidden");
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => el.classList.add("hidden"), 4200);
+}
+
+async function api(url, opts = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.detail || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+/* ---- Navigation ---- */
+function switchTab(tab) {
+  STATE.activeTab = tab;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  document.getElementById("page-title").textContent = TAB_TITLES[tab] || tab;
+  document.getElementById("sidebar").classList.remove("open");
+  window.scrollTo({ top: 0, behavior: "instant" });
+
+  if (tab === "committee") loadSessions();
+  if (tab === "positions") loadHistory();
+  if (tab === "overview" && STATE.dashboard) drawEquityCurve(STATE.dashboard.equity_curve);
+}
+
+/* ---- Data Loading ---- */
+async function refreshDashboard(hydrateForms = false) {
+  try {
+    const data = await api("/api/dashboard");
+    STATE.dashboard = data;
+    renderTopbarAndSidebar(data);
+    renderOverview(data);
+    renderOpenPositions(data.open_positions, data.pending_orders);
+    if (hydrateForms || !STATE.settingsLoaded) {
+      hydrateSettingsForms(data.settings);
+      STATE.settingsLoaded = true;
+    }
+  } catch (err) {
+    console.error("Dashboard load failed:", err);
+  }
+}
+
+async function loadSessions() {
+  try {
+    const data = await api("/api/sessions?limit=30");
+    STATE.sessions = data.sessions || [];
+    if (!STATE.selectedSessionId && STATE.sessions.length > 0) {
+      STATE.selectedSessionId = STATE.sessions[0].id;
+    }
+    renderSessions();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+async function loadHistory() {
+  try {
+    const data = await api("/api/trades/history?limit=100");
+    STATE.history = data;
+    renderHistory(data);
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+/* ---- Rendering ---- */
+function renderTopbarAndSidebar(d) {
+  const acc = d.account;
+  const s = d.settings;
+  const mode = s.trading.mode;
+  const badge = document.getElementById("mode-badge");
+  badge.className = `mode-badge mode-${mode}`;
+  badge.textContent = mode === "paper" ? "模拟盘 PAPER" : mode === "testnet" ? "测试网 TESTNET" : "实盘 LIVE";
+
+  const haltBadge = document.getElementById("halt-badge");
+  const clearBtn = document.getElementById("btn-clear-halt");
+  if (acc.halted_reason || acc.cooldown_until) {
+    haltBadge.classList.remove("hidden");
+    haltBadge.textContent = acc.halted_reason ? "风控熔断中" : "连亏冷静期";
+    clearBtn.classList.remove("hidden");
+  } else {
+    haltBadge.classList.add("hidden");
+    clearBtn.classList.add("hidden");
+  }
+
+  document.getElementById("top-equity").textContent = fmtUSD(acc.equity);
+  const deltaEl = document.getElementById("top-daily-pnl");
+  deltaEl.textContent = `${acc.daily_pnl_pct >= 0 ? "+" : ""}${acc.daily_pnl_pct.toFixed(2)}%`;
+  deltaEl.className = `qe-delta mono ${acc.daily_pnl_pct >= 0 ? "bull" : "bear"}`;
+
+  const pauseBtn = document.getElementById("btn-toggle-pause");
+  pauseBtn.textContent = s.trading.paused ? "恢复自动运行" : "暂停自动开单";
+  pauseBtn.className = s.trading.paused ? "btn btn-primary" : "btn btn-secondary";
+
+  document.getElementById("nav-pos-count").textContent = String(d.open_positions.length);
+  document.getElementById("sidebar-datasource").textContent = d.data_source || "--";
+  document.getElementById("sidebar-profile").textContent =
+    s.llm.profile === "gemini_only" ? "纯 Gemini 多模态" : s.llm.profile === "gemini_deepseek_hybrid" ? "Gemini + DeepSeek" : s.llm.profile;
+  document.getElementById("sidebar-risk-preset").textContent = PRESET_LABELS[s.risk.preset] || `${s.risk.risk_per_trade_pct}% / ${s.risk.max_leverage}x`;
+}
+
+function renderOverview(d) {
+  const acc = d.account;
+  const perf = d.performance;
+
+  document.getElementById("kpi-equity").textContent = fmtUSD(acc.equity);
+  const totEl = document.getElementById("kpi-total-pnl");
+  totEl.textContent = `累计收益 ${fmtSignedUSD(acc.total_pnl)} (${acc.total_pnl_pct >= 0 ? "+" : ""}${acc.total_pnl_pct.toFixed(2)}%)`;
+  totEl.className = `metric-sub mono ${acc.total_pnl >= 0 ? "bull" : "bear"}`;
+
+  const dpEl = document.getElementById("kpi-daily-pnl");
+  dpEl.textContent = fmtSignedUSD(acc.daily_pnl);
+  dpEl.className = `metric-val mono ${acc.daily_pnl >= 0 ? "bull" : "bear"}`;
+  document.getElementById("kpi-unrealized").textContent = `当前浮盈 ${fmtSignedUSD(acc.unrealized_pnl)} · 可用 ${fmtUSD(acc.available_balance)}`;
+
+  document.getElementById("kpi-winrate").textContent = `${perf.win_rate.toFixed(1)}%`;
+  document.getElementById("kpi-rr").textContent = `${perf.total_trades} 笔已平仓 · 实际盈亏比 ${perf.realized_rr.toFixed(2)}:1`;
+
+  document.getElementById("kpi-drawdown").textContent = `${perf.max_drawdown_pct.toFixed(2)}%`;
+  document.getElementById("kpi-fees").textContent = `手续费消耗 ${fmtUSD(perf.total_fees_paid)} · 盈利因子 ${perf.profit_factor.toFixed(2)}`;
+
+  drawEquityCurve(d.equity_curve);
+
+  // Strategy attribution
+  const stratBox = document.getElementById("strategy-stats");
+  if (!perf.by_strategy || perf.by_strategy.length === 0) {
+    stratBox.innerHTML = `<div class="empty-state">平仓记录产生后，这里将按策略（趋势回踩 / 突破跟随 / 支撑阻力反转）自动汇总胜率与净利。</div>`;
+  } else {
+    stratBox.innerHTML = perf.by_strategy
+      .map(
+        (st) => `
+      <div class="strat-row">
+        <div>
+          <div class="strat-name">${esc(st.strategy)}</div>
+          <div class="strat-meta mono">${st.trades} 笔 · 胜率 ${st.win_rate}%</div>
+        </div>
+        <div class="mono ${st.net_pnl >= 0 ? "bull" : "bear"}" style="font-weight:600">${fmtSignedUSD(st.net_pnl)}</div>
+      </div>`
+      )
+      .join("");
+  }
+
+  // Latest Radar
+  const radar = d.latest_radar;
+  if (radar) {
+    const btcEl = document.getElementById("btc-benchmark");
+    btcEl.innerHTML = `BTC ${fmtPrice(radar.btc_price)} <span class="${radar.btc_change_24h >= 0 ? "bull" : "bear"}">${radar.btc_change_24h >= 0 ? "+" : ""}${Number(radar.btc_change_24h).toFixed(2)}%</span>`;
+    document.getElementById("radar-updated").textContent = `上次雷达扫描: ${fmtTime(radar.timestamp)} (${radar.universe_size} 币种)`;
+    document.getElementById("radar-count").textContent = `共 ${radar.universe_size} 币种，展示评分前 15`;
+
+    const tbody = document.getElementById("radar-tbody");
+    tbody.innerHTML = (radar.all_scores || [])
+      .slice(0, 15)
+      .map((c) => {
+        const scoreCls = c.score >= 75 ? "score-high" : c.score >= 55 ? "score-mid" : "";
+        return `
+        <tr>
+          <td><strong class="mono">#${c.rank} ${esc(c.base)}</strong></td>
+          <td class="mono">${fmtPrice(c.price)}</td>
+          <td class="mono ${c.change_24h_pct >= 0 ? "bull" : "bear"}">${c.change_24h_pct >= 0 ? "+" : ""}${c.change_24h_pct.toFixed(2)}%</td>
+          <td class="mono">${c.rsi14} / ${c.adx14}</td>
+          <td class="mono"><span class="bull">${fmtPrice(c.nearest_support)}</span> / <span class="bear">${fmtPrice(c.nearest_resistance)}</span></td>
+          <td><span class="score-pill ${scoreCls}">${c.score}</span></td>
+          <td><div class="signal-wrap">${(c.signals || []).slice(0, 3).map((t) => `<span class="signal-tag">${esc(t)}</span>`).join("")}</div></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  // Events
+  const evBox = document.getElementById("event-feed");
+  if (!d.events || d.events.length === 0) {
+    evBox.innerHTML = `<div class="empty-state">暂无系统运行日志</div>`;
+  } else {
+    evBox.innerHTML = d.events
+      .map(
+        (ev) => `
+      <div class="event-item">
+        <div class="event-top">
+          <span class="lvl-${esc(ev.level)}">[${esc(ev.category)}]</span>
+          <span class="mono">${fmtTime(ev.timestamp)}</span>
+        </div>
+        <div>${esc(ev.message)}</div>
+      </div>`
+      )
+      .join("");
+  }
+}
+
+function drawEquityCurve(points) {
+  const canvas = document.getElementById("equity-canvas");
+  if (!canvas) return;
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(300, rect.width);
+  const H = 240;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, W, H);
+
+  if (!points || points.length === 0) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "13px Inter, sans-serif";
+    ctx.fillText("暂无净值历史曲线", 20, H / 2);
+    return;
+  }
+
+  const vals = points.map((p) => Number(p.equity));
+  if (vals.length === 1) vals.push(vals[0]);
+  const minV = Math.min(...vals);
+  const maxV = Math.max(...vals);
+  const pad = Math.max((maxV - minV) * 0.18, maxV * 0.005, 10);
+  const yMin = minV - pad;
+  const yMax = maxV + pad;
+
+  const left = 64, right = 18, top = 16, bottom = 26;
+  const plotW = W - left - right;
+  const plotH = H - top - bottom;
+
+  // Grid & Y labels
+  ctx.strokeStyle = "rgba(255,255,255,0.06)";
+  ctx.lineWidth = 1;
+  ctx.fillStyle = "#64748b";
+  ctx.font = "11px JetBrains Mono, monospace";
+  for (let i = 0; i <= 4; i++) {
+    const y = top + (plotH * i) / 4;
+    const val = yMax - ((yMax - yMin) * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(W - right, y);
+    ctx.stroke();
+    ctx.fillText(`$${val.toFixed(0)}`, 6, y + 4);
+  }
+
+  const isUp = vals[vals.length - 1] >= vals[0];
+  const strokeColor = isUp ? "#0ecb81" : "#f6465d";
+
+  // Fill gradient
+  const grad = ctx.createLinearGradient(0, top, 0, top + plotH);
+  grad.addColorStop(0, isUp ? "rgba(14,203,129,0.22)" : "rgba(246,70,93,0.22)");
+  grad.addColorStop(1, "rgba(14,203,129,0.0)");
+
+  ctx.beginPath();
+  vals.forEach((v, idx) => {
+    const x = left + (plotW * idx) / (vals.length - 1);
+    const y = top + plotH - ((v - yMin) / (yMax - yMin)) * plotH;
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.lineTo(W - right, top + plotH);
+  ctx.lineTo(left, top + plotH);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+}
+
+function renderOpenPositions(positions, pending) {
+  const box = document.getElementById("open-positions-list");
+  if (!positions || positions.length === 0) {
+    box.innerHTML = `<div class="empty-state">当前空仓。系统每小时自动巡检前 30 币种，或在触发异动时提前唤醒 AI 投委会。</div>`;
+  } else {
+    box.innerHTML = positions
+      .map((p) => {
+        const pnl = Number(p.unrealized_pnl || 0);
+        const roi = p.margin_usdt > 0 ? (pnl / p.margin_usdt) * 100 : 0;
+        return `
+        <div class="pos-card">
+          <div class="pos-head">
+            <div class="pos-sym mono">
+              <span>${esc(p.symbol)}</span>
+              <span class="side-tag side-${esc(p.side)}">${esc(p.side)} ${p.leverage}x</span>
+              ${p.breakeven_moved ? `<span class="badge-inline ok">已移保本损</span>` : ""}
+            </div>
+            <button class="btn btn-danger btn-sm" onclick="closePosition(${p.id})">市价平仓</button>
+          </div>
+          <div class="pos-kv-grid mono">
+            <div><div class="kv-k">开仓均价</div><div class="kv-v">${fmtPrice(p.entry_price)}</div></div>
+            <div><div class="kv-k">最新标记价</div><div class="kv-v">${fmtPrice(p.mark_price)}</div></div>
+            <div><div class="kv-k">未实现盈亏</div><div class="kv-v ${pnl >= 0 ? "bull" : "bear"}">${fmtSignedUSD(pnl)} (${roi >= 0 ? "+" : ""}${roi.toFixed(1)}%)</div></div>
+            <div><div class="kv-k">策略模式</div><div class="kv-v">${esc(p.strategy)}</div></div>
+            <div><div class="kv-k">占用保证金</div><div class="kv-v">${fmtUSD(p.margin_usdt)}</div></div>
+            <div><div class="kv-k">预计盈亏比</div><div class="kv-v">${Number(p.rr_ratio || 0).toFixed(2)}:1</div></div>
+          </div>
+          <div class="price-track mono">
+            <span class="bear">SL ${fmtPrice(p.stop_loss)}</span>
+            <span>入场 ${fmtPrice(p.entry_price)}</span>
+            <span class="bull">TP1 ${fmtPrice(p.tp1_price)}${p.tp1_hit ? " ✓" : ""}</span>
+            <span class="bull">TP2 ${fmtPrice(p.tp2_price)}</span>
+          </div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  const ptbody = document.getElementById("pending-orders-tbody");
+  if (!pending || pending.length === 0) {
+    ptbody.innerHTML = `<tr><td colspan="7" class="empty-cell">当前无限价挂单</td></tr>`;
+  } else {
+    ptbody.innerHTML = pending
+      .map(
+        (o) => `
+      <tr>
+        <td class="mono"><strong>${esc(o.symbol)}</strong> <span class="side-tag side-${esc(o.side)}">${esc(o.side)}</span></td>
+        <td>${esc(o.strategy)}</td>
+        <td class="mono">${fmtPrice(o.limit_price)}</td>
+        <td class="mono"><span class="bear">${fmtPrice(o.stop_loss)}</span> / <span class="bull">${fmtPrice(o.tp1_price)}</span> / <span class="bull">${fmtPrice(o.tp2_price)}</span></td>
+        <td class="mono">${o.leverage}x · ${fmtUSD(o.notional_usdt)}</td>
+        <td class="mono">${fmtTime(o.expires_at)}</td>
+        <td><button class="btn btn-secondary btn-sm" onclick="cancelOrder(${o.id})">撤单</button></td>
+      </tr>`
+      )
+      .join("");
+  }
+}
+
+function renderHistory(data) {
+  const tbody = document.getElementById("closed-trades-tbody");
+  const closed = data.closed_positions || [];
+  if (closed.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">暂无已平仓历史</td></tr>`;
+  } else {
+    tbody.innerHTML = closed
+      .map((p) => {
+        const net = Number(p.realized_pnl || 0) - Number(p.funding_paid || 0);
+        return `
+        <tr>
+          <td class="mono"><strong>${esc(p.symbol)}</strong> <span class="side-tag side-${esc(p.side)}">${esc(p.side)}</span></td>
+          <td>${esc(p.strategy)}</td>
+          <td class="mono">${fmtPrice(p.entry_price)} → ${fmtPrice(p.mark_price)}</td>
+          <td class="mono ${net >= 0 ? "bull" : "bear"}" style="font-weight:600">${fmtSignedUSD(net)}</td>
+          <td>${esc(p.close_reason || "--")}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const lbox = document.getElementById("lessons-list");
+  const lessons = data.lessons || [];
+  if (lessons.length === 0) {
+    lbox.innerHTML = `<div class="empty-state">每笔交易结束后，系统会自动沉淀盈亏原因供大总管学习避坑。</div>`;
+  } else {
+    lbox.innerHTML = lessons
+      .map(
+        (l) => `
+      <div class="lesson-item">
+        <div class="event-top">
+          <span class="mono ${l.pnl_usdt >= 0 ? "bull" : "bear"}">${esc(l.outcome)} · ${fmtSignedUSD(l.pnl_usdt)}</span>
+          <span class="mono">${fmtTime(l.created_at)}</span>
+        </div>
+        <div>${esc(l.lesson_summary)}</div>
+      </div>`
+      )
+      .join("");
+  }
+}
+
+/* ---- AI Committee Live Room ---- */
+function renderSessions() {
+  const listEl = document.getElementById("session-list");
+  if (!STATE.sessions.length) {
+    listEl.innerHTML = `<div class="empty-state">暂无会诊记录，点击右上角按钮立即演练一次！</div>`;
+    return;
+  }
+
+  listEl.innerHTML = STATE.sessions
+    .map((s) => {
+      const actColor = s.action === "OPEN_LONG" ? "bull" : s.action === "OPEN_SHORT" ? "bear" : "muted";
+      return `
+      <button class="session-item ${s.id === STATE.selectedSessionId ? "active" : ""}" onclick="selectSession(${s.id})">
+        <div class="event-top">
+          <span class="mono">#${s.id} · ${esc(s.trigger_type)}</span>
+          <span class="mono">${fmtTime(s.created_at)}</span>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+          <strong class="mono ${actColor}">${esc(s.action)} ${esc(s.chosen_symbol || "")}</strong>
+          <span class="badge-inline ${s.risk_passed ? "ok" : ""}">${s.risk_passed ? "风控通过" : "风控拦截"}</span>
+        </div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">${esc(s.selected_strategy || "--")} · 耗时 ${(s.latency_ms / 1000).toFixed(1)}s</div>
+      </button>`;
+    })
+    .join("");
+
+  const cur = STATE.sessions.find((s) => s.id === STATE.selectedSessionId) || STATE.sessions[0];
+  renderSessionDetail(cur);
+}
+
+window.selectSession = function (id) {
+  STATE.selectedSessionId = id;
+  renderSessions();
+};
+
+function renderSessionDetail(s) {
+  const box = document.getElementById("session-detail");
+  if (!s) return;
+
+  const dec = s.chief_decision || {};
+  const charts = s.chart_paths || {};
+  const tech = s.technical_reports || {};
+  const deriv = s.derivatives_reports || {};
+  const news = s.news_report || {};
+  const chal = s.challenger_report || {};
+  const audit = s.risk_audit || {};
+  const models = s.models_used || {};
+  const focusSym = s.chosen_symbol || (s.candidate_symbols || [])[0] || "";
+
+  const chartCards = Object.entries(charts)
+    .map(
+      ([sym, url]) => `
+    <div class="chart-thumb" onclick="openChartModal('${esc(url)}')">
+      <img src="${esc(url)}" alt="${esc(sym)} 4H+1H 双周期 K 线图" loading="lazy" />
+      <div class="chart-caption">
+        <span class="mono"><strong>${esc(sym)}</strong> · 4H + 1H 视觉输入图</span>
+        <span>点击放大查看</span>
+      </div>
+    </div>`
+    )
+    .join("");
+
+  const techFocus = tech[focusSym] || Object.values(tech)[0] || {};
+  const derivFocus = deriv[focusSym] || Object.values(deriv)[0] || {};
+
+  const checksHtml = (audit.checks || [])
+    .map(
+      (c) => `
+    <div class="audit-row">
+      <span><strong>${esc(c.name)}</strong> · <span class="muted">${esc(c.detail)}</span></span>
+      <span class="mono ${c.passed ? "bull" : "bear"}">${c.passed ? "✓ 通过" : "✕ 拦截"}</span>
+    </div>`
+    )
+    .join("");
+
+  box.innerHTML = `
+    <div class="panel">
+      <div class="panel-header">
+        <div>
+          <h3>会诊 #${s.id} 最终决议：<span class="mono accent-gold">${esc(s.action)} ${esc(s.chosen_symbol || "")}</span></h3>
+          <p class="muted">行情定性：<strong>${esc(dec.market_regime || "--")}</strong> · 选用策略：<strong>${esc(dec.selected_strategy || "--")}</strong> · 信心度：<strong class="mono">${dec.confidence || 0}/100</strong></p>
+        </div>
+        <span class="badge-inline ${s.risk_passed ? "ok" : ""}" style="font-size:12px;padding:4px 10px;">${s.risk_passed ? "硬风控审核通过" : "硬风控已拦截"}</span>
+      </div>
+      <div class="price-track mono" style="margin-bottom:12px;">
+        <span>下单方式: ${esc(dec.order_type || "--")}</span>
+        <span>入场价: ${fmtPrice(dec.entry_price)}</span>
+        <span class="bear">止损 SL: ${fmtPrice(dec.stop_loss)}</span>
+        <span class="bull">TP1: ${fmtPrice(dec.take_profit_1)}</span>
+        <span class="bull">TP2: ${fmtPrice(dec.take_profit_2)}</span>
+      </div>
+      <div class="agent-body" style="background:var(--bg-elevated);padding:12px 14px;border-radius:6px;margin-bottom:10px;">
+        <strong>大总管决策理由：</strong>${esc(dec.reasoning || "--")}<br/>
+        <strong>执行结果：</strong><span class="accent-gold">${esc(s.execution_summary || "--")}</span>
+      </div>
+    </div>
+
+    ${chartCards ? `
+    <div class="panel">
+      <div class="panel-header">
+        <h3>Gemini 视觉分析师看到的 K 线原图（4H 大趋势 + 1H 点位/支撑阻力）</h3>
+        <span class="panel-meta mono">${esc(models.technical_vision || "gemini")}</span>
+      </div>
+      <div class="chart-gallery">${chartCards}</div>
+    </div>` : ""}
+
+    <div class="panel">
+      <div class="panel-header">
+        <h3>5 位智能体投委会辩论实录（焦点标的：${esc(focusSym || "--")}）</h3>
+        <span class="panel-meta mono">总 Token: ${(s.token_usage || {}).total_tokens || 0}</span>
+      </div>
+      <div class="agent-grid">
+        <div class="agent-card">
+          <div class="agent-role">1. 视觉技术与点位分析师 <span class="agent-model-tag">${esc(models.technical_vision || "")}</span></div>
+          <div class="agent-body">
+            <strong>方向偏向：</strong>${esc(techFocus.bias || "--")} (评分 ${techFocus.tech_score ?? "--"})<br/>
+            <strong>K线视觉形态：</strong>${esc(techFocus.chart_pattern || "--")}<br/>
+            <strong>理想入场区：</strong>${esc(techFocus.ideal_entry_zone || "--")}<br/>
+            <strong>结论：</strong>${esc(techFocus.summary || "--")}
+          </div>
+        </div>
+        <div class="agent-card">
+          <div class="agent-role">2. 合约资金与流通分析师 <span class="agent-model-tag">${esc(models.derivatives_flow || "")}</span></div>
+          <div class="agent-body">
+            <strong>资金偏向：</strong>${esc(derivFocus.flow_bias || "--")} · 拥挤风险：${esc(derivFocus.crowding_risk || "--")}<br/>
+            <strong>OI 与费率：</strong>${esc(derivFocus.oi_interpretation || "--")}<br/>
+            <strong>流通结构：</strong>${esc(derivFocus.tokenomics_note || "--")}<br/>
+            <strong>结论：</strong>${esc(derivFocus.summary || "--")}
+          </div>
+        </div>
+        <div class="agent-card">
+          <div class="agent-role">3. 外部新闻与宏观分析师 <span class="agent-model-tag">${esc(models.news_macro || "")}</span></div>
+          <div class="agent-body">
+            <strong>宏观状态：</strong>${esc(news.macro_regime || "--")} · 情绪分：${news.sentiment_score ?? 0}<br/>
+            <strong>事件警告：</strong>${esc(news.event_risk_warning || "无")}<br/>
+            <strong>总结：</strong>${esc(news.summary || "--")}
+          </div>
+        </div>
+        <div class="agent-card">
+          <div class="agent-role">4. 风险挑刺员（魔鬼代言人） <span class="agent-model-tag">${esc(models.risk_challenger || "")}</span></div>
+          <div class="agent-body">
+            <strong>风险评级：</strong><span class="bear">${esc(chal.overall_risk_level || "--")}</span><br/>
+            <strong>核心隐患：</strong>${(chal.top_threats || []).map((t) => `• ${esc(t)}`).join("<br/>") || "--"}<br/>
+            <strong>忠告：</strong>${esc(chal.recommended_caution || "--")}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header">
+        <h3>硬代码风控官逐项安检清单（AI 无法绕过）</h3>
+        <span class="panel-meta ${s.risk_passed ? "bull" : "bear"}">${s.risk_passed ? "全部红线通过" : esc(audit.rejection_reason || "拦截")}</span>
+      </div>
+      <div class="audit-list">${checksHtml || `<div class="muted">无安检项</div>`}</div>
+    </div>
+  `;
+}
+
+/* ---- Forms Hydration ---- */
+function hydrateSettingsForms(s) {
+  // Risk form
+  const r = s.risk;
+  document.querySelectorAll(".preset-card").forEach((c) => c.classList.toggle("active", c.dataset.preset === r.preset));
+  ["risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio"].forEach((k) => {
+    const el = document.getElementById(k);
+    if (el) el.value = r[k];
+  });
+  document.getElementById("auto_breakeven_after_tp1").checked = Boolean(r.auto_breakeven_after_tp1);
+  document.getElementById("macro_blackout_enabled").checked = Boolean(r.macro_blackout_enabled);
+
+  // LLM form
+  const l = s.llm;
+  document.getElementById("llm_profile").value = l.profile;
+  document.getElementById("vision_enabled").checked = Boolean(l.vision_enabled);
+  setSecretBadge("badge-gemini-key", l.gemini_api_key_configured, l.gemini_api_key);
+  setSecretBadge("badge-deepseek-key", l.deepseek_api_key_configured, l.deepseek_api_key);
+  setSecretBadge("badge-openrouter-key", l.openrouter_api_key_configured, l.openrouter_api_key);
+  renderAgentRoutes(l.routes);
+
+  // Trading form
+  const t = s.trading;
+  document.getElementById("trading_mode").value = t.mode;
+  document.getElementById("top_n_market_cap").value = t.top_n_market_cap;
+  document.getElementById("radar_top_k").value = t.radar_top_k;
+  document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
+  document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
+  document.getElementById("live_confirmed").checked = Boolean(t.live_confirmed);
+
+  // Notify form
+  const n = s.notify;
+  document.getElementById("feishu_webhook_url").value = n.feishu_webhook_url || "";
+  document.getElementById("wecom_webhook_url").value = n.wecom_webhook_url || "";
+}
+
+function setSecretBadge(id, ok, masked) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.className = `badge-inline ${ok ? "ok" : ""}`;
+  el.textContent = ok ? `已配置 (${masked})` : "未配置";
+}
+
+function renderAgentRoutes(routes) {
+  const grid = document.getElementById("agent-routes-grid");
+  grid.innerHTML = AGENT_META.map((a) => {
+    const rt = (routes && routes[a.key]) || { provider: "gemini", model: "gemini-2.5-flash" };
+    return `
+      <div class="route-row" data-agent="${a.key}">
+        <span class="route-label">${a.label}</span>
+        <select class="route-provider" data-agent="${a.key}">
+          <option value="gemini" ${rt.provider === "gemini" ? "selected" : ""}>Gemini</option>
+          <option value="deepseek" ${rt.provider === "deepseek" ? "selected" : ""}>DeepSeek</option>
+          <option value="openrouter" ${rt.provider === "openrouter" ? "selected" : ""}>OpenRouter</option>
+        </select>
+        <input type="text" class="route-model mono" data-agent="${a.key}" value="${esc(rt.model)}" />
+      </div>`;
+  }).join("");
+
+  grid.querySelectorAll(".route-provider").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const agent = sel.dataset.agent;
+      const inp = grid.querySelector(`.route-model[data-agent="${agent}"]`);
+      const list = MODEL_SUGGESTIONS[sel.value] || [];
+      if (list.length && inp) {
+        inp.value = agent === "chief_trader" && list[1] ? list[1] : list[0];
+      }
+      document.getElementById("llm_profile").value = "custom";
+    });
+  });
+}
+
+/* ---- Actions ---- */
+window.openChartModal = function (url) {
+  document.getElementById("modal-img").src = url;
+  document.getElementById("chart-modal").classList.remove("hidden");
+};
+
+window.closePosition = async function (id) {
+  if (!confirm("确定立即按当前市价平掉该持仓吗？")) return;
+  try {
+    const res = await api(`/api/actions/close-position/${id}`, { method: "POST" });
+    showToast(res.result?.summary || "平仓完成");
+    await refreshDashboard();
+    await loadHistory();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+};
+
+window.cancelOrder = async function (id) {
+  try {
+    await api(`/api/actions/cancel-order/${id}`, { method: "POST" });
+    showToast("挂单已撤销");
+    await refreshDashboard();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+};
+
+async function runCommittee(demoMode) {
+  const btns = ["btn-run-demo", "btn-run-committee", "btn-committee-demo", "btn-committee-live"]
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  btns.forEach((b) => (b.disabled = true));
+  showToast(demoMode ? "正在抓取行情、绘制 4H+1H K 线图并运行 5 智能体演示演练..." : "正在召集 Gemini 多模态投委会看图分析，请稍候 10~25 秒...");
+  try {
+    const res = await api("/api/actions/committee", {
+      method: "POST",
+      body: JSON.stringify({ demo_mode: demoMode }),
+    });
+    const r = res.result;
+    showToast(`会诊 #${r.session_id} 完成：${r.execution_summary}`);
+    STATE.selectedSessionId = r.session_id;
+    await refreshDashboard();
+    await loadSessions();
+    switchTab("committee");
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+  }
+}
+
+/* ---- Event Listeners ---- */
+document.addEventListener("DOMContentLoaded", () => {
+  document.querySelectorAll(".nav-item").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+
+  document.getElementById("mobile-menu-btn").addEventListener("click", () => {
+    document.getElementById("sidebar").classList.toggle("open");
+  });
+
+  document.getElementById("modal-close").addEventListener("click", () => document.getElementById("chart-modal").classList.add("hidden"));
+  document.getElementById("modal-backdrop").addEventListener("click", () => document.getElementById("chart-modal").classList.add("hidden"));
+
+  document.getElementById("btn-run-radar").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    showToast("正在扫描市值前 30 币种实时行情与支撑压力位...");
+    try {
+      const res = await api("/api/actions/radar", { method: "POST" });
+      showToast(`雷达扫描完成：已评估 ${res.scan.universe_size} 个币种`);
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-run-demo").addEventListener("click", () => runCommittee(true));
+  document.getElementById("btn-run-committee").addEventListener("click", () => runCommittee(false));
+  document.getElementById("btn-committee-demo").addEventListener("click", () => runCommittee(true));
+  document.getElementById("btn-committee-live").addEventListener("click", () => runCommittee(false));
+
+  document.getElementById("btn-toggle-pause").addEventListener("click", async () => {
+    const currentlyPaused = STATE.dashboard?.settings?.trading?.paused || false;
+    try {
+      await api("/api/actions/pause", { method: "POST", body: JSON.stringify({ paused: !currentlyPaused }) });
+      showToast(!currentlyPaused ? "已暂停自动开单（现有止损保护继续生效）" : "已恢复 24/7 自动运行");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-emergency-close").addEventListener("click", async () => {
+    if (!confirm("紧急安全确认：这将立即按市价平掉所有活跃持仓、撤销所有限价挂单，并暂停自动交易。确定执行？")) return;
+    try {
+      const res = await api("/api/actions/emergency-close-all", { method: "POST" });
+      showToast(`紧急全平完成，共处理 ${res.closed.length} 笔，自动交易已暂停。`);
+      await refreshDashboard();
+      await loadHistory();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-clear-halt").addEventListener("click", async () => {
+    try {
+      await api("/api/actions/clear-halt", { method: "POST" });
+      showToast("已人工解除风控熔断与连亏冷静期");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-reset-paper").addEventListener("click", async () => {
+    const val = prompt("请输入重置后的模拟盘初始资金 (USDT)：", "10000");
+    if (!val) return;
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 100) return showToast("请输入大于 100 的数字", true);
+    try {
+      await api("/api/actions/reset-paper", { method: "POST", body: JSON.stringify({ initial_balance: num }) });
+      showToast(`模拟盘已重置为 $${num.toLocaleString()} USDT`);
+      await refreshDashboard();
+      await loadHistory();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Risk Preset switcher
+  document.querySelectorAll(".preset-card").forEach((card) => {
+    card.addEventListener("click", async () => {
+      const preset = card.dataset.preset;
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ risk: { preset } }) });
+        showToast(`已一键切换风控档位：${PRESET_LABELS[preset]}`);
+        await refreshDashboard(true);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  // Save custom Risk Form
+  document.getElementById("risk-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const risk = {
+      preset: "custom",
+      risk_per_trade_pct: Number(document.getElementById("risk_per_trade_pct").value),
+      max_leverage: Number(document.getElementById("max_leverage").value),
+      max_open_positions: Number(document.getElementById("max_open_positions").value),
+      max_same_dir_risk_pct: Number(document.getElementById("max_same_dir_risk_pct").value),
+      daily_loss_limit_pct: Number(document.getElementById("daily_loss_limit_pct").value),
+      max_consecutive_losses: Number(document.getElementById("max_consecutive_losses").value),
+      min_rr_ratio: Number(document.getElementById("min_rr_ratio").value),
+      tp1_close_ratio: Number(document.getElementById("tp1_close_ratio").value),
+      auto_breakeven_after_tp1: document.getElementById("auto_breakeven_after_tp1").checked,
+      macro_blackout_enabled: document.getElementById("macro_blackout_enabled").checked,
+    };
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ risk }) });
+      showToast("自定义风控红线已保存生效");
+      await refreshDashboard(true);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // LLM Profile change auto-populates route fields
+  document.getElementById("llm_profile").addEventListener("change", (e) => {
+    const prof = e.target.value;
+    const map = STATE.dashboard?.llm_profiles?.[prof];
+    if (map) renderAgentRoutes(map);
+  });
+
+  // Save LLM Form
+  document.getElementById("llm-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const routes = {};
+    document.querySelectorAll(".route-row").forEach((row) => {
+      const key = row.dataset.agent;
+      routes[key] = {
+        provider: row.querySelector(".route-provider").value,
+        model: row.querySelector(".route-model").value.trim(),
+        temperature: key === "chief_trader" ? 0.15 : 0.2,
+      };
+    });
+    const llmPatch = {
+      profile: document.getElementById("llm_profile").value,
+      vision_enabled: document.getElementById("vision_enabled").checked,
+      routes,
+    };
+    const gk = document.getElementById("gemini_api_key").value.trim();
+    const dk = document.getElementById("deepseek_api_key").value.trim();
+    const ok = document.getElementById("openrouter_api_key").value.trim();
+    if (gk) llmPatch.gemini_api_key = gk;
+    if (dk) llmPatch.deepseek_api_key = dk;
+    if (ok) llmPatch.openrouter_api_key = ok;
+
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ llm: llmPatch }) });
+      document.getElementById("gemini_api_key").value = "";
+      document.getElementById("deepseek_api_key").value = "";
+      document.getElementById("openrouter_api_key").value = "";
+      showToast("模型与 K 线视觉配置已保存");
+      await refreshDashboard(true);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Save Trading Form
+  document.getElementById("trading-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const trading = {
+      mode: document.getElementById("trading_mode").value,
+      top_n_market_cap: Number(document.getElementById("top_n_market_cap").value),
+      radar_top_k: Number(document.getElementById("radar_top_k").value),
+      committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
+      limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
+      live_confirmed: document.getElementById("live_confirmed").checked,
+    };
+    for (const id of ["binance_testnet_key", "binance_testnet_secret", "binance_api_key", "binance_api_secret"]) {
+      const val = document.getElementById(id).value.trim();
+      if (val) trading[id] = val;
+    }
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ trading }) });
+      showToast("交易模式与参数已保存");
+      await refreshDashboard(true);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Save Notify Form
+  document.getElementById("notify-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const notify = {
+      feishu_webhook_url: document.getElementById("feishu_webhook_url").value.trim(),
+      wecom_webhook_url: document.getElementById("wecom_webhook_url").value.trim(),
+    };
+    const fs = document.getElementById("feishu_secret").value.trim();
+    const pp = document.getElementById("pushplus_token").value.trim();
+    if (fs) notify.feishu_secret = fs;
+    if (pp) notify.pushplus_token = pp;
+    try {
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ notify }) });
+      showToast("通知通道配置已保存");
+      await refreshDashboard(true);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-test-notify").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/actions/test-notify", { method: "POST" });
+      showToast(res.result.sent ? "测试消息已发出，请查看飞书/微信！" : res.result.detail, !res.result.sent);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  refreshDashboard(true);
+  setInterval(() => refreshDashboard(false), 15000);
+});
