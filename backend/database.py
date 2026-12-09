@@ -322,6 +322,50 @@ class Database:
         finally:
             await conn.close()
 
+    async def get_recent_symbol_loss(
+        self, mode: str, symbol: str, within_hours: float
+    ) -> dict[str, Any] | None:
+        """Check whether a symbol suffered a true losing stop-out within the last N hours."""
+        if within_hours <= 0:
+            return None
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                """
+                SELECT * FROM positions
+                WHERE mode = ? AND symbol = ? AND status = 'CLOSED'
+                  AND (realized_pnl - funding_paid) < -0.2
+                  AND breakeven_moved = 0
+                ORDER BY closed_at DESC LIMIT 1
+                """,
+                (mode, symbol),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            rec = dict(row)
+            closed_at = rec.get("closed_at")
+            if not closed_at:
+                return None
+            try:
+                closed_dt = datetime.fromisoformat(closed_at)
+                if closed_dt.tzinfo is None:
+                    closed_dt = closed_dt.replace(tzinfo=timezone.utc)
+                elapsed_h = (datetime.now(timezone.utc) - closed_dt).total_seconds() / 3600.0
+                if elapsed_h < within_hours:
+                    rem_min = max(1, int(round((within_hours - elapsed_h) * 60.0)))
+                    return {
+                        "active": True,
+                        "remaining_minutes": rem_min,
+                        "last_pnl": round(float(rec["realized_pnl"]) - float(rec["funding_paid"]), 2),
+                        "closed_at": closed_at,
+                    }
+            except Exception:
+                return None
+            return None
+        finally:
+            await conn.close()
+
     # ---- Pending Orders ----
     async def create_pending_order(self, data: dict[str, Any]) -> int:
         cols = ", ".join(data.keys())

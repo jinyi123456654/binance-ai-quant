@@ -40,10 +40,15 @@ class RiskEngine:
         current_price: float,
         atr_1h: float,
         macro_blackout: dict[str, Any] | None = None,
+        btc_guard_context: dict[str, Any] | None = None,
+        funding_rate_pct: float | None = None,
+        symbol_cooldown_info: dict[str, Any] | None = None,
+        now_utc: datetime | None = None,
     ) -> RiskAuditResult:
         risk = settings.risk
         trading = settings.trading
         checks: list[dict[str, Any]] = []
+        now = now_utc or datetime.now(timezone.utc)
 
         def add_check(name: str, passed: bool, detail: str) -> bool:
             checks.append({"name": name, "passed": passed, "detail": detail})
@@ -96,7 +101,7 @@ class RiskEngine:
         if cooldown_until:
             try:
                 cd_dt = datetime.fromisoformat(cooldown_until)
-                in_cooldown = datetime.now(timezone.utc) < cd_dt
+                in_cooldown = now < cd_dt
             except Exception:
                 in_cooldown = False
         if not add_check("连亏冷静期", not in_cooldown, "正常" if not in_cooldown else f"冷静期至 {cooldown_until}"):
@@ -111,12 +116,26 @@ class RiskEngine:
         ):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason="宏观数据静默期内禁止开新仓")
 
-        # 3. Symbol & Duplicate / Concurrency Limits
+        # 3. Symbol, Per-Symbol Cooldown & Concurrency Limits
         if not add_check("标的合法性", bool(symbol) and symbol.endswith("USDT"), f"标的 {symbol}"):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"非法交易对 {symbol}")
 
         if not add_check("黑名单过滤", symbol not in {s.upper() for s in trading.symbol_blacklist}, f"{symbol} 未在黑名单"):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"{symbol} 位于黑名单")
+
+        sym_cd_active = bool((symbol_cooldown_info or {}).get("active", False)) and risk.symbol_loss_cooldown_hours > 0
+        if not add_check(
+            "单币止损冷静锁",
+            not sym_cd_active,
+            "无近期单币止损"
+            if not sym_cd_active
+            else f"{symbol} 刚止损，冷静锁剩余 {(symbol_cooldown_info or {}).get('remaining_minutes', 0)} 分钟",
+        ):
+            return RiskAuditResult(
+                approved=False,
+                checks=checks,
+                rejection_reason=f"{symbol} 处于单币止损冷静锁（剩余 {(symbol_cooldown_info or {}).get('remaining_minutes', 0)} 分钟），防同一币种反复挨打",
+            )
 
         already_active = any(p["symbol"] == symbol for p in open_positions) or any(
             o["symbol"] == symbol for o in pending_orders
@@ -136,8 +155,34 @@ class RiskEngine:
                 rejection_reason=f"已达最大同时持仓上限 ({total_slots}/{risk.max_open_positions})",
             )
 
-        # 4. Price Geometry & Stop-Loss Distance Validation
+        # 3B. BTC Extreme Trend Gate & Funding Rate Crowding Guard
         side = "LONG" if action == "OPEN_LONG" else "SHORT"
+        if risk.btc_trend_guard_enabled and btc_guard_context and symbol != "BTCUSDT":
+            bear_shock = bool(btc_guard_context.get("bear_shock", False))
+            bull_shock = bool(btc_guard_context.get("bull_shock", False))
+            btc_blocked = (side == "LONG" and bear_shock) or (side == "SHORT" and bull_shock)
+            btc_desc = str(btc_guard_context.get("summary", "BTC 走势正常，允许交易"))
+            if not add_check("BTC 大盘极端趋势闸门", not btc_blocked, btc_desc):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"BTC 极端大盘异动禁逆势开 {side}: {btc_desc}",
+                )
+
+        if risk.funding_guard_enabled and funding_rate_pct is not None:
+            in_settle_window = now.hour in (7, 15, 23) and now.minute >= 50
+            fr = float(funding_rate_pct)
+            thresh = 0.05 if in_settle_window else 0.08
+            funding_blocked = (side == "LONG" and fr >= thresh) or (side == "SHORT" and fr <= -thresh)
+            fr_desc = (
+                f"费率 {fr:+.4f}%（{'结算前10m窗口' if in_settle_window else '常态'}，安全）"
+                if not funding_blocked
+                else f"费率极端拥挤 {fr:+.4f}%（{'结算前10m窗口' if in_settle_window else '超 ±0.08% 阈值'}），禁顺拥挤方向开 {side}"
+            )
+            if not add_check("极端费率与结算窗口避险", not funding_blocked, fr_desc):
+                return RiskAuditResult(approved=False, checks=checks, rejection_reason=fr_desc)
+
+        # 4. Price Geometry & Stop-Loss Distance Validation
         order_type = str(decision.get("order_type", "LIMIT")).upper()
         if order_type not in ("MARKET", "LIMIT"):
             order_type = "LIMIT"
@@ -183,13 +228,24 @@ class RiskEngine:
             )
 
         sl_dist_pct = abs(entry - sl) / entry * 100.0
-        min_sl_pct = (atr_1h / entry * 100.0) * risk.min_sl_atr_multiple if atr_1h > 0 else 0.3
+        atr_1h_pct = (atr_1h / entry * 100.0) if (atr_1h > 0 and entry > 0) else 0.0
+        min_sl_pct = atr_1h_pct * risk.min_sl_atr_multiple if atr_1h_pct > 0 else 0.3
         is_fixed_margin = risk.position_sizing_mode == "fixed_margin"
 
+        effective_fixed_lev = float(risk.fixed_leverage)
         if is_fixed_margin:
-            fixed_lev = float(risk.fixed_leverage)
-            # Keep stop-loss safely inside isolated liquidation distance (~100/lev * 0.78 -> 3.9% at 20x)
-            max_safe_sl_pct = min(risk.max_sl_distance_pct, round((100.0 / max(fixed_lev, 1.0)) * 0.78, 2))
+            # High-volatility auto-deleverage: keep 10% margin untouched, step 20x -> 10x on wild coins (1H ATR >= 3.2%)
+            if risk.volatility_auto_deleverage and effective_fixed_lev > 10.0 and atr_1h_pct >= 3.2:
+                orig_lev = effective_fixed_lev
+                effective_fixed_lev = 10.0
+                add_check(
+                    "妖币波动率智能降杠杆",
+                    True,
+                    f"1H ATR={atr_1h_pct:.2f}% >= 3.2%，保持 {risk.fixed_margin_pct:.0f}% 保证金不变，杠杆由 {orig_lev:.0f}x 自动降至 10x 抗插针",
+                )
+
+            # Keep stop-loss safely inside isolated liquidation distance (~100/lev * 0.78 -> 3.9% at 20x, 7.8% at 10x)
+            max_safe_sl_pct = min(risk.max_sl_distance_pct, round((100.0 / max(effective_fixed_lev, 1.0)) * 0.78, 2))
             if sl_dist_pct > max_safe_sl_pct and sl_dist_pct <= max_safe_sl_pct * 1.45:
                 orig_sl_pct = sl_dist_pct
                 sl = entry * (1.0 - max_safe_sl_pct / 100.0) if side == "LONG" else entry * (1.0 + max_safe_sl_pct / 100.0)
@@ -197,18 +253,18 @@ class RiskEngine:
                 add_check(
                     "高杠杆防爆仓止损收紧",
                     True,
-                    f"{fixed_lev:.0f}x 逐仓模式自动将止损从 {orig_sl_pct:.2f}% 收紧至 {sl_dist_pct:.2f}%（远早于爆仓线）",
+                    f"{effective_fixed_lev:.0f}x 逐仓模式自动将止损从 {orig_sl_pct:.2f}% 收紧至 {sl_dist_pct:.2f}%（远早于爆仓线）",
                 )
             sl_ok = min_sl_pct <= sl_dist_pct <= max_safe_sl_pct
             if not add_check(
                 "止损宽度校验",
                 sl_ok,
-                f"止损距离 {sl_dist_pct:.2f}% ({fixed_lev:.0f}x 安全范围 {min_sl_pct:.2f}% ~ {max_safe_sl_pct:.2f}%)",
+                f"止损距离 {sl_dist_pct:.2f}% ({effective_fixed_lev:.0f}x 安全范围 {min_sl_pct:.2f}% ~ {max_safe_sl_pct:.2f}%)",
             ):
                 return RiskAuditResult(
                     approved=False,
                     checks=checks,
-                    rejection_reason=f"{fixed_lev:.0f}x 杠杆下止损距离 {sl_dist_pct:.2f}% 超出防爆仓安全范围 ({min_sl_pct:.2f}%~{max_safe_sl_pct:.2f}%)",
+                    rejection_reason=f"{effective_fixed_lev:.0f}x 杠杆下止损距离 {sl_dist_pct:.2f}% 超出防爆仓安全范围 ({min_sl_pct:.2f}%~{max_safe_sl_pct:.2f}%)",
                 )
         else:
             sl_ok = min_sl_pct <= sl_dist_pct <= risk.max_sl_distance_pct
@@ -244,7 +300,7 @@ class RiskEngine:
         effective_sl_frac = (sl_dist_pct / 100.0) + fee_and_slip_buffer
 
         if is_fixed_margin:
-            leverage = float(risk.fixed_leverage)
+            leverage = effective_fixed_lev
             margin_required = equity * (risk.fixed_margin_pct / 100.0)
             if margin_required > available_balance * 0.92:
                 margin_required = available_balance * 0.90

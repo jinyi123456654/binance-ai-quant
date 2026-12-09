@@ -596,6 +596,153 @@ def test_post_trade_review_coach_enriches_lesson(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
+    from datetime import datetime, timezone
+    from backend.trading.binance_broker import BinanceFuturesBroker
+
+    re = RiskEngine()
+    settings = AppSettings()
+    settings.risk.position_sizing_mode = "fixed_margin"
+    settings.risk.fixed_margin_pct = 10.0
+    settings.risk.fixed_leverage = 20.0
+    settings.risk.max_same_dir_risk_pct = 25.0
+    settings.risk.min_rr_ratio = 1.5
+    acc = {"daily_start_equity": 105.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+
+    base_dec = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "selected_strategy": "TREND_PULLBACK",
+        "market_regime": "TRENDING_UP",
+        "entry_price": 100.0,
+        "stop_loss": 97.5,
+        "take_profit_1": 104.0,
+        "take_profit_2": 108.0,
+    }
+
+    # 1. BTC Extreme Trend Gate blocks altcoin LONG during BTC bear shock, allows SHORT
+    a_btc = re.audit_decision(
+        settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
+        btc_guard_context={"bear_shock": True, "bull_shock": False, "summary": "BTC 15m(-1.1%)/1H(-1.6%) 共振急跌"},
+    )
+    assert a_btc.approved is False
+    assert "BTC" in a_btc.rejection_reason
+
+    # 2. Per-symbol loss cooldown blocks re-entry on recently stopped coin
+    a_cd = re.audit_decision(
+        settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
+        symbol_cooldown_info={"active": True, "remaining_minutes": 180},
+    )
+    assert a_cd.approved is False
+    assert "冷静锁" in a_cd.rejection_reason
+
+    # 3. Funding rate crowding guard blocks LONG inside 10m pre-settlement window at +0.06%
+    pre_settle = datetime(2026, 12, 9, 7, 55, tzinfo=timezone.utc)
+    a_fr = re.audit_decision(
+        settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
+        funding_rate_pct=0.06, now_utc=pre_settle,
+    )
+    assert a_fr.approved is False
+    assert "费率" in a_fr.rejection_reason
+
+    # 4. High-volatility wild coin (1H ATR = 3.8% >= 3.2%) auto-deleverages 20x -> 10x keeping 10% margin ($10.50)
+    wild_dec = dict(base_dec, stop_loss=94.5, take_profit_1=108.5, take_profit_2=114.0)  # 5.5% SL safe under 10x!
+    a_wild = re.audit_decision(settings, wild_dec, acc, 105.0, 105.0, [], [], 100.0, 3.8)
+    assert a_wild.approved is True
+    assert a_wild.sized_order is not None
+    assert a_wild.sized_order["leverage"] == 10.0
+    assert a_wild.sized_order["margin_usdt"] == pytest.approx(10.5, rel=1e-2)
+    assert a_wild.sized_order["notional_usdt"] == pytest.approx(105.0, rel=1e-2)
+
+    # 5. Post-TP1 Trailing Stop + DB symbol loss cooldown + Binance Income API exact PnL reconciliation
+    async def _run():
+        test_db = Database(tmp_path / "pro5.db")
+        await test_db.init()
+        broker = PaperBroker(test_db)
+        await test_db.ensure_account("paper", 1000.0)
+        open_r = await broker.execute_order(
+            settings,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "ETHUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "TREND_PULLBACK",
+                "regime": "TRENDING_UP",
+                "entry_price": 3000.0,
+                "stop_loss": 2940.0,
+                "tp1_price": 3060.0,
+                "tp2_price": 3300.0,
+                "quantity": 1.0,
+                "notional_usdt": 3000.0,
+                "margin_usdt": 150.0,
+                "leverage": 20.0,
+                "risk_usdt": 60.0,
+                "rr_ratio": 2.5,
+            },
+            current_price=3000.0,
+        )
+        # Hit TP1 at 3065 -> moves SL to breakeven (~3003.6)
+        await broker.process_market_ticks(settings, {"ETHUSDT": 3065.0})
+        pos1 = (await test_db.get_open_positions("paper"))[0]
+        assert pos1["tp1_hit"] == 1
+        be_sl = pos1["stop_loss"]
+
+        # Surge to 3220 (still below TP2 3300) with 15m ATR = 20 -> trail_dist = max(30, 38.64) = 38.64 -> new SL ~ 3181.36!
+        evs_tr = await broker.process_market_ticks(settings, {"ETHUSDT": 3220.0}, atr_15m_map={"ETHUSDT": 20.0})
+        assert any(e["type"] == "trailing_stop_moved" for e in evs_tr)
+        pos2 = (await test_db.get_open_positions("paper"))[0]
+        assert pos2["stop_loss"] > be_sl + 100.0
+
+        # Test per-symbol loss cooldown DB query after a real stop-loss
+        loss_r = await broker.execute_order(
+            settings,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "XRPUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "BREAKOUT",
+                "regime": "RANGING",
+                "entry_price": 1.0,
+                "stop_loss": 0.97,
+                "tp1_price": 1.05,
+                "tp2_price": 1.10,
+                "quantity": 200.0,
+                "notional_usdt": 200.0,
+                "margin_usdt": 10.0,
+                "leverage": 20.0,
+                "risk_usdt": 6.0,
+                "rr_ratio": 2.0,
+            },
+            current_price=1.0,
+        )
+        await broker.close_position(settings, loss_r["position_id"], 0.97, reason="硬止损触发(SL)")
+        cd = await test_db.get_recent_symbol_loss("paper", "XRPUSDT", within_hours=4.0)
+        assert cd is not None and cd["active"] is True
+
+        # Test Binance Income API exact PnL/fee/funding reconciliation
+        bn = BinanceFuturesBroker(test_db)
+
+        class FakeEx:
+            async def fapiPrivateGetIncome(self, params):
+                return [
+                    {"incomeType": "REALIZED_PNL", "income": "15.50"},
+                    {"incomeType": "COMMISSION", "income": "-0.42"},
+                    {"incomeType": "FUNDING_FEE", "income": "-0.18"},
+                ]
+
+        exact = await bn._fetch_exact_close_pnl(FakeEx(), "ETHUSDT", None)
+        assert exact is not None
+        assert exact["realized_pnl"] == pytest.approx(15.08, rel=1e-3)
+        assert exact["fees_paid"] == pytest.approx(0.42, rel=1e-3)
+        assert exact["funding_paid"] == pytest.approx(0.18, rel=1e-3)
+
+    asyncio.run(_run())
+
+
+
 
 
 

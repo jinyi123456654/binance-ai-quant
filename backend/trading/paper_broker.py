@@ -194,6 +194,7 @@ class PaperBroker:
         settings: AppSettings,
         prices: dict[str, float],
         funding_rates: dict[str, float] | None = None,
+        atr_15m_map: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         """Update mark prices, fill/expire pending limit orders, and enforce SL / TP1(+breakeven) / TP2."""
         events: list[dict[str, Any]] = []
@@ -335,6 +336,33 @@ class PaperBroker:
                 msg = f"{sym} 触及 TP1({tp1:g})！已自动止盈 {int(ratio*100)}% 仓位 (+${net_partial:.2f})，剩余仓位止损已移至保本位 {new_sl:g}"
                 events.append({"type": "tp1_partial", "symbol": sym, "message": msg})
                 continue
+
+            # Post-TP1 ATR Dynamic Trailing Stop (step SL forward to lock big wave profits)
+            if pos["tp1_hit"] and settings.risk.trailing_stop_after_tp1 and px > 0:
+                atr15 = float((atr_15m_map or {}).get(sym) or 0.0)
+                trail_dist = max(atr15 * 1.5, px * 0.012)
+                cand_sl = (px - trail_dist) if side == "LONG" else (px + trail_dist)
+                should_step = (
+                    (side == "LONG" and cand_sl >= sl * 1.004 and cand_sl < px * 0.996)
+                    or (side == "SHORT" and cand_sl <= sl * 0.996 and cand_sl > px * 1.004)
+                )
+                if should_step:
+                    new_trail_sl = round(cand_sl, 6)
+                    unreal = (px - entry) * rem_qty if side == "LONG" else (entry - px) * rem_qty
+                    await self.db.update_position(
+                        pos["id"],
+                        stop_loss=new_trail_sl,
+                        mark_price=round(px, 6),
+                        unrealized_pnl=round(unreal, 4),
+                    )
+                    events.append(
+                        {
+                            "type": "trailing_stop_moved",
+                            "symbol": sym,
+                            "message": f"{sym} TP1 后移动追踪止盈推进：硬止损已步进至 {new_trail_sl:g} 锁住波段利润",
+                        }
+                    )
+                    continue
 
             # Regular mark-to-market update
             unreal = (px - entry) * rem_qty if side == "LONG" else (entry - px) * rem_qty

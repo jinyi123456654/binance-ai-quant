@@ -852,12 +852,14 @@ function hydrateSettingsForms(s) {
   document.querySelectorAll(".preset-card").forEach((c) => c.classList.toggle("active", c.dataset.preset === r.preset && r.position_sizing_mode !== "fixed_margin"));
   const modeSel = document.getElementById("position_sizing_mode");
   if (modeSel) modeSel.value = r.position_sizing_mode || "risk_based";
-  ["fixed_margin_pct", "fixed_leverage", "risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio"].forEach((k) => {
+  ["fixed_margin_pct", "fixed_leverage", "risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio", "symbol_loss_cooldown_hours"].forEach((k) => {
     const el = document.getElementById(k);
     if (el && r[k] !== undefined) el.value = r[k];
   });
-  document.getElementById("auto_breakeven_after_tp1").checked = Boolean(r.auto_breakeven_after_tp1);
-  document.getElementById("macro_blackout_enabled").checked = Boolean(r.macro_blackout_enabled);
+  ["auto_breakeven_after_tp1", "trailing_stop_after_tp1", "btc_trend_guard_enabled", "volatility_auto_deleverage", "funding_guard_enabled", "macro_blackout_enabled"].forEach((k) => {
+    const el = document.getElementById(k);
+    if (el) el.checked = Boolean(r[k]);
+  });
   updateSizingModeUI();
 
   // LLM form
@@ -1127,7 +1129,12 @@ document.addEventListener("DOMContentLoaded", () => {
       max_consecutive_losses: Number(document.getElementById("max_consecutive_losses").value),
       min_rr_ratio: Number(document.getElementById("min_rr_ratio").value),
       tp1_close_ratio: Number(document.getElementById("tp1_close_ratio").value),
+      symbol_loss_cooldown_hours: Number(document.getElementById("symbol_loss_cooldown_hours")?.value ?? 4),
       auto_breakeven_after_tp1: document.getElementById("auto_breakeven_after_tp1").checked,
+      trailing_stop_after_tp1: Boolean(document.getElementById("trailing_stop_after_tp1")?.checked),
+      btc_trend_guard_enabled: Boolean(document.getElementById("btc_trend_guard_enabled")?.checked),
+      volatility_auto_deleverage: Boolean(document.getElementById("volatility_auto_deleverage")?.checked),
+      funding_guard_enabled: Boolean(document.getElementById("funding_guard_enabled")?.checked),
       macro_blackout_enabled: document.getElementById("macro_blackout_enabled").checked,
     };
     try {

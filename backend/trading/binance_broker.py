@@ -336,8 +336,58 @@ class BinanceFuturesBroker:
             logger.warning("TP2 conditional order warning for %s: %s", ccxt_sym, exc)
         return str(sl_order.get("id", "")), tp1_id
 
-    async def sync_exchange_state(self, settings: AppSettings, mode: str) -> list[dict[str, Any]]:
-        """Reconcile pending limits, live mark prices, TP1 partial fills (move SL to breakeven), and exchange exits."""
+    async def _fetch_exact_close_pnl(
+        self,
+        exchange: ccxt.binanceusdm,
+        binance_sym: str,
+        opened_at: str | None,
+    ) -> dict[str, float] | None:
+        """Query Binance USD-M Income History for exact realized PnL, commissions, and funding fees."""
+        try:
+            start_ms = None
+            if opened_at:
+                dt = datetime.fromisoformat(opened_at)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                start_ms = max(0, int(dt.timestamp() * 1000) - 60_000)
+            params: dict[str, Any] = {"symbol": binance_sym, "limit": 100}
+            if start_ms:
+                params["startTime"] = start_ms
+            rows = await exchange.fapiPrivateGetIncome(params)
+            if not isinstance(rows, list) or not rows:
+                return None
+            raw_pnl = 0.0
+            fees = 0.0
+            funding_paid = 0.0
+            saw_pnl = False
+            for r in rows:
+                itype = str(r.get("incomeType") or "").upper()
+                amt = float(r.get("income") or 0.0)
+                if itype == "REALIZED_PNL":
+                    raw_pnl += amt
+                    saw_pnl = True
+                elif itype == "COMMISSION":
+                    fees += -amt  # Binance reports commission as negative
+                elif itype == "FUNDING_FEE":
+                    funding_paid += -amt  # Negative income = funding paid
+            if not saw_pnl:
+                return None
+            return {
+                "realized_pnl": round(raw_pnl - fees, 4),
+                "fees_paid": round(max(0.0, fees), 4),
+                "funding_paid": round(funding_paid, 4),
+            }
+        except Exception as exc:
+            logger.debug("Exact Binance income reconciliation fallback for %s: %s", binance_sym, exc)
+            return None
+
+    async def sync_exchange_state(
+        self,
+        settings: AppSettings,
+        mode: str,
+        atr_15m_map: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reconcile pending limits, live mark prices, TP1 partial fills, post-TP1 trailing stops, and exact Binance exits."""
         open_pos = await self.db.get_open_positions(mode)
         pending = await self.db.get_pending_orders(mode)
         if not open_pos and not pending:
@@ -486,17 +536,31 @@ class BinanceFuturesBroker:
                     rem_qty = float(pos["remaining_qty"])
                     est_pnl = (last_px - entry) * rem_qty if pos["side"] == "LONG" else (entry - last_px) * rem_qty
                     total_pnl = round(float(pos["realized_pnl"]) + est_pnl, 2)
+                    fees_paid = float(pos.get("fees_paid") or 0.0)
+                    funding_paid = float(pos.get("funding_paid") or 0.0)
+                    reconciled_tag = "预估"
+
+                    exact = await self._fetch_exact_close_pnl(exchange, sym, pos.get("opened_at"))
+                    if exact is not None:
+                        total_pnl = round(exact["realized_pnl"], 2)
+                        fees_paid = exact["fees_paid"]
+                        funding_paid = exact["funding_paid"]
+                        reconciled_tag = "币安真实账单已核对"
+
+                    net_after_funding = round(total_pnl - funding_paid, 2)
                     await self.db.update_position(
                         pos["id"],
                         status="CLOSED",
                         mark_price=last_px,
                         remaining_qty=0.0,
                         realized_pnl=total_pnl,
+                        fees_paid=fees_paid,
+                        funding_paid=funding_paid,
                         unrealized_pnl=0.0,
                         close_reason="交易所端止损/止盈已成交",
                         closed_at=utc_now_iso(),
                     )
-                    outcome = "WIN" if total_pnl > 0.5 else ("BREAKEVEN" if total_pnl >= -0.5 else "LOSS")
+                    outcome = "WIN" if net_after_funding > 0.5 else ("BREAKEVEN" if net_after_funding >= -0.5 else "LOSS")
                     lesson_id = await self.db.save_lesson(
                         {
                             "mode": mode,
@@ -505,11 +569,11 @@ class BinanceFuturesBroker:
                             "side": pos["side"],
                             "strategy": pos["strategy"],
                             "regime": pos["regime"],
-                            "pnl_usdt": total_pnl,
-                            "pnl_pct": round(total_pnl / max(float(pos.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
+                            "pnl_usdt": net_after_funding,
+                            "pnl_pct": round(net_after_funding / max(float(pos.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
                             "outcome": outcome,
                             "close_reason": "交易所端止损/止盈已成交",
-                            "lesson_summary": f"[{mode.upper()}] {sym} {pos['side']} ({pos['strategy']}) 交易所端平仓 @ {last_px:g}，预估盈亏 {total_pnl:+.2f} USDT。",
+                            "lesson_summary": f"[{mode.upper()}] {sym} {pos['side']} ({pos['strategy']}) 交易所端平仓 @ {last_px:g}，净盈亏 {net_after_funding:+.2f} USDT（{reconciled_tag}，手续费 ${fees_paid:.2f}）。",
                         }
                     )
                     events.append(
@@ -518,7 +582,7 @@ class BinanceFuturesBroker:
                             "symbol": sym,
                             "position_id": pos["id"],
                             "lesson_id": lesson_id,
-                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（约 {total_pnl:+.2f} USDT），残留条件单已自动清理",
+                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（净盈亏 {net_after_funding:+.2f} USDT · {reconciled_tag}），残留条件单已自动清理",
                         }
                     )
                     continue
@@ -570,6 +634,49 @@ class BinanceFuturesBroker:
                     except Exception as exc:
                         logger.warning("Failed to replace SL to breakeven on exchange for %s: %s", sym, exc)
 
+                # Post-TP1 ATR Dynamic Trailing Stop (step exchange-side SL forward to lock big trend profits)
+                if pos["tp1_hit"] and settings.risk.trailing_stop_after_tp1 and mark_px > 0:
+                    cur_sl = float(pos["stop_loss"])
+                    atr15 = float((atr_15m_map or {}).get(sym) or 0.0)
+                    trail_dist = max(atr15 * 1.5, mark_px * 0.012)
+                    cand_sl = (mark_px - trail_dist) if pos["side"] == "LONG" else (mark_px + trail_dist)
+                    should_step = (
+                        (pos["side"] == "LONG" and cand_sl >= cur_sl * 1.004 and cand_sl < mark_px * 0.996)
+                        or (pos["side"] == "SHORT" and cand_sl <= cur_sl * 0.996 and cand_sl > mark_px * 1.004)
+                    )
+                    if should_step:
+                        trail_px = float(exchange.price_to_precision(ccxt_sym, cand_sl))
+                        close_side = "sell" if pos["side"] == "LONG" else "buy"
+                        try:
+                            if pos.get("exchange_sl_id"):
+                                await exchange.cancel_order(pos["exchange_sl_id"], ccxt_sym)
+                            tr_sl = await exchange.create_order(
+                                ccxt_sym,
+                                "STOP_MARKET",
+                                close_side,
+                                live_qty,
+                                None,
+                                params={"stopPrice": trail_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                            )
+                            await self.db.update_position(
+                                pos["id"],
+                                stop_loss=trail_px,
+                                exchange_sl_id=str(tr_sl.get("id", "")),
+                                remaining_qty=live_qty,
+                                mark_price=mark_px,
+                                unrealized_pnl=round(unreal, 4),
+                            )
+                            events.append(
+                                {
+                                    "type": "trailing_stop_moved",
+                                    "symbol": sym,
+                                    "message": f"[{mode.upper()}] {sym} TP1 后移动追踪止盈推进：币安硬止损已步进至 {trail_px:g} 锁住波段利润",
+                                }
+                            )
+                            continue
+                        except Exception as exc:
+                            logger.warning("Trailing stop update warning for %s: %s", sym, exc)
+
                 await self.db.update_position(
                     pos["id"],
                     remaining_qty=live_qty,
@@ -618,17 +725,29 @@ class BinanceFuturesBroker:
                 rem_qty = float(row["remaining_qty"] or row["quantity"])
                 est_pnl = (exit_px - entry) * rem_qty if row["side"] == "LONG" else (entry - exit_px) * rem_qty
                 total_pnl = round(float(row["realized_pnl"] or 0.0) + est_pnl, 2)
+                fees_paid = float(row.get("fees_paid") or 0.0)
+                funding_paid = float(row.get("funding_paid") or 0.0)
+
+                exact = await self._fetch_exact_close_pnl(exchange, binance_sym, row.get("opened_at"))
+                if exact is not None:
+                    total_pnl = round(exact["realized_pnl"], 2)
+                    fees_paid = exact["fees_paid"]
+                    funding_paid = exact["funding_paid"]
+                net_after_funding = round(total_pnl - funding_paid, 2)
+
                 await self.db.update_position(
                     row["id"],
                     status="CLOSED",
                     mark_price=exit_px,
                     remaining_qty=0.0,
                     realized_pnl=total_pnl,
+                    fees_paid=fees_paid,
+                    funding_paid=funding_paid,
                     unrealized_pnl=0.0,
                     close_reason=reason,
                     closed_at=utc_now_iso(),
                 )
-                outcome = "WIN" if total_pnl > 0.5 else ("BREAKEVEN" if total_pnl >= -0.5 else "LOSS")
+                outcome = "WIN" if net_after_funding > 0.5 else ("BREAKEVEN" if net_after_funding >= -0.5 else "LOSS")
                 lid = await self.db.save_lesson(
                     {
                         "mode": mode,
@@ -637,11 +756,11 @@ class BinanceFuturesBroker:
                         "side": row["side"],
                         "strategy": row["strategy"],
                         "regime": row["regime"],
-                        "pnl_usdt": total_pnl,
-                        "pnl_pct": round(total_pnl / max(float(row.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
+                        "pnl_usdt": net_after_funding,
+                        "pnl_pct": round(net_after_funding / max(float(row.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
                         "outcome": outcome,
                         "close_reason": reason,
-                        "lesson_summary": f"[{mode.upper()}] {binance_sym} {row['side']} ({row['strategy']}) 平仓 @ {exit_px:g}，预估盈亏 {total_pnl:+.2f} USDT，原因：{reason}。",
+                        "lesson_summary": f"[{mode.upper()}] {binance_sym} {row['side']} ({row['strategy']}) 平仓 @ {exit_px:g}，净盈亏 {net_after_funding:+.2f} USDT（手续费 ${fees_paid:.2f}），原因：{reason}。",
                     }
                 )
                 closed_ids.append(int(row["id"]))

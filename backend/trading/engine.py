@@ -162,8 +162,69 @@ class TradingEngine:
                 "exchange_error": str(exc),
             }
 
+    async def _get_tp1_atr15_map(self, open_pos: list[dict[str, Any]]) -> dict[str, float]:
+        """Fetch 15m ATR for open positions that already hit TP1 (throttled every 60s)."""
+        tp1_syms = list({p["symbol"] for p in open_pos if p.get("tp1_hit")})
+        if not tp1_syms:
+            return {}
+        now_ts = time.time()
+        cache = getattr(self, "_atr15_cache", {})
+        cache_ts = getattr(self, "_atr15_cache_ts", 0.0)
+        if (now_ts - cache_ts) < 60 and all(s in cache for s in tp1_syms):
+            return cache
+        from backend.market.indicators import summarize_timeframe
+
+        out: dict[str, float] = {}
+        for sym in tp1_syms:
+            try:
+                df15 = await self.market.get_klines(sym, "15m", 30)
+                out[sym] = float(summarize_timeframe(df15, "15m").get("atr14") or 0.0)
+            except Exception:
+                out[sym] = 0.0
+        self._atr15_cache = out
+        self._atr15_cache_ts = now_ts
+        return out
+
+    async def _compute_btc_guard_context(self) -> dict[str, Any]:
+        """Evaluate BTC 15m + 1H resonant extreme shock (never blocks normal chop)."""
+        from backend.market.indicators import summarize_timeframe
+
+        try:
+            df15, df1h = await asyncio.gather(
+                self.market.get_klines("BTCUSDT", "15m", 35),
+                self.market.get_klines("BTCUSDT", "1h", 35),
+            )
+            s15 = summarize_timeframe(df15, "15m")
+            s1h = summarize_timeframe(df1h, "1h")
+            c15_now = float(df15["Close"].iloc[-1])
+            c15_prev = float(df15["Close"].iloc[-3]) if len(df15) >= 3 else c15_now
+            chg_15m = round((c15_now - c15_prev) / max(c15_prev, 1e-9) * 100.0, 2)
+            c1h_now = float(df1h["Close"].iloc[-1])
+            c1h_prev = float(df1h["Close"].iloc[-2]) if len(df1h) >= 2 else c1h_now
+            chg_1h = round((c1h_now - c1h_prev) / max(c1h_prev, 1e-9) * 100.0, 2)
+
+            below_both = s15["price"] < s15["ema20"] and s1h["price"] < s1h["ema20"]
+            above_both = s15["price"] > s15["ema20"] and s1h["price"] > s1h["ema20"]
+            bear_shock = below_both and (chg_1h <= -1.2 or chg_15m <= -0.8)
+            bull_shock = above_both and (chg_1h >= 1.2 or chg_15m >= 0.8)
+            if bear_shock:
+                summary = f"BTC 15m({chg_15m:+.2f}%)/1H({chg_1h:+.2f}%) 共振跌破均线急跌"
+            elif bull_shock:
+                summary = f"BTC 15m({chg_15m:+.2f}%)/1H({chg_1h:+.2f}%) 共振突破均线急拉"
+            else:
+                summary = f"BTC 15m({chg_15m:+.2f}%)/1H({chg_1h:+.2f}%) 正常波动，允许山寨开仓"
+            return {
+                "bear_shock": bear_shock,
+                "bull_shock": bull_shock,
+                "chg_15m_pct": chg_15m,
+                "chg_1h_pct": chg_1h,
+                "summary": summary,
+            }
+        except Exception:
+            return {"bear_shock": False, "bull_shock": False, "summary": "BTC 趋势数据跳过，允许交易"}
+
     async def tick_positions(self) -> list[dict[str, Any]]:
-        """Update mark prices and enforce SL / TP1(+breakeven) / TP2 / limit fills across paper, demo, and live modes."""
+        """Update mark prices and enforce SL / TP1(+breakeven) / Post-TP1 Trailing Stop / TP2 / limit fills."""
         settings = self.cfg_mgr.settings
         mode = settings.trading.mode
         events: list[dict[str, Any]] = []
@@ -174,10 +235,13 @@ class TradingEngine:
             symbols = list({p["symbol"] for p in open_pos} | {o["symbol"] for o in pending})
             if symbols:
                 prices = await self.market.get_mark_prices(symbols)
-                events = await self.paper_broker.process_market_ticks(settings, prices)
+                atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
+                events = await self.paper_broker.process_market_ticks(settings, prices, atr_15m_map=atr15_map)
         else:
             try:
-                events = await self.binance_broker.sync_exchange_state(settings, mode)
+                open_pos = await self.db.get_open_positions(mode)
+                atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
+                events = await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
             except Exception as exc:
                 logger.warning("Exchange state sync error (%s): %s", mode, exc)
 
@@ -602,11 +666,22 @@ class TradingEngine:
             live_hub.set_node(
                 "risk_executor",
                 "working",
-                f"硬风控官正在审查 {action} {chosen_symbol}（以损定仓 + 12 条风控红线）...",
+                f"硬风控官正在审查 {action} {chosen_symbol}（全套职业风控红线 + 防爆仓护盾）...",
                 model="Deterministic Guard",
                 log_level="INFO",
             )
             acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+            btc_guard = await self._compute_btc_guard_context() if action in ("OPEN_LONG", "OPEN_SHORT") else None
+            funding_pct = (
+                sym_bundle["derivatives"].get("funding_rate_pct")
+                if sym_bundle and isinstance(sym_bundle.get("derivatives"), dict)
+                else None
+            )
+            sym_cooldown = (
+                await self.db.get_recent_symbol_loss(mode, chosen_symbol, settings.risk.symbol_loss_cooldown_hours)
+                if chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT")
+                else None
+            )
             audit = self.risk.audit_decision(
                 settings=settings,
                 decision=decision,
@@ -618,6 +693,9 @@ class TradingEngine:
                 current_price=current_price,
                 atr_1h=atr_1h,
                 macro_blackout=committee_out.get("macro_blackout"),
+                btc_guard_context=btc_guard,
+                funding_rate_pct=funding_pct,
+                symbol_cooldown_info=sym_cooldown,
             )
 
             exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"

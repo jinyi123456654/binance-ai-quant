@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_8" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_9" />
 </head>
 <body>
   <div class="app-shell">
@@ -431,8 +431,25 @@
                 <label for="tp1_close_ratio">TP1 到达自动止盈比例 (0.1~0.9)</label>
                 <input type="number" step="0.1" min="0.1" max="0.9" id="tp1_close_ratio" />
               </div>
+              <div class="field">
+                <label for="symbol_loss_cooldown_hours">单币止损冷静锁 (小时，0=关闭，推荐 4)</label>
+                <input type="number" step="0.5" min="0" max="48" id="symbol_loss_cooldown_hours" />
+              </div>
+              <div class="section-divider field-full">职业交易员实战护盾（默认开启，可随时单独开关）</div>
               <div class="field checkbox-field">
                 <label><input type="checkbox" id="auto_breakeven_after_tp1" /> TP1 止盈后自动将剩余仓位止损移至保本位</label>
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="trailing_stop_after_tp1" /> TP1 后开启 ATR 动态移动追踪止盈（价格顺势新高/新低时自动阶梯锁盈）</label>
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="btc_trend_guard_enabled" /> 开启 BTC 大盘极端趋势闸门（仅 BTC 15m+1H 共振急跌/急拉时禁止山寨逆势开仓）</label>
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="volatility_auto_deleverage" /> 20x 妖币高波动智能降杠杆（1H ATR ≥ 3.2% 时保持 10% 本金不变，自动降至 10x 抗插针）</label>
+              </div>
+              <div class="field checkbox-field">
+                <label><input type="checkbox" id="funding_guard_enabled" /> 开启极端资金费率与结算前 10 分钟拥挤避险（防费率插针收割）</label>
               </div>
               <div class="field checkbox-field">
                 <label><input type="checkbox" id="macro_blackout_enabled" /> 开启美国重大宏观数据发布窗口自动禁开新仓</label>
@@ -606,6 +623,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_8"></script>
+  <script src="/static/app.js?v=20261209_9"></script>
 </body>
 </html>

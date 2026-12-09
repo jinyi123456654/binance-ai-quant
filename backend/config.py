@@ -42,6 +42,11 @@ class RiskConfig(BaseModel):
     min_sl_atr_multiple: float = Field(default=0.35, ge=0.1, le=3.0)
     tp1_close_ratio: float = Field(default=0.5, ge=0.1, le=0.9)
     auto_breakeven_after_tp1: bool = True
+    trailing_stop_after_tp1: bool = True
+    btc_trend_guard_enabled: bool = True
+    symbol_loss_cooldown_hours: float = Field(default=4.0, ge=0.0, le=48.0)
+    volatility_auto_deleverage: bool = True
+    funding_guard_enabled: bool = True
     macro_blackout_enabled: bool = True
     macro_blackout_minutes: int = Field(default=30, ge=5, le=120)
 
