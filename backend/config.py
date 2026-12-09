@@ -155,7 +155,7 @@ class TradingConfig(BaseModel):
     live_confirmed: bool = False
     paused: bool = False
     initial_paper_balance: float = Field(default=10000.0, ge=100.0, le=10_000_000.0)
-    top_n_market_cap: int = Field(default=30, ge=5, le=50)
+    top_n_market_cap: int = Field(default=50, ge=5, le=100)
     radar_top_k: int = Field(default=4, ge=1, le=8)
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
     committee_interval_minutes: int = Field(default=60, ge=15, le=240)

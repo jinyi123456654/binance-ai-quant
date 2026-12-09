@@ -17,11 +17,13 @@ logger = logging.getLogger(__name__)
 STABLECOINS_AND_WRAPPED = {
     "USDT", "USDC", "FDUSD", "USDE", "DAI", "TUSD", "USDD", "PYUSD", "FRAX",
     "BUSD", "GUSD", "RLUSD", "USD1", "USDP", "EURC", "EURT", "CRVUSD", "LUSD",
-    "WBTC", "STETH", "WSTETH", "WETH", "WEETH", "CBETH", "RETH", "WBETH", "USDS",
-    "SUSDE", "SUSDS", "CBBTC", "JITOSOL", "BNSOL", "LEO", "FIGR_HELOC",
+    "USDS", "SUSDE", "SUSDS", "USD0", "BFUSD", "USDT0", "GHO", "AUSD", "USDY",
+    "USDL", "USR", "USDF", "USDG", "CUSD", "SUSD", "ZUSD", "XUSD", "EURS",
+    "WBTC", "STETH", "WSTETH", "WETH", "WEETH", "CBETH", "RETH", "WBETH",
+    "CBBTC", "JITOSOL", "BNSOL", "LEO", "FIGR_HELOC", "LBTC", "SOLVBTC",
 }
 
-FALLBACK_TOP30: list[dict[str, Any]] = [
+FALLBACK_TOP50: list[dict[str, Any]] = [
     {"symbol": "BTCUSDT", "base": "BTC", "name": "Bitcoin", "rank": 1, "market_cap": 1_850_000_000_000, "fdv": 1_980_000_000_000},
     {"symbol": "ETHUSDT", "base": "ETH", "name": "Ethereum", "rank": 2, "market_cap": 410_000_000_000, "fdv": 410_000_000_000},
     {"symbol": "XRPUSDT", "base": "XRP", "name": "XRP", "rank": 3, "market_cap": 135_000_000_000, "fdv": 235_000_000_000},
@@ -52,36 +54,57 @@ FALLBACK_TOP30: list[dict[str, Any]] = [
     {"symbol": "FILUSDT", "base": "FIL", "name": "Filecoin", "rank": 28, "market_cap": 3_300_000_000, "fdv": 11_000_000_000},
     {"symbol": "ATOMUSDT", "base": "ATOM", "name": "Cosmos", "rank": 29, "market_cap": 3_100_000_000, "fdv": 3_100_000_000},
     {"symbol": "INJUSDT", "base": "INJ", "name": "Injective", "rank": 30, "market_cap": 2_800_000_000, "fdv": 2_900_000_000},
+    {"symbol": "OPUSDT", "base": "OP", "name": "Optimism", "rank": 31, "market_cap": 2_650_000_000, "fdv": 8_200_000_000},
+    {"symbol": "VETUSDT", "base": "VET", "name": "VeChain", "rank": 32, "market_cap": 2_550_000_000, "fdv": 2_600_000_000},
+    {"symbol": "ALGOUSDT", "base": "ALGO", "name": "Algorand", "rank": 33, "market_cap": 2_450_000_000, "fdv": 2_900_000_000},
+    {"symbol": "STXUSDT", "base": "STX", "name": "Stacks", "rank": 34, "market_cap": 2_350_000_000, "fdv": 2_700_000_000},
+    {"symbol": "IMXUSDT", "base": "IMX", "name": "Immutable", "rank": 35, "market_cap": 2_250_000_000, "fdv": 2_700_000_000},
+    {"symbol": "GRTUSDT", "base": "GRT", "name": "The Graph", "rank": 36, "market_cap": 2_150_000_000, "fdv": 2_400_000_000},
+    {"symbol": "SEIUSDT", "base": "SEI", "name": "Sei", "rank": 37, "market_cap": 2_050_000_000, "fdv": 4_600_000_000},
+    {"symbol": "WLDUSDT", "base": "WLD", "name": "Worldcoin", "rank": 38, "market_cap": 1_950_000_000, "fdv": 18_000_000_000},
+    {"symbol": "THETAUSDT", "base": "THETA", "name": "Theta Network", "rank": 39, "market_cap": 1_900_000_000, "fdv": 1_900_000_000},
+    {"symbol": "TIAUSDT", "base": "TIA", "name": "Celestia", "rank": 40, "market_cap": 1_850_000_000, "fdv": 5_200_000_000},
+    {"symbol": "RUNEUSDT", "base": "RUNE", "name": "THORChain", "rank": 41, "market_cap": 1_800_000_000, "fdv": 2_100_000_000},
+    {"symbol": "LDOUSDT", "base": "LDO", "name": "Lido DAO", "rank": 42, "market_cap": 1_750_000_000, "fdv": 1_950_000_000},
+    {"symbol": "ENAUSDT", "base": "ENA", "name": "Ethena", "rank": 43, "market_cap": 1_700_000_000, "fdv": 8_500_000_000},
+    {"symbol": "ONDOUSDT", "base": "ONDO", "name": "Ondo", "rank": 44, "market_cap": 1_650_000_000, "fdv": 10_500_000_000},
+    {"symbol": "JUPUSDT", "base": "JUP", "name": "Jupiter", "rank": 45, "market_cap": 1_600_000_000, "fdv": 8_000_000_000},
+    {"symbol": "ARUSDT", "base": "AR", "name": "Arweave", "rank": 46, "market_cap": 1_550_000_000, "fdv": 1_550_000_000},
+    {"symbol": "GALAUSDT", "base": "GALA", "name": "Gala", "rank": 47, "market_cap": 1_500_000_000, "fdv": 1_600_000_000},
+    {"symbol": "SANDUSDT", "base": "SAND", "name": "The Sandbox", "rank": 48, "market_cap": 1_450_000_000, "fdv": 1_800_000_000},
+    {"symbol": "PYTHUSDT", "base": "PYTH", "name": "Pyth Network", "rank": 49, "market_cap": 1_400_000_000, "fdv": 3_800_000_000},
+    {"symbol": "XMRUSDT", "base": "XMR", "name": "Monero", "rank": 50, "market_cap": 3_200_000_000, "fdv": 3_200_000_000},
 ]
 
 
 class Top30Screener:
-    """Maintains dynamic Top-30 non-stablecoin market cap universe and runs L1 quantitative radar."""
+    """Maintains dynamic Top-N (30/50/100) non-stablecoin market cap universe and runs L1 quantitative radar."""
 
     def __init__(self, market: BinanceMarketClient) -> None:
         self.market = market
         self._universe_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
 
     async def get_top_n_universe(
-        self, top_n: int = 30, blacklist: list[str] | None = None, force_refresh: bool = False
+        self, top_n: int = 50, blacklist: list[str] | None = None, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
         now = time.time()
         blacklist_set = {s.upper() for s in (blacklist or [])}
         cached_ts, cached_list = self._universe_cache
-        if not force_refresh and cached_list and (now - cached_ts) < 21600:  # 6 hours cache
-            return [c for c in cached_list if c["symbol"] not in blacklist_set][:top_n]
+        filtered_cache = [c for c in cached_list if c["symbol"] not in blacklist_set]
+        if not force_refresh and len(filtered_cache) >= top_n and (now - cached_ts) < 21600:  # 6 hours cache
+            return filtered_cache[:top_n]
 
         active_perps = await self.market.get_active_usdt_perpetuals()
         universe: list[dict[str, Any]] = []
 
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
+            async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.get(
                     "https://api.coingecko.com/api/v3/coins/markets",
                     params={
                         "vs_currency": "usd",
                         "order": "market_cap_desc",
-                        "per_page": 70,
+                        "per_page": 250,
                         "page": 1,
                         "sparkline": "false",
                     },
@@ -115,14 +138,14 @@ class Top30Screener:
                                 "circulating_ratio": circ_ratio,
                             }
                         )
-                        if len(universe) >= 45:
+                        if len(universe) >= 120:
                             break
         except Exception as exc:
-            logger.warning("CoinGecko Top-30 fetch failed, falling back to curated list: %s", exc)
+            logger.warning("CoinGecko Top-N fetch failed, falling back to curated list: %s", exc)
 
         if len(universe) < 10:
             universe = []
-            for item in FALLBACK_TOP30:
+            for item in FALLBACK_TOP50:
                 entry = dict(item)
                 mcap = entry["market_cap"]
                 fdv = entry["fdv"]
@@ -135,12 +158,12 @@ class Top30Screener:
 
     async def run_radar_scan(
         self,
-        top_n: int = 30,
+        top_n: int = 50,
         top_k: int = 4,
         blacklist: list[str] | None = None,
         news_mentions: dict[str, int] | None = None,
     ) -> dict[str, Any]:
-        """L1 quantitative radar scan across Top-30 universe to pick highest-opportunity Top-K coins."""
+        """L1 quantitative radar scan across Top-N (30/50/100) universe to pick highest-opportunity Top-K coins."""
         universe = await self.get_top_n_universe(top_n=top_n, blacklist=blacklist)
         tickers = await self.market.get_24h_tickers()
         news_mentions = news_mentions or {}
@@ -149,7 +172,7 @@ class Top30Screener:
         btc_price = float(btc_ticker.get("price", 0.0))
         btc_chg = float(btc_ticker.get("change_pct", 0.0))
 
-        sem = asyncio.Semaphore(6)
+        sem = asyncio.Semaphore(10)
 
         async def score_coin(coin: dict[str, Any]) -> dict[str, Any]:
             sym = coin["symbol"]

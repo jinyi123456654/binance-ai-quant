@@ -119,12 +119,12 @@
             <div class="action-bar-info">
               <span class="btc-ticker mono" id="btc-benchmark">BTC --</span>
               <span class="divider-dot">·</span>
-              <span class="muted" id="radar-updated">尚未扫描前 30 币种雷达</span>
+              <span class="muted" id="radar-updated">尚未扫描市值雷达</span>
             </div>
             <div class="action-bar-btns">
-              <button class="btn btn-secondary" id="btn-run-radar">立即扫描前 30 雷达</button>
+              <button class="btn btn-secondary" id="btn-run-radar">立即扫描雷达</button>
               <button class="btn btn-secondary" id="btn-run-demo">免 Key 演示演练 (看图+模拟开单)</button>
-              <button class="btn btn-primary" id="btn-run-committee">立即召集 Gemini 投委会</button>
+              <button class="btn btn-primary" id="btn-run-committee">立即召集 AI 投委会</button>
             </div>
           </div>
 
@@ -151,12 +151,17 @@
             </div>
           </div>
 
-          <!-- Top-30 Radar Table + System Activity -->
+          <!-- Top-N Radar Table + System Activity -->
           <div class="two-col-main">
             <div class="panel">
               <div class="panel-header">
-                <h2>市值前 30 量化雷达（剔除稳定币）</h2>
-                <span class="panel-meta" id="radar-count">Top 30 实时筛选</span>
+                <h2 id="radar-panel-title">市值前 50 量化雷达（剔除稳定币）</h2>
+                <div class="action-bar-btns" style="align-items:center;">
+                  <button class="btn btn-secondary btn-sm topn-quick-btn" data-topn="30">前30</button>
+                  <button class="btn btn-secondary btn-sm topn-quick-btn" data-topn="50">前50</button>
+                  <button class="btn btn-secondary btn-sm topn-quick-btn" data-topn="100">前100</button>
+                  <span class="panel-meta" id="radar-count">Top 50 实时筛选</span>
+                </div>
               </div>
               <div class="table-wrap">
                 <table class="data-table">
@@ -434,8 +439,8 @@
                   </div>
                   <div class="field-row">
                     <div class="field">
-                      <label for="top_n_market_cap">监控市值前 N 币种</label>
-                      <input type="number" id="top_n_market_cap" min="5" max="50" />
+                      <label for="top_n_market_cap">监控市值前 N 币种 (5~100, 剔除稳定币)</label>
+                      <input type="number" id="top_n_market_cap" min="5" max="100" />
                     </div>
                     <div class="field">
                       <label for="radar_top_k">每次精研 Top K 候选</label>

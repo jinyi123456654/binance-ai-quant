@@ -235,17 +235,27 @@ function renderOverview(d) {
       .join("");
   }
 
+  // Dynamic Top-N Radar Header & Quick Switch Highlight
+  const topN = Number(d.settings?.trading?.top_n_market_cap || 50);
+  const titleEl = document.getElementById("radar-panel-title");
+  if (titleEl) titleEl.textContent = `市值前 ${topN} 量化雷达（剔除稳定币）`;
+  document.querySelectorAll(".topn-quick-btn").forEach((btn) => {
+    const active = Number(btn.dataset.topn) === topN;
+    btn.classList.toggle("btn-primary", active);
+    btn.classList.toggle("btn-secondary", !active);
+  });
+
   // Latest Radar
   const radar = d.latest_radar;
   if (radar) {
     const btcEl = document.getElementById("btc-benchmark");
     btcEl.innerHTML = `BTC ${fmtPrice(radar.btc_price)} <span class="${radar.btc_change_24h >= 0 ? "bull" : "bear"}">${radar.btc_change_24h >= 0 ? "+" : ""}${Number(radar.btc_change_24h).toFixed(2)}%</span>`;
     document.getElementById("radar-updated").textContent = `上次雷达扫描: ${fmtTime(radar.timestamp)} (${radar.universe_size} 币种)`;
-    document.getElementById("radar-count").textContent = `共 ${radar.universe_size} 币种，展示评分前 15`;
+    document.getElementById("radar-count").textContent = `已扫 ${radar.universe_size} 币，展示前 20`;
 
     const tbody = document.getElementById("radar-tbody");
     tbody.innerHTML = (radar.all_scores || [])
-      .slice(0, 15)
+      .slice(0, 20)
       .map((c) => {
         const scoreCls = c.score >= 75 ? "score-high" : c.score >= 55 ? "score-mid" : "";
         return `
@@ -756,16 +766,35 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("btn-run-radar").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
-    showToast("正在扫描市值前 30 币种实时行情与支撑压力位...");
+    const topN = STATE.dashboard?.settings?.trading?.top_n_market_cap || 50;
+    showToast(`正在扫描市值前 ${topN} 币种实时行情与支撑压力位...`);
     try {
       const res = await api("/api/actions/radar", { method: "POST" });
-      showToast(`雷达扫描完成：已评估 ${res.scan.universe_size} 个币种`);
+      showToast(`雷达扫描完成：已评估 ${res.scan.universe_size} 个非稳定币种`);
       await refreshDashboard();
     } catch (err) {
       showToast(err.message, true);
     } finally {
       btn.disabled = false;
     }
+  });
+
+  document.querySelectorAll(".topn-quick-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const topN = Number(btn.dataset.topn);
+      btn.disabled = true;
+      showToast(`正在切换为市值前 ${topN}（剔除稳定币）并重新扫描...`);
+      try {
+        await api("/api/settings", { method: "POST", body: JSON.stringify({ trading: { top_n_market_cap: topN } }) });
+        const res = await api("/api/actions/radar", { method: "POST" });
+        showToast(`已切换为市值前 ${topN}：本次扫描 ${res.scan.universe_size} 个币种`);
+        await refreshDashboard(true);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   });
 
   document.getElementById("btn-run-demo").addEventListener("click", () => runCommittee(true));
