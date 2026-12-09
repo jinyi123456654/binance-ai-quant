@@ -56,6 +56,8 @@ class UnifiedLLMClient:
 
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0))
+        # Throttle concurrent LLM calls to avoid triggering Google AI Studio 503/429 burst spikes
+        self._sem = asyncio.Semaphore(2)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -77,7 +79,7 @@ class UnifiedLLMClient:
         user_prompt: str,
         image_b64: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke configured LLM provider and return {data, usage, latency_ms, provider, model}."""
+        """Invoke configured LLM provider with automatic retry and sibling model failover on 503/429 spikes."""
         provider = route.provider
         model = route.model
 
@@ -98,14 +100,14 @@ class UnifiedLLMClient:
             if provider != "gemini" and self.has_key_for(llm_cfg, "gemini"):
                 logger.info("Provider %s key not configured; falling back to Gemini.", provider)
                 provider = "gemini"
-                model = "gemini-3.5-flash-lite"
+                model = "gemini-3.8-flash"
             elif provider != "deepseek" and self.has_key_for(llm_cfg, "deepseek"):
                 logger.info("Provider %s key not configured; falling back to DeepSeek.", provider)
                 provider = "deepseek"
                 model = "deepseek-chat"
             elif provider != "openrouter" and self.has_key_for(llm_cfg, "openrouter"):
                 provider = "openrouter"
-                model = "google/gemini-3.5-flash-lite"
+                model = "google/gemini-3.8-flash"
             else:
                 raise LLMCallError(
                     f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini 或 DeepSeek API Key（或运行免 Key 演示演练）。"
@@ -114,61 +116,91 @@ class UnifiedLLMClient:
         use_image = image_b64 if llm_cfg.vision_enabled else None
         t0 = time.perf_counter()
 
+        # Build resilient failover chain so a temporary 503 high-demand spike on one Gemini model doesn't break the cycle
+        candidate_targets: list[tuple[str, str]] = [(provider, model)]
+        if provider == "gemini":
+            for alt in [
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-4-hydrogen",
+                "gemini-3.1-flash-lite",
+                "gemini-3.5-flash-lite",
+            ]:
+                if alt != model:
+                    candidate_targets.append(("gemini", alt))
+            if not use_image and self.has_key_for(llm_cfg, "deepseek"):
+                candidate_targets.append(("deepseek", "deepseek-chat"))
+        elif provider == "deepseek" and self.has_key_for(llm_cfg, "gemini"):
+            candidate_targets.append(("gemini", "gemini-3.8-flash"))
+
         last_err: Exception | None = None
-        for attempt in range(2):
-            try:
-                if provider == "gemini":
-                    raw_text, usage = await self._call_gemini(
-                        api_key=llm_cfg.gemini_api_key.strip(),
-                        model=model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=route.temperature,
-                        image_b64=use_image,
-                    )
-                elif provider == "deepseek":
-                    raw_text, usage = await self._call_openai_compat(
-                        base_url="https://api.deepseek.com/chat/completions",
-                        api_key=llm_cfg.deepseek_api_key.strip(),
-                        model=model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=route.temperature,
-                        image_b64=None,  # DeepSeek is text-only; visual analysis routes to Gemini
-                    )
-                elif provider == "openrouter":
-                    raw_text, usage = await self._call_openai_compat(
-                        base_url="https://openrouter.ai/api/v1/chat/completions",
-                        api_key=llm_cfg.openrouter_api_key.strip(),
-                        model=model,
-                        system_prompt=system_prompt,
-                        user_prompt=user_prompt,
-                        temperature=route.temperature,
-                        image_b64=use_image,
-                        extra_headers={
-                            "HTTP-Referer": "https://github.com/binance-ai-quant",
-                            "X-Title": "Binance AI Quant Multi-Agent",
-                        },
-                    )
-                else:
-                    raise LLMCallError(f"Unsupported provider: {provider}")
+        async with self._sem:
+            for idx, (cur_provider, cur_model) in enumerate(candidate_targets):
+                max_attempts = 2 if idx == 0 else 1
+                for attempt in range(max_attempts):
+                    try:
+                        if cur_provider == "gemini":
+                            raw_text, usage = await self._call_gemini(
+                                api_key=llm_cfg.gemini_api_key.strip(),
+                                model=cur_model,
+                                system_prompt=system_prompt,
+                                user_prompt=user_prompt,
+                                temperature=route.temperature,
+                                image_b64=use_image,
+                            )
+                        elif cur_provider == "deepseek":
+                            raw_text, usage = await self._call_openai_compat(
+                                base_url="https://api.deepseek.com/chat/completions",
+                                api_key=llm_cfg.deepseek_api_key.strip(),
+                                model=cur_model,
+                                system_prompt=system_prompt,
+                                user_prompt=user_prompt,
+                                temperature=route.temperature,
+                                image_b64=None,
+                            )
+                        elif cur_provider == "openrouter":
+                            raw_text, usage = await self._call_openai_compat(
+                                base_url="https://openrouter.ai/api/v1/chat/completions",
+                                api_key=llm_cfg.openrouter_api_key.strip(),
+                                model=cur_model,
+                                system_prompt=system_prompt,
+                                user_prompt=user_prompt,
+                                temperature=route.temperature,
+                                image_b64=use_image,
+                                extra_headers={
+                                    "HTTP-Referer": "https://github.com/binance-ai-quant",
+                                    "X-Title": "Binance AI Quant Multi-Agent",
+                                },
+                            )
+                        else:
+                            raise LLMCallError(f"Unsupported provider: {cur_provider}")
 
-                latency_ms = int((time.perf_counter() - t0) * 1000)
-                return {
-                    "data": extract_json_object(raw_text),
-                    "usage": usage,
-                    "latency_ms": latency_ms,
-                    "provider": provider,
-                    "model": model,
-                }
-            except Exception as exc:
-                last_err = exc
-                if attempt == 0:
-                    await asyncio.sleep(1.5)
-                    continue
-                raise LLMCallError(f"{provider}/{model} 调用失败: {exc}") from exc
+                        latency_ms = int((time.perf_counter() - t0) * 1000)
+                        return {
+                            "data": extract_json_object(raw_text),
+                            "usage": usage,
+                            "latency_ms": latency_ms,
+                            "provider": cur_provider,
+                            "model": cur_model,
+                        }
+                    except Exception as exc:
+                        last_err = exc
+                        err_str = str(exc)
+                        is_transient = any(code in err_str for code in ("503", "429", "500", "502", "504", "404", "UNAVAILABLE", "overloaded"))
+                        if is_transient:
+                            logger.warning(
+                                "LLM transient error on %s/%s (attempt %d): %s — backing off / failing over...",
+                                cur_provider,
+                                cur_model,
+                                attempt + 1,
+                                err_str[:160],
+                            )
+                            await asyncio.sleep(2.0 if attempt == 0 else 1.2)
+                            continue
+                        # Non-transient error (e.g., 401/403 invalid API key) — fail immediately
+                        raise LLMCallError(f"{cur_provider}/{cur_model} 调用失败: {exc}") from exc
 
-        raise LLMCallError(str(last_err))
+        raise LLMCallError(f"{provider}/{model} 及备用模型均暂时不可用: {last_err}")
 
     async def _call_gemini(
         self,
