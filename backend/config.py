@@ -188,11 +188,17 @@ class TradingConfig(BaseModel):
     cryptopanic_api_key: str = ""
 
 
+class SecurityConfig(BaseModel):
+    dashboard_password_hash: str = ""
+    auth_secret: str = ""
+
+
 class AppSettings(BaseModel):
     trading: TradingConfig = Field(default_factory=TradingConfig)
     risk: RiskConfig = Field(default_factory=RiskConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     notify: NotifyConfig = Field(default_factory=NotifyConfig)
+    security: SecurityConfig = Field(default_factory=SecurityConfig)
 
 
 SECRET_FIELDS = {
@@ -206,6 +212,8 @@ SECRET_FIELDS = {
     ("trading", "cryptopanic_api_key"),
     ("notify", "feishu_secret"),
     ("notify", "pushplus_token"),
+    ("security", "dashboard_password_hash"),
+    ("security", "auth_secret"),
 }
 
 
@@ -225,6 +233,8 @@ class ConfigManager:
         self.settings = self._load()
 
     def _load(self) -> AppSettings:
+        import secrets as _secrets
+
         data: dict[str, Any] = {}
         if self.path.exists():
             try:
@@ -232,11 +242,15 @@ class ConfigManager:
             except Exception:
                 data = {}
         settings = AppSettings.model_validate(data)
+        if not settings.security.auth_secret:
+            settings.security.auth_secret = _secrets.token_hex(32)
         self._apply_env_defaults(settings)
         self._save(settings)
         return settings
 
     def _apply_env_defaults(self, s: AppSettings) -> None:
+        from backend.auth import hash_password
+
         env_map = {
             "GEMINI_API_KEY": ("llm", "gemini_api_key"),
             "DEEPSEEK_API_KEY": ("llm", "deepseek_api_key"),
@@ -254,6 +268,9 @@ class ConfigManager:
             val = os.environ.get(env_key, "").strip()
             if val and not getattr(getattr(s, section), field):
                 setattr(getattr(s, section), field, val)
+        env_pw = os.environ.get("DASHBOARD_PASSWORD", "").strip()
+        if env_pw and not s.security.dashboard_password_hash:
+            s.security.dashboard_password_hash = hash_password(env_pw)
 
     def _save(self, settings: AppSettings) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +285,7 @@ class ConfigManager:
             val = raw[section].get(field, "")
             raw[section][field] = mask_secret(val)
             raw[section][f"{field}_configured"] = bool(val)
+        raw["security"] = {"password_enabled": bool(self.settings.security.dashboard_password_hash)}
         return raw
 
     def update(self, patch: dict[str, Any]) -> AppSettings:

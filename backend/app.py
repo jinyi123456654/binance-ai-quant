@@ -7,13 +7,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.agents.llm_client import LLMCallError
+from backend.auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    create_session_token,
+    hash_password,
+    verify_password,
+    verify_session_token,
+)
 from backend.config import BASE_DIR, CHARTS_DIR, LLM_PROFILES, RISK_PRESETS, config_manager
 from backend.database import db
 from backend.live_state import live_hub
@@ -49,12 +57,29 @@ app.add_middleware(
 )
 
 
+def _is_authenticated_cookie(token: str | None) -> bool:
+    sec = config_manager.settings.security
+    if not sec.dashboard_password_hash:
+        return True
+    return verify_session_token(token, sec.auth_secret, sec.dashboard_password_hash)
+
+
+PUBLIC_AUTH_PATHS = {"/", "/favicon.ico", "/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/logout"}
+
+
 @app.middleware("http")
-async def no_cache_frontend(request, call_next):
+async def auth_and_cache_middleware(request: Request, call_next):
+    path = request.url.path
+    if config_manager.settings.security.dashboard_password_hash:
+        if path not in PUBLIC_AUTH_PATHS and not path.startswith("/static/"):
+            token = request.cookies.get(SESSION_COOKIE_NAME)
+            if not _is_authenticated_cookie(token):
+                return JSONResponse(status_code=401, content={"detail": "请先输入控制台访问密码登录"})
     response = await call_next(request)
-    if request.url.path == "/" or request.url.path.startswith("/static/"):
+    if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     return response
+
 
 CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/charts", StaticFiles(directory=str(CHARTS_DIR)), name="charts")
@@ -74,6 +99,15 @@ class ResetPaperRequest(BaseModel):
     initial_balance: float = 10000.0
 
 
+class LoginRequest(BaseModel):
+    password: str
+
+
+class PasswordUpdateRequest(BaseModel):
+    new_password: str = ""
+    current_password: str = ""
+
+
 @app.get("/")
 async def index():
     index_file = FRONTEND_DIR / "index.html"
@@ -87,6 +121,65 @@ async def health():
     return {"status": "ok", "mode": config_manager.settings.trading.mode, "paused": config_manager.settings.trading.paused}
 
 
+@app.get("/api/auth/status")
+async def auth_status(request: Request) -> dict[str, Any]:
+    enabled = bool(config_manager.settings.security.dashboard_password_hash)
+    authed = _is_authenticated_cookie(request.cookies.get(SESSION_COOKIE_NAME))
+    return {"password_enabled": enabled, "authenticated": authed}
+
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
+    sec = config_manager.settings.security
+    if not sec.dashboard_password_hash:
+        return {"ok": True, "authenticated": True}
+    if not verify_password(req.password, sec.dashboard_password_hash):
+        raise HTTPException(status_code=401, detail="访问密码错误，请重新输入")
+    token = create_session_token(sec.auth_secret, sec.dashboard_password_hash)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+    )
+    return {"ok": True, "authenticated": True}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(response: Response) -> dict[str, Any]:
+    response.delete_cookie(SESSION_COOKIE_NAME)
+    return {"ok": True}
+
+
+@app.post("/api/auth/password")
+async def update_dashboard_password(req: PasswordUpdateRequest, response: Response) -> dict[str, Any]:
+    sec = config_manager.settings.security
+    if sec.dashboard_password_hash:
+        if not verify_password(req.current_password, sec.dashboard_password_hash):
+            raise HTTPException(status_code=400, detail="当前原密码验证失败")
+    new_pw = req.new_password.strip()
+    if new_pw == "":
+        config_manager.update({"security": {"dashboard_password_hash": ""}})
+        response.delete_cookie(SESSION_COOKIE_NAME)
+        await db.log_event("WARN", "SECURITY", "已关闭网页控制台访问密码锁")
+        return {"ok": True, "password_enabled": False, "message": "已关闭控制台访问密码锁"}
+    if len(new_pw) < 6:
+        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位")
+    hashed = hash_password(new_pw)
+    config_manager.update({"security": {"dashboard_password_hash": hashed}})
+    token = create_session_token(config_manager.settings.security.auth_secret, hashed)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=SESSION_TTL_SECONDS,
+    )
+    await db.log_event("INFO", "SECURITY", "已开启/更新网页控制台访问密码锁")
+    return {"ok": True, "password_enabled": True, "message": "控制台访问密码锁已生效！以后外网打开必须先验证密码。"}
+
+
 @app.get("/api/live-status")
 async def get_live_status() -> dict[str, Any]:
     return live_hub.snapshot()
@@ -94,6 +187,10 @@ async def get_live_status() -> dict[str, Any]:
 
 @app.websocket("/ws/live")
 async def websocket_live(ws: WebSocket):
+    if config_manager.settings.security.dashboard_password_hash:
+        if not _is_authenticated_cookie(ws.cookies.get(SESSION_COOKIE_NAME)):
+            await ws.close(code=4401)
+            return
     await live_hub.connect(ws)
     try:
         while True:
@@ -159,9 +256,11 @@ async def get_settings() -> dict[str, Any]:
 @app.post("/api/settings")
 async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     try:
-        config_manager.update(patch)
+        safe_patch = {k: v for k, v in patch.items() if k != "security"}
+        config_manager.update(safe_patch)
         engine.sync_agent_models()
-        await db.log_event("INFO", "CONFIG", "用户通过网页后台更新了系统配置")
+        engine.reschedule_jobs()
+        await db.log_event("INFO", "CONFIG", "用户通过网页后台更新了系统配置（定时器已热重载）")
         return {"ok": True, "settings": config_manager.get_public_dict()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"配置更新失败: {exc}") from exc

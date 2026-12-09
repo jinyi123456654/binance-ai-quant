@@ -742,6 +742,130 @@ def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_production_hardening_auth_naked_sl_live_cooldown_and_cleanup(tmp_path: Path):
+    from backend.app import app
+    from backend.config import config_manager
+    from backend.trading.binance_broker import BinanceFuturesBroker
+    from backend.trading.engine import TradingEngine
+
+    # 1. Dashboard Password Lock middleware + cookie login + WebSocket protection
+    orig_hash = config_manager.settings.security.dashboard_password_hash
+    try:
+        with TestClient(app) as client:
+            # Set password via /api/auth/password
+            r_set = client.post("/api/auth/password", json={"new_password": "quant-secret-2026"})
+            assert r_set.status_code == 200
+            assert r_set.json()["password_enabled"] is True
+
+            # Unauthenticated client gets 401 on /api/dashboard
+            with TestClient(app) as unauth:
+                assert unauth.get("/api/health").status_code == 200
+                assert unauth.get("/api/dashboard").status_code == 401
+                # Wrong password rejected
+                assert unauth.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+                # Correct password logs in and grants access
+                assert unauth.post("/api/auth/login", json={"password": "quant-secret-2026"}).status_code == 200
+                assert unauth.get("/api/dashboard").status_code == 200
+
+            # Clear password cleanly
+            r_clr = client.post("/api/auth/password", json={"current_password": "quant-secret-2026", "new_password": ""})
+            assert r_clr.status_code == 200
+            assert r_clr.json()["password_enabled"] is False
+    finally:
+        config_manager.update({"security": {"dashboard_password_hash": orig_hash}})
+
+    # 2. Live consecutive-loss cooldown + Zero-tolerance naked SL emergency close + chart cleanup
+    async def _run():
+        test_db = Database(tmp_path / "hardening.db")
+        await test_db.init()
+        bn = BinanceFuturesBroker(test_db)
+        settings = AppSettings()
+        settings.risk.max_consecutive_losses = 2
+        settings.risk.cooldown_hours = 3.0
+
+        await bn._record_live_loss_cooldown(settings, "live", -5.0, False)
+        acc1 = await test_db.ensure_account("live", 100.0)
+        assert acc1["consecutive_losses"] == 1
+        assert acc1["cooldown_until"] is None
+
+        note = await bn._record_live_loss_cooldown(settings, "live", -4.0, False)
+        acc2 = await test_db.ensure_account("live", 100.0)
+        assert acc2["consecutive_losses"] == 2
+        assert acc2["cooldown_until"] is not None
+        assert "冷静期" in note
+
+        # Winning trade resets consecutive loss counter
+        await bn._record_live_loss_cooldown(settings, "live", +12.0, False)
+        acc3 = await test_db.ensure_account("live", 100.0)
+        assert acc3["consecutive_losses"] == 0
+        assert acc3["cooldown_until"] is None
+
+        # Zero-tolerance naked SL failure immediately triggers emergency reduceOnly market close
+        closed_emergency = []
+
+        class FailingSLExchange:
+            async def load_markets(self):
+                return {}
+
+            async def set_margin_mode(self, *a, **kw):
+                pass
+
+            async def set_leverage(self, *a, **kw):
+                pass
+
+            def amount_to_precision(self, sym, val):
+                return str(round(val, 4))
+
+            def price_to_precision(self, sym, val):
+                return str(round(val, 4))
+
+            async def fetch_ticker(self, sym):
+                return {"last": 100.0}
+
+            async def cancel_all_orders(self, sym):
+                pass
+
+            async def create_order(self, sym, otype, side, qty, price=None, params=None):
+                if otype == "STOP_MARKET":
+                    raise RuntimeError("Simulated Binance SL error")
+                if params and params.get("reduceOnly"):
+                    closed_emergency.append((sym, side, qty))
+                return {"id": "ord1", "average": 100.0, "status": "closed"}
+
+            async def close(self):
+                pass
+
+        bn._create_exchange = lambda s, m: FailingSLExchange()
+        with pytest.raises(RuntimeError, match="裸奔"):
+            await bn.execute_order(
+                settings,
+                "live",
+                {
+                    "action": "OPEN_LONG",
+                    "symbol": "SOLUSDT",
+                    "side": "LONG",
+                    "order_type": "MARKET",
+                    "strategy": "TREND",
+                    "regime": "UP",
+                    "entry_price": 100.0,
+                    "stop_loss": 97.0,
+                    "tp1_price": 104.0,
+                    "tp2_price": 108.0,
+                    "quantity": 2.0,
+                    "notional_usdt": 200.0,
+                    "margin_usdt": 10.0,
+                    "leverage": 20.0,
+                    "risk_usdt": 6.0,
+                    "rr_ratio": 2.0,
+                },
+            )
+        assert len(closed_emergency) == 1
+        assert closed_emergency[0][1] == "sell"
+
+    asyncio.run(_run())
+
+
+
 
 
 

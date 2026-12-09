@@ -104,8 +104,42 @@ class TradingEngine:
         self._started = True
         self.sync_agent_models()
         self._refresh_schedule_times()
+        self.cleanup_old_charts()
         live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 自动巡航与持仓哨兵守护")
         await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 自动监控状态")
+
+    def reschedule_jobs(self) -> None:
+        """Hot-reload APScheduler radar/committee intervals immediately when changed via Web UI."""
+        if not self._started:
+            return
+        settings = self.cfg_mgr.settings
+        try:
+            self.scheduler.reschedule_job(
+                "radar_scan", trigger="interval", minutes=settings.trading.radar_interval_minutes
+            )
+            self.scheduler.reschedule_job(
+                "committee_cycle", trigger="interval", minutes=settings.trading.committee_interval_minutes
+            )
+        except Exception as exc:
+            logger.warning("Scheduler hot-reschedule warning: %s", exc)
+        self._refresh_schedule_times()
+
+    def cleanup_old_charts(self, keep_latest: int = 200) -> int:
+        """Prune old K-line chart PNGs beyond keep_latest so 24/7 cloud disks never fill up."""
+        from backend.config import CHARTS_DIR
+
+        try:
+            pngs = sorted(CHARTS_DIR.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+            removed = 0
+            for old_f in pngs[keep_latest:]:
+                try:
+                    old_f.unlink()
+                    removed += 1
+                except Exception:
+                    pass
+            return removed
+        except Exception:
+            return 0
 
     def sync_agent_models(self) -> None:
         routes = self.cfg_mgr.settings.llm.routes
@@ -862,6 +896,7 @@ class TradingEngine:
         }
 
     async def daily_summary_job(self) -> None:
+        self.cleanup_old_charts(keep_latest=200)
         settings = self.cfg_mgr.settings
         if not settings.notify.notify_daily_summary:
             return

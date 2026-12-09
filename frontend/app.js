@@ -122,9 +122,13 @@ function showToast(msg, isError = false) {
 async function api(url, opts = {}) {
   const resp = await fetch(url, {
     headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
     ...opts,
   });
   const data = await resp.json().catch(() => ({}));
+  if (resp.status === 401 && url !== "/api/auth/login") {
+    document.getElementById("auth-overlay")?.classList.remove("hidden");
+  }
   if (!resp.ok) {
     throw new Error(data.detail || `请求失败 (${resp.status})`);
   }
@@ -903,6 +907,16 @@ function hydrateSettingsForms(s) {
   const n = s.notify;
   document.getElementById("feishu_webhook_url").value = n.feishu_webhook_url || "";
   document.getElementById("wecom_webhook_url").value = n.wecom_webhook_url || "";
+
+  // Security password lock panel
+  const pwEnabled = Boolean(s.security?.password_enabled);
+  const lockBadge = document.getElementById("badge-security-lock");
+  if (lockBadge) {
+    lockBadge.className = `badge-inline ${pwEnabled ? "ok" : ""}`;
+    lockBadge.textContent = pwEnabled ? "已开启密码锁（外网已保护）" : "未开启密码锁";
+  }
+  document.getElementById("current-pw-wrap")?.classList.toggle("hidden", !pwEnabled);
+  document.getElementById("btn-logout-now")?.classList.toggle("hidden", !pwEnabled);
 }
 
 function setSecretBadge(id, ok, masked) {
@@ -1283,8 +1297,71 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
-  refreshDashboard(true);
-  connectLiveWebSocket();
+  // Security Password Lock Form
+  document.getElementById("security-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const curPw = document.getElementById("current_dashboard_password")?.value || "";
+    const newPw = document.getElementById("new_dashboard_password")?.value || "";
+    try {
+      const res = await api("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      document.getElementById("current_dashboard_password").value = "";
+      document.getElementById("new_dashboard_password").value = "";
+      showToast(res.message || "密码锁设置已更新");
+      await refreshDashboard(true);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-logout-now")?.addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    if (STATE.ws) STATE.ws.close();
+    document.getElementById("auth-overlay")?.classList.remove("hidden");
+    showToast("控制台已锁屏");
+  });
+
+  document.getElementById("login-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("login-error");
+    const pw = document.getElementById("login_password")?.value || "";
+    errEl?.classList.add("hidden");
+    try {
+      await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: pw }) });
+      document.getElementById("login_password").value = "";
+      document.getElementById("auth-overlay")?.classList.add("hidden");
+      showToast("验证通过，欢迎回到实盘控制台");
+      await refreshDashboard(true);
+      connectLiveWebSocket();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    }
+  });
+
+  async function bootApp() {
+    try {
+      const st = await api("/api/auth/status");
+      if (st.password_enabled && !st.authenticated) {
+        document.getElementById("auth-overlay")?.classList.remove("hidden");
+        return;
+      }
+    } catch {
+      // Proceed to dashboard check
+    }
+    await refreshDashboard(true);
+    connectLiveWebSocket();
+  }
+
+  bootApp();
   setInterval(updateCountdowns, 1000);
-  setInterval(() => refreshDashboard(false), 15000);
+  setInterval(() => {
+    if (document.getElementById("auth-overlay")?.classList.contains("hidden")) {
+      refreshDashboard(false);
+    }
+  }, 15000);
 });

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_9" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_10" />
 </head>
 <body>
   <div class="app-shell">
@@ -607,10 +607,54 @@
                   </div>
                 </form>
               </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <h2>公网控制台访问密码锁（实盘强烈推荐）</h2>
+                  <span class="badge-inline" id="badge-security-lock">未开启密码锁</span>
+                </div>
+                <p class="muted" style="margin-bottom:12px;">设置后，任何外网访客打开 8080 端口必须先输密码，彻底杜绝陌生人乱点实盘交易按钮。忘记密码可在服务器删除 <code>data/settings.json</code> 中的 <code>dashboard_password_hash</code> 重置。</p>
+                <form class="stack-form" id="security-form">
+                  <div class="field hidden" id="current-pw-wrap">
+                    <label for="current_dashboard_password">当前原密码（修改或关闭密码锁时必填）</label>
+                    <input type="password" id="current_dashboard_password" placeholder="输入当前访问密码" autocomplete="current-password" />
+                  </div>
+                  <div class="field">
+                    <label for="new_dashboard_password">设置新密码（至少 6 位；留空保存则关闭密码锁）</label>
+                    <input type="password" id="new_dashboard_password" placeholder="输入 6 位以上强密码" autocomplete="new-password" />
+                  </div>
+                  <div class="form-footer" style="gap:8px;">
+                    <button type="button" class="btn btn-secondary hidden" id="btn-logout-now">立即锁屏退出</button>
+                    <button type="submit" class="btn btn-primary">保存密码锁设置</button>
+                  </div>
+                </form>
+              </div>
             </div>
           </div>
         </section>
       </main>
+    </div>
+  </div>
+
+  <!-- Full-Screen Obsidian Login Lock Overlay -->
+  <div class="auth-overlay hidden" id="auth-overlay">
+    <div class="auth-card">
+      <div class="brand" style="border:none;padding:0;margin-bottom:16px;">
+        <div class="brand-mark">AQ</div>
+        <div class="brand-text">
+          <div class="brand-title">Binance AI Quant</div>
+          <div class="brand-sub">实盘控制台访问验证</div>
+        </div>
+      </div>
+      <p class="muted" style="margin-bottom:14px;">该实盘终端已启用安全密码锁，请输入访问密码解锁控制台。</p>
+      <form class="stack-form" id="login-form">
+        <div class="field">
+          <label for="login_password">访问密码</label>
+          <input type="password" id="login_password" placeholder="请输入控制台密码" autocomplete="current-password" required />
+        </div>
+        <div class="bear hidden" id="login-error" style="font-size:12.5px;"></div>
+        <button type="submit" class="btn btn-primary" style="width:100%;">解锁进入控制台</button>
+      </form>
     </div>
   </div>
 
@@ -623,6 +667,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_9"></script>
+  <script src="/static/app.js?v=20261209_10"></script>
 </body>
 </html>

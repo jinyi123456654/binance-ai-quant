@@ -248,10 +248,22 @@ class BinanceFuturesBroker:
                 main_order = await exchange.create_order(ccxt_sym, "market", ccxt_side, qty)
                 fill_px = float(main_order.get("average") or main_order.get("price") or sized_order["entry_price"])
 
-            # Immediately place exchange-side hard SL + TP1/TP2 conditional orders
-            sl_id, tp_id = await self._attach_sl_tp_orders(
-                exchange, settings, ccxt_sym, side, qty, sl_px, tp1_px, tp2_px
-            )
+            # Immediately place exchange-side hard SL + TP1/TP2 conditional orders;
+            # ZERO-TOLERANCE NAKED GUARD: if hard SL cannot be attached after retries, immediately close position!
+            try:
+                sl_id, tp_id, sl_px = await self._attach_sl_tp_orders(
+                    exchange, settings, ccxt_sym, side, qty, sl_px, tp1_px, tp2_px, ref_price=fill_px
+                )
+            except Exception as sl_exc:
+                logger.error("CRITICAL: Hard SL attach failed on %s (%s); closing naked position immediately!", ccxt_sym, sl_exc)
+                try:
+                    close_side = "sell" if side == "LONG" else "buy"
+                    await exchange.cancel_all_orders(ccxt_sym)
+                    await exchange.create_order(ccxt_sym, "market", close_side, qty, params={"reduceOnly": True})
+                except Exception as close_exc:
+                    logger.error("Emergency close after SL attach failure also errored: %s", close_exc)
+                raise RuntimeError(f"币安端硬止损挂单失败，为防 20x 裸奔已自动紧急市价平仓撤离: {sl_exc}") from sl_exc
+
             pos_id = await self.db.create_position(
                 {
                     "mode": mode,
@@ -289,6 +301,18 @@ class BinanceFuturesBroker:
         finally:
             await exchange.close()
 
+    def _safe_sl_price(
+        self, exchange: ccxt.binanceusdm, ccxt_sym: str, side: str, desired_sl: float, ref_price: float
+    ) -> float:
+        """Guarantee SL sits strictly on the safe side of ref_price so Binance won't reject with immediate trigger."""
+        px = desired_sl
+        if ref_price > 0:
+            if side == "LONG" and px >= ref_price * 0.996:
+                px = ref_price * 0.985
+            elif side == "SHORT" and px <= ref_price * 1.004:
+                px = ref_price * 1.015
+        return float(exchange.price_to_precision(ccxt_sym, px))
+
     async def _attach_sl_tp_orders(
         self,
         exchange: ccxt.binanceusdm,
@@ -299,29 +323,54 @@ class BinanceFuturesBroker:
         sl_px: float,
         tp1_px: float,
         tp2_px: float,
-    ) -> tuple[str, str]:
+        ref_price: float = 0.0,
+    ) -> tuple[str, str, float]:
         close_side = "sell" if side == "LONG" else "buy"
-        # Hard Stop-Loss (closePosition=True guarantees 100% exit even after TP1 partial close)
-        sl_order = await exchange.create_order(
-            ccxt_sym,
-            "STOP_MARKET",
-            close_side,
-            qty,
-            None,
-            params={"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
-        )
+        actual_sl = self._safe_sl_price(exchange, ccxt_sym, side, sl_px, ref_price)
+
+        # Hard Stop-Loss (closePosition=True) with 2-attempt safe retry
+        sl_order = None
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                sl_order = await exchange.create_order(
+                    ccxt_sym,
+                    "STOP_MARKET",
+                    close_side,
+                    qty,
+                    None,
+                    params={"stopPrice": actual_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                logger.warning("STOP_MARKET attempt %d failed for %s @ %s: %s", attempt + 1, ccxt_sym, actual_sl, exc)
+                try:
+                    tk = await exchange.fetch_ticker(ccxt_sym)
+                    live_ref = float(tk.get("last") or tk.get("mark") or ref_price or 0.0)
+                except Exception:
+                    live_ref = ref_price
+                if live_ref > 0:
+                    fallback_raw = live_ref * (0.982 if side == "LONG" else 1.018)
+                    actual_sl = float(exchange.price_to_precision(ccxt_sym, fallback_raw))
+        if sl_order is None:
+            raise last_err or RuntimeError("无法在币安挂上硬止损单")
+
         tp1_id = ""
         tp1_qty = float(exchange.amount_to_precision(ccxt_sym, qty * settings.risk.tp1_close_ratio))
         if tp1_qty > 0 and tp1_qty < qty:
-            tp1_order = await exchange.create_order(
-                ccxt_sym,
-                "TAKE_PROFIT_MARKET",
-                close_side,
-                tp1_qty,
-                None,
-                params={"stopPrice": tp1_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
-            )
-            tp1_id = str(tp1_order.get("id", ""))
+            try:
+                tp1_order = await exchange.create_order(
+                    ccxt_sym,
+                    "TAKE_PROFIT_MARKET",
+                    close_side,
+                    tp1_qty,
+                    None,
+                    params={"stopPrice": tp1_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+                )
+                tp1_id = str(tp1_order.get("id", ""))
+            except Exception as exc:
+                logger.warning("TP1 conditional order warning for %s: %s", ccxt_sym, exc)
         # Final TP2 closes remaining position cleanly on exchange
         try:
             await exchange.create_order(
@@ -334,7 +383,7 @@ class BinanceFuturesBroker:
             )
         except Exception as exc:
             logger.warning("TP2 conditional order warning for %s: %s", ccxt_sym, exc)
-        return str(sl_order.get("id", "")), tp1_id
+        return str(sl_order.get("id", "")), tp1_id, actual_sl
 
     async def _fetch_exact_close_pnl(
         self,
@@ -419,16 +468,35 @@ class BinanceFuturesBroker:
                 if status == "closed":
                     fill_px = float(ex_order.get("average") or order["limit_price"])
                     filled_qty = float(ex_order.get("filled") or order["quantity"])
-                    sl_id, tp_id = await self._attach_sl_tp_orders(
-                        exchange,
-                        settings,
-                        ccxt_sym,
-                        order["side"],
-                        filled_qty,
-                        float(order["stop_loss"]),
-                        float(order["tp1_price"]),
-                        float(order["tp2_price"]),
-                    )
+                    try:
+                        sl_id, tp_id, actual_sl = await self._attach_sl_tp_orders(
+                            exchange,
+                            settings,
+                            ccxt_sym,
+                            order["side"],
+                            filled_qty,
+                            float(order["stop_loss"]),
+                            float(order["tp1_price"]),
+                            float(order["tp2_price"]),
+                            ref_price=fill_px,
+                        )
+                    except Exception as sl_exc:
+                        logger.error("Limit fill SL attach failed on %s (%s); closing naked position!", ccxt_sym, sl_exc)
+                        try:
+                            close_side = "sell" if order["side"] == "LONG" else "buy"
+                            await exchange.cancel_all_orders(ccxt_sym)
+                            await exchange.create_order(ccxt_sym, "market", close_side, filled_qty, params={"reduceOnly": True})
+                        except Exception:
+                            pass
+                        await self.db.update_pending_order(order["id"], status="CANCELLED")
+                        events.append(
+                            {
+                                "type": "order_sl_emergency_close",
+                                "symbol": order["symbol"],
+                                "message": f"[{mode.upper()}] {order['symbol']} 限价单成交但硬止损补挂失败，为防裸奔已自动紧急平仓",
+                            }
+                        )
+                        continue
                     await self.db.update_pending_order(order["id"], status="FILLED")
                     await self.db.create_position(
                         {
@@ -445,8 +513,8 @@ class BinanceFuturesBroker:
                             "notional_usdt": round(filled_qty * fill_px, 2),
                             "margin_usdt": round(filled_qty * fill_px / max(float(order["leverage"]), 1.0), 2),
                             "leverage": float(order["leverage"]),
-                            "stop_loss": float(order["stop_loss"]),
-                            "initial_stop_loss": float(order["stop_loss"]),
+                            "stop_loss": actual_sl,
+                            "initial_stop_loss": actual_sl,
                             "tp1_price": float(order["tp1_price"]),
                             "tp2_price": float(order["tp2_price"]),
                             "risk_usdt": float(order["risk_usdt"]),
@@ -462,7 +530,7 @@ class BinanceFuturesBroker:
                         {
                             "type": "order_filled",
                             "symbol": order["symbol"],
-                            "message": f"[{mode.upper()}] 限价单成交 {order['symbol']} @ {fill_px:g}，已自动挂上交易所端硬止损 SL={order['stop_loss']:g}",
+                            "message": f"[{mode.upper()}] 限价单成交 {order['symbol']} @ {fill_px:g}，已自动挂上交易所端硬止损 SL={actual_sl:g}",
                         }
                     )
                 elif status in ("canceled", "cancelled", "expired", "rejected"):
@@ -560,6 +628,9 @@ class BinanceFuturesBroker:
                         close_reason="交易所端止损/止盈已成交",
                         closed_at=utc_now_iso(),
                     )
+                    cd_note = await self._record_live_loss_cooldown(
+                        settings, mode, net_after_funding, bool(pos.get("breakeven_moved"))
+                    )
                     outcome = "WIN" if net_after_funding > 0.5 else ("BREAKEVEN" if net_after_funding >= -0.5 else "LOSS")
                     lesson_id = await self.db.save_lesson(
                         {
@@ -582,7 +653,7 @@ class BinanceFuturesBroker:
                             "symbol": sym,
                             "position_id": pos["id"],
                             "lesson_id": lesson_id,
-                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（净盈亏 {net_after_funding:+.2f} USDT · {reconciled_tag}），残留条件单已自动清理",
+                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（净盈亏 {net_after_funding:+.2f} USDT · {reconciled_tag}），残留条件单已自动清理{cd_note}",
                         }
                     )
                     continue
@@ -590,6 +661,43 @@ class BinanceFuturesBroker:
                 live_qty = abs(float(live.get("contracts") or pos["remaining_qty"]))
                 mark_px = float(live.get("markPrice") or pos["mark_price"])
                 unreal = float(live.get("unrealizedPnl") or 0.0)
+
+                # Missing Hard-SL Watchdog: verify an active STOP_MARKET order still protects this live position!
+                try:
+                    open_orders = await exchange.fetch_open_orders(ccxt_sym)
+                    close_side = "sell" if pos["side"] == "LONG" else "buy"
+                    has_sl = any(
+                        str(o.get("side") or "").lower() == close_side
+                        and "stop" in str(o.get("type") or o.get("info", {}).get("type") or "").lower()
+                        and "profit" not in str(o.get("type") or o.get("info", {}).get("type") or "").lower()
+                        for o in open_orders
+                    )
+                    if not has_sl and mark_px > 0:
+                        reattach_sl = self._safe_sl_price(exchange, ccxt_sym, pos["side"], float(pos["stop_loss"]), mark_px)
+                        new_sl = await exchange.create_order(
+                            ccxt_sym,
+                            "STOP_MARKET",
+                            close_side,
+                            live_qty,
+                            None,
+                            params={"stopPrice": reattach_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+                        )
+                        await self.db.update_position(
+                            pos["id"],
+                            stop_loss=reattach_sl,
+                            exchange_sl_id=str(new_sl.get("id", "")),
+                        )
+                        pos["stop_loss"] = reattach_sl
+                        pos["exchange_sl_id"] = str(new_sl.get("id", ""))
+                        events.append(
+                            {
+                                "type": "sl_reattached",
+                                "symbol": sym,
+                                "message": f"[{mode.upper()}] 安全守护：检测到 {sym} 币安硬止损单缺失，已自动补挂 STOP_MARKET @ {reattach_sl:g}",
+                            }
+                        )
+                except Exception as wd_exc:
+                    logger.debug("Missing SL watchdog check skipped for %s: %s", sym, wd_exc)
 
                 # Detect TP1 partial fill -> move exchange-side SL to breakeven automatically
                 if (
@@ -687,12 +795,36 @@ class BinanceFuturesBroker:
             await exchange.close()
         return events
 
+    async def _record_live_loss_cooldown(
+        self,
+        settings: AppSettings,
+        mode: str,
+        net_pnl: float,
+        breakeven_moved: bool,
+    ) -> str:
+        """Maintain consecutive loss counter and cooldown_until for live/demo accounts identically to PaperBroker."""
+        acc = await self.db.ensure_account(mode, 100.0)
+        consec = int(acc.get("consecutive_losses") or 0)
+        cooldown_until = acc.get("cooldown_until")
+        note = ""
+        if net_pnl < -0.2 and not breakeven_moved:
+            consec += 1
+            if consec >= settings.risk.max_consecutive_losses:
+                cooldown_until = (datetime.now(timezone.utc) + timedelta(hours=settings.risk.cooldown_hours)).isoformat()
+                note = f"（已连亏 {consec} 笔，自动触发 {settings.risk.cooldown_hours:g}h 冷静期）"
+        elif net_pnl > 0.2:
+            consec = 0
+            cooldown_until = None
+        await self.db.update_account(mode, consecutive_losses=consec, cooldown_until=cooldown_until)
+        return note
+
     async def _close_symbol_on_exchange(
         self,
         exchange: ccxt.binanceusdm,
         mode: str,
         binance_sym: str,
         reason: str = "交易所平仓",
+        settings: AppSettings | None = None,
     ) -> dict[str, Any]:
         ccxt_sym = self._to_ccxt_symbol(binance_sym)
         await exchange.cancel_all_orders(ccxt_sym)
@@ -747,6 +879,10 @@ class BinanceFuturesBroker:
                     close_reason=reason,
                     closed_at=utc_now_iso(),
                 )
+                if settings is not None:
+                    await self._record_live_loss_cooldown(
+                        settings, mode, net_after_funding, bool(row.get("breakeven_moved"))
+                    )
                 outcome = "WIN" if net_after_funding > 0.5 else ("BREAKEVEN" if net_after_funding >= -0.5 else "LOSS")
                 lid = await self.db.save_lesson(
                     {
@@ -778,7 +914,7 @@ class BinanceFuturesBroker:
         exchange = self._create_exchange(settings, mode)
         try:
             await exchange.load_markets()
-            return await self._close_symbol_on_exchange(exchange, mode, binance_sym, reason=reason)
+            return await self._close_symbol_on_exchange(exchange, mode, binance_sym, reason=reason, settings=settings)
         finally:
             await exchange.close()
 
