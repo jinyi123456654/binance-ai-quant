@@ -643,6 +643,8 @@ function hydrateSettingsForms(s) {
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
   document.getElementById("live_confirmed").checked = Boolean(t.live_confirmed);
+  setSecretBadge("badge-bn-test", t.binance_testnet_key_configured, t.binance_testnet_key);
+  setSecretBadge("badge-bn-live", t.binance_api_key_configured, t.binance_api_key);
 
   // Notify form
   const n = s.notify;
@@ -951,6 +953,22 @@ document.addEventListener("DOMContentLoaded", () => {
       showToast(res.result.sent ? "测试消息已发出，请查看飞书/微信！" : res.result.detail, !res.result.sent);
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-test-binance").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    showToast("正在连接币安合约接口校验权限与余额...");
+    try {
+      const res = await api("/api/actions/test-binance", { method: "POST" });
+      const msg = res.result?.warning ? `${res.result.message} ⚠️ ${res.result.warning}` : res.result?.message || "币安接口连通成功";
+      showToast(msg, Boolean(res.result?.warning));
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 

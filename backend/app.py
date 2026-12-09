@@ -243,3 +243,23 @@ async def test_notify() -> dict[str, Any]:
         color="green",
     )
     return {"ok": True, "result": res}
+
+
+@app.post("/api/actions/test-binance")
+async def test_binance() -> dict[str, Any]:
+    settings = config_manager.settings
+    mode = settings.trading.mode
+    if mode == "paper":
+        return {
+            "ok": True,
+            "result": {
+                "message": "当前处于「本地模拟盘 Paper」模式，无需币安 API Key。请先选择「币安官方模拟交易」或「实盘 Live」并保存 API Key 后再测试连通性。",
+            },
+        }
+    try:
+        res = await engine.binance_broker.test_connection(settings, mode)
+        await db.log_event("INFO", "EXCHANGE", res["message"])
+        return {"ok": True, "result": res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"币安接口连通失败: {exc}") from exc
+

@@ -127,44 +127,49 @@ class TradingEngine:
             }
 
     async def tick_positions(self) -> list[dict[str, Any]]:
-        """Update mark prices and enforce paper SL / TP1(+breakeven) / TP2 / limit fills."""
+        """Update mark prices and enforce SL / TP1(+breakeven) / TP2 / limit fills across paper, demo, and live modes."""
         settings = self.cfg_mgr.settings
         mode = settings.trading.mode
-        if mode != "paper":
-            return []
-
-        open_pos = await self.db.get_open_positions("paper")
-        pending = await self.db.get_pending_orders("paper")
-        symbols = list({p["symbol"] for p in open_pos} | {o["symbol"] for o in pending})
         events: list[dict[str, Any]] = []
 
-        if symbols:
-            prices = await self.market.get_mark_prices(symbols)
-            events = await self.paper_broker.process_market_ticks(settings, prices)
-            for ev in events:
-                await self.db.log_event("INFO", "EXECUTION", ev["message"], ev)
-                if settings.notify.notify_on_trade:
-                    color = "green" if "TP" in ev["message"] or "+" in ev["message"] else "orange"
-                    await self.notify.send_alert(settings.notify, f"交易动态 | {ev['symbol']}", [ev["message"]], color=color)
-                if ev.get("detail", {}).get("halted_reason") and settings.notify.notify_on_risk_halt:
-                    await self.notify.send_alert(
-                        settings.notify,
-                        "风控熔断警报",
-                        [ev["detail"]["halted_reason"], "系统已自动停止开新仓，请前往网页后台排查。"],
-                        color="red",
-                    )
+        if mode == "paper":
+            open_pos = await self.db.get_open_positions("paper")
+            pending = await self.db.get_pending_orders("paper")
+            symbols = list({p["symbol"] for p in open_pos} | {o["symbol"] for o in pending})
+            if symbols:
+                prices = await self.market.get_mark_prices(symbols)
+                events = await self.paper_broker.process_market_ticks(settings, prices)
+        else:
+            try:
+                events = await self.binance_broker.sync_exchange_state(settings, mode)
+            except Exception as exc:
+                logger.warning("Exchange state sync error (%s): %s", mode, exc)
+
+        for ev in events:
+            await self.db.log_event("INFO", "EXECUTION", ev["message"], ev)
+            if settings.notify.notify_on_trade:
+                color = "green" if "TP" in ev["message"] or "+" in ev["message"] else "orange"
+                await self.notify.send_alert(settings.notify, f"交易动态 | {ev['symbol']}", [ev["message"]], color=color)
+            if ev.get("detail", {}).get("halted_reason") and settings.notify.notify_on_risk_halt:
+                await self.notify.send_alert(
+                    settings.notify,
+                    "风控熔断警报",
+                    [ev["detail"]["halted_reason"], "系统已自动停止开新仓，请前往网页后台排查。"],
+                    color="red",
+                )
 
         # Record equity curve snapshot every 5 minutes
         now_ts = time.time()
         if (now_ts - self._last_snapshot_ts) >= 300:
-            summary = await self.paper_broker.get_account_summary(settings)
-            await self.db.add_equity_snapshot(
-                "paper",
-                summary["wallet_balance"],
-                summary["unrealized_pnl"],
-                summary["equity"],
-                len(await self.db.get_open_positions("paper")),
-            )
+            summary = await self.get_account_summary()
+            if not summary.get("exchange_error"):
+                await self.db.add_equity_snapshot(
+                    mode,
+                    summary["wallet_balance"],
+                    summary["unrealized_pnl"],
+                    summary["equity"],
+                    len(await self.db.get_open_positions(mode)),
+                )
             self._last_snapshot_ts = now_ts
 
         return events

@@ -421,14 +421,15 @@
               <div class="panel">
                 <div class="panel-header">
                   <h2>运行模式与币安接口</h2>
+                  <button class="btn btn-secondary btn-sm" id="btn-test-binance">测试币安 API 连通性</button>
                 </div>
                 <form class="stack-form" id="trading-form">
                   <div class="field">
                     <label for="trading_mode">当前交易模式</label>
                     <select id="trading_mode">
-                      <option value="paper">模拟盘 Paper Trading（接真实行情、零风险、强烈推荐先跑 2~4 周）</option>
-                      <option value="testnet">币安官方合约测试网 Testnet（真实 API 联调、虚拟资金）</option>
-                      <option value="live">实盘 Live Trading（真实资金，需二次确认）</option>
+                      <option value="paper">模拟盘 Paper Trading（接真实行情、零风险、无需币安 Key）</option>
+                      <option value="testnet">币安官方模拟交易 Demo Trading（真实 API 联调、虚拟资金）</option>
+                      <option value="live">实盘 Live Trading（真实资金，需勾选下方二次确认）</option>
                     </select>
                   </div>
                   <div class="field-row">
@@ -452,20 +453,20 @@
                     </div>
                   </div>
                   <div class="field">
-                    <label for="binance_testnet_key">Binance Testnet API Key (阶段二联调用)</label>
-                    <input type="password" id="binance_testnet_key" placeholder="可选，仅测试网需要" autocomplete="off" />
+                    <label for="binance_testnet_key">Binance Demo Trading API Key <span class="badge-inline" id="badge-bn-test">未配置</span></label>
+                    <input type="password" id="binance_testnet_key" placeholder="在币安官网「模拟交易」API 管理中创建" autocomplete="off" />
                   </div>
                   <div class="field">
-                    <label for="binance_testnet_secret">Binance Testnet Secret</label>
-                    <input type="password" id="binance_testnet_secret" placeholder="可选，仅测试网需要" autocomplete="off" />
+                    <label for="binance_testnet_secret">Binance Demo Trading Secret</label>
+                    <input type="password" id="binance_testnet_secret" placeholder="对应模拟交易 Secret Key" autocomplete="off" />
                   </div>
                   <div class="field">
-                    <label for="binance_api_key">Binance Live API Key (严禁开启提现权限)</label>
-                    <input type="password" id="binance_api_key" placeholder="仅实盘需要，务必绑定服务器 IP 白名单" autocomplete="off" />
+                    <label for="binance_api_key">Binance Live 实盘 API Key <span class="badge-inline" id="badge-bn-live">未配置</span></label>
+                    <input type="password" id="binance_api_key" placeholder="严禁开提现权限！务必绑定服务器 IP 白名单" autocomplete="off" />
                   </div>
                   <div class="field">
-                    <label for="binance_api_secret">Binance Live Secret</label>
-                    <input type="password" id="binance_api_secret" placeholder="仅实盘需要" autocomplete="off" />
+                    <label for="binance_api_secret">Binance Live 实盘 Secret</label>
+                    <input type="password" id="binance_api_secret" placeholder="对应实盘 Secret Key" autocomplete="off" />
                   </div>
                   <div class="field checkbox-field">
                     <label><input type="checkbox" id="live_confirmed" /> 我已了解期货杠杆风险，允许切换到实盘（模拟盘无需勾选）</label>
