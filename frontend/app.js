@@ -2,11 +2,38 @@
 
 const STATE = {
   dashboard: null,
+  liveStatus: null,
+  ws: null,
   sessions: [],
   selectedSessionId: null,
   history: null,
   activeTab: "overview",
   settingsLoaded: false,
+};
+
+const NODE_ORDER = [
+  "radar",
+  "technical_vision",
+  "derivatives_flow",
+  "news_macro",
+  "risk_challenger",
+  "chief_trader",
+  "risk_executor",
+];
+
+const STATUS_LABELS = {
+  idle: "待命",
+  working: "执行中",
+  done: "完成",
+  blocked: "拦截",
+  error: "异常",
+};
+
+const PHASE_LABELS = {
+  MONITORING: "24/7 自动巡航守护中",
+  SCANNING: "全市场雷达高速扫描中...",
+  COMMITTEE: "AI 投委会 5 智能体实时激辩中...",
+  EXECUTING: "铁血风控审核与执行中...",
 };
 
 const TAB_TITLES = {
@@ -126,6 +153,10 @@ async function refreshDashboard(hydrateForms = false) {
     renderTopbarAndSidebar(data);
     renderOverview(data);
     renderOpenPositions(data.open_positions, data.pending_orders);
+    if (data.live_status) {
+      STATE.liveStatus = data.live_status;
+      renderMissionControl(data.live_status);
+    }
     if (hydrateForms || !STATE.settingsLoaded) {
       hydrateSettingsForms(data.settings);
       STATE.settingsLoaded = true;
@@ -133,6 +164,163 @@ async function refreshDashboard(hydrateForms = false) {
   } catch (err) {
     console.error("Dashboard load failed:", err);
   }
+}
+
+/* ---- Real-Time WebSocket Telemetry ---- */
+function connectLiveWebSocket() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${location.host}/ws/live`;
+  const wsStateEl = document.getElementById("sidebar-ws-state");
+
+  try {
+    const ws = new WebSocket(wsUrl);
+    STATE.ws = ws;
+    ws.onopen = () => {
+      if (wsStateEl) {
+        wsStateEl.textContent = "● 实时已连";
+        wsStateEl.className = "mono status-val bull";
+      }
+      // Periodic ping so proxies keep socket alive
+      clearInterval(connectLiveWebSocket._ping);
+      connectLiveWebSocket._ping = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+      }, 25000);
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot" && msg.payload) {
+          STATE.liveStatus = msg.payload;
+          renderMissionControl(msg.payload);
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    };
+    ws.onclose = () => {
+      if (wsStateEl) {
+        wsStateEl.textContent = "● 重连中...";
+        wsStateEl.className = "mono status-val accent-gold";
+      }
+      setTimeout(connectLiveWebSocket, 3000);
+    };
+    ws.onerror = () => ws.close();
+  } catch {
+    setTimeout(connectLiveWebSocket, 5000);
+  }
+}
+
+function renderMissionControl(live) {
+  if (!live) return;
+  const phaseEl = document.getElementById("mission-phase");
+  if (phaseEl) {
+    phaseEl.textContent = PHASE_LABELS[live.phase] || live.phase;
+    phaseEl.classList.toggle("phase-busy", live.phase !== "MONITORING");
+  }
+  const targetsEl = document.getElementById("mission-targets");
+  if (targetsEl) {
+    const syms = live.active_symbols || [];
+    targetsEl.textContent = syms.length ? `当前锁定标的: ${syms.map((s) => s.replace("USDT", "")).join(" / ")}` : "";
+  }
+
+  const matrix = document.getElementById("live-agent-matrix");
+  if (matrix && live.nodes) {
+    matrix.innerHTML = NODE_ORDER.map((id) => {
+      const n = live.nodes[id];
+      if (!n) return "";
+      const st = n.status || "idle";
+      const dur = n.duration_ms ? ` · ${(n.duration_ms / 1000).toFixed(1)}s` : "";
+      return `
+        <article class="node-card status-${esc(st)}" data-node="${esc(id)}" title="点击查看详情">
+          <div class="node-top">
+            <span class="node-step">${esc(n.step)}</span>
+            <span class="node-status-pill"><span class="node-dot"></span>${esc(STATUS_LABELS[st] || st)}</span>
+          </div>
+          <div class="node-name">${esc(n.name)}</div>
+          <div class="node-model">${esc(n.model || "--")}${dur}</div>
+          <div class="node-task">${esc(n.task || "待命中")}</div>
+          <div class="node-detail" title="${esc(n.detail || "")}">${esc(n.detail || n.role)}</div>
+          <div class="node-scan-bar"></div>
+        </article>`;
+    }).join("");
+    matrix.querySelectorAll(".node-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        const nid = card.dataset.node;
+        if (nid === "radar") {
+          document.getElementById("radar-panel-title")?.scrollIntoView({ behavior: "smooth", block: "center" });
+        } else if (nid === "risk_executor") {
+          switchTab("risk");
+        } else {
+          switchTab("committee");
+        }
+      });
+    });
+  }
+
+  const linesBox = document.getElementById("telemetry-lines");
+  const countEl = document.getElementById("telemetry-count");
+  const items = live.telemetry || [];
+  if (countEl) countEl.textContent = `最近 ${items.length} 条实时神经电报`;
+  if (linesBox) {
+    if (!items.length) {
+      linesBox.innerHTML = `<div class="t-line muted"><span class="t-time">--:--:--</span><span>实时链路已就绪。点上方「立即扫描雷达」或「立即召集 AI 投委会」，可实时观看 7 大模块逐个亮起运行！</span></div>`;
+    } else {
+      linesBox.innerHTML = items
+        .slice(0, 14)
+        .map((it) => {
+          const t = fmtTime(it.timestamp).split(" ").pop() || fmtTime(it.timestamp);
+          return `
+            <div class="t-line">
+              <span class="t-time">[${esc(t)}]</span>
+              <span class="t-node lvl-${esc(it.level)}">[${esc(it.node)}]</span>
+              <span>${esc(it.message)}</span>
+            </div>`;
+        })
+        .join("");
+    }
+  }
+  updateCountdowns();
+}
+
+function fmtCountdown(iso) {
+  if (!iso) return "--:--";
+  const diff = Math.max(0, Math.floor((new Date(iso).getTime() - Date.now()) / 1000));
+  const m = Math.floor(diff / 60);
+  const s = diff % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function updateCountdowns() {
+  const live = STATE.liveStatus;
+  if (!live) return;
+  const rEl = document.getElementById("cd-radar");
+  const cEl = document.getElementById("cd-committee");
+  const hEl = document.getElementById("cd-heartbeat");
+  if (rEl) rEl.textContent = fmtCountdown(live.next_radar_at);
+  if (cEl) cEl.textContent = fmtCountdown(live.next_committee_at);
+  if (hEl && live.last_heartbeat) {
+    const ago = Math.max(0, Math.floor((Date.now() - new Date(live.last_heartbeat).getTime()) / 1000));
+    hEl.textContent = ago < 60 ? `${ago}s 前同步` : "ONLINE";
+  }
+}
+
+function renderTickerTape(allScores) {
+  const track = document.getElementById("ticker-track");
+  if (!track || !allScores || !allScores.length) return;
+  const top15 = allScores.slice(0, 16);
+  const chunk = top15
+    .map(
+      (c) => `
+    <span class="ticker-item mono">
+      <span class="ticker-sym">${esc(c.base)}</span>
+      <span>${fmtPrice(c.price)}</span>
+      <span class="${c.change_24h_pct >= 0 ? "bull" : "bear"}">${c.change_24h_pct >= 0 ? "+" : ""}${Number(c.change_24h_pct).toFixed(2)}%</span>
+    </span>`
+    )
+    .join("");
+  // Duplicate once for seamless infinite scroll
+  track.innerHTML = chunk + chunk;
+  track.classList.add("scrolling");
 }
 
 async function loadSessions() {
@@ -259,6 +447,7 @@ function renderOverview(d) {
   // Latest Radar
   const radar = d.latest_radar;
   if (radar) {
+    renderTickerTape(radar.all_scores || []);
     const btcEl = document.getElementById("btc-benchmark");
     btcEl.innerHTML = `BTC ${fmtPrice(radar.btc_price)} <span class="${radar.btc_change_24h >= 0 ? "bull" : "bear"}">${radar.btc_change_24h >= 0 ? "+" : ""}${Number(radar.btc_change_24h).toFixed(2)}%</span>`;
     document.getElementById("radar-updated").textContent = `上次雷达扫描: ${fmtTime(radar.timestamp)} (${radar.universe_size} 币种)`;
@@ -316,14 +505,15 @@ function drawEquityCurve(points) {
   ctx.scale(dpr, dpr);
   ctx.clearRect(0, 0, W, H);
 
-  if (!points || points.length === 0) {
+  const validPoints = (points || []).filter((p) => Number(p.equity) > 0);
+  if (validPoints.length === 0) {
     ctx.fillStyle = "#64748b";
     ctx.font = "13px Inter, sans-serif";
     ctx.fillText("暂无净值历史曲线", 20, H / 2);
     return;
   }
 
-  const vals = points.map((p) => Number(p.equity));
+  const vals = validPoints.map((p) => Number(p.equity));
   if (vals.length === 1) vals.push(vals[0]);
   const minV = Math.min(...vals);
   const maxV = Math.max(...vals);
@@ -1013,5 +1203,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   refreshDashboard(true);
+  connectLiveWebSocket();
+  setInterval(updateCountdowns, 1000);
   setInterval(() => refreshDashboard(false), 15000);
 });

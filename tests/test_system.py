@@ -251,3 +251,41 @@ def test_llm_cross_provider_failover():
     asyncio.run(_run())
 
 
+def test_live_telemetry_http_and_websocket():
+    from backend.app import app
+    from backend.live_state import live_hub
+
+    with TestClient(app) as client:
+        r_live = client.get("/api/live-status")
+        assert r_live.status_code == 200
+        snap = r_live.json()
+        assert snap["phase"] == "MONITORING"
+        assert set(snap["nodes"].keys()) == {
+            "radar",
+            "technical_vision",
+            "derivatives_flow",
+            "news_macro",
+            "risk_challenger",
+            "chief_trader",
+            "risk_executor",
+        }
+
+        live_hub.set_node(
+            "technical_vision",
+            "working",
+            "正在看图分析 BTCUSDT",
+            detail="4H+1H 双周期",
+            log_level="INFO",
+        )
+        with client.websocket_connect("/ws/live") as ws:
+            msg = ws.receive_json()
+            assert msg["type"] == "snapshot"
+            assert msg["payload"]["nodes"]["technical_vision"]["status"] == "working"
+            assert "BTCUSDT" in msg["payload"]["nodes"]["technical_vision"]["task"]
+            assert len(msg["payload"]["telemetry"]) >= 1
+
+        # Reset node back to idle after test
+        live_hub.set_node("technical_vision", "idle", "待命中 · 准备渲染 K 线视觉图")
+
+
+

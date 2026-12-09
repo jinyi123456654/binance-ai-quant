@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_4" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_6" />
 </head>
 <body>
   <div class="app-shell">
@@ -59,6 +59,10 @@
           <span class="status-label">风控档位</span>
           <span class="mono status-val accent-gold" id="sidebar-risk-preset">进取档 10x</span>
         </div>
+        <div class="status-row">
+          <span class="status-label">实时链路</span>
+          <span class="mono status-val bull" id="sidebar-ws-state">● 连接中</span>
+        </div>
       </div>
     </aside>
 
@@ -83,6 +87,13 @@
           <button class="btn btn-danger" id="btn-emergency-close">紧急全平</button>
         </div>
       </header>
+
+      <!-- Live Scrolling Market Ticker Tape -->
+      <div class="ticker-bar" aria-label="实时行情滚动条">
+        <div class="ticker-track" id="ticker-track">
+          <span class="ticker-item mono muted">正在同步币安实时合约行情流...</span>
+        </div>
+      </div>
 
       <!-- Global Notice Toast -->
       <div class="toast hidden" id="toast"></div>
@@ -117,6 +128,7 @@
           <!-- Quick Action Strip -->
           <div class="action-bar">
             <div class="action-bar-info">
+              <span class="live-beacon"><span class="beacon-dot"></span>LIVE</span>
               <span class="btc-ticker mono" id="btc-benchmark">BTC --</span>
               <span class="divider-dot">·</span>
               <span class="muted" id="radar-updated">尚未扫描市值雷达</span>
@@ -127,6 +139,43 @@
               <button class="btn btn-primary" id="btn-run-committee">立即召集 AI 投委会</button>
             </div>
           </div>
+
+          <!-- Real-Time Multi-Agent Mission Control Deck -->
+          <section class="panel mission-deck" id="mission-deck">
+            <div class="mission-head">
+              <div class="mission-title-group">
+                <h2>AI 多智能体实时作战指挥舱</h2>
+                <span class="phase-chip mono" id="mission-phase">24/7 自动巡航监控中</span>
+                <span class="active-targets mono" id="mission-targets"></span>
+              </div>
+              <div class="countdown-strip mono">
+                <div class="cd-item">
+                  <span class="cd-label">下次雷达扫描</span>
+                  <span class="cd-val" id="cd-radar">--:--</span>
+                </div>
+                <div class="cd-item">
+                  <span class="cd-label">下次 AI 会诊</span>
+                  <span class="cd-val" id="cd-committee">--:--</span>
+                </div>
+                <div class="cd-item">
+                  <span class="cd-label">系统心跳</span>
+                  <span class="cd-val bull" id="cd-heartbeat">ONLINE</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="agent-matrix" id="live-agent-matrix"></div>
+
+            <div class="telemetry-console">
+              <div class="telemetry-head mono">
+                <span>实时智能体执行电报流 (WebSocket Live Telemetry)</span>
+                <span id="telemetry-count">等待事件...</span>
+              </div>
+              <div class="telemetry-lines mono" id="telemetry-lines">
+                <div class="t-line muted">正在建立与东京量化引擎的实时神经链路...</div>
+              </div>
+            </div>
+          </section>
 
           <!-- Equity Curve + Strategy Breakdown -->
           <div class="two-col-main">
@@ -516,6 +565,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_5"></script>
+  <script src="/static/app.js?v=20261209_6"></script>
 </body>
 </html>

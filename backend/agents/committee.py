@@ -21,6 +21,7 @@ from backend.agents.prompts import (
     build_technical_user_prompt,
 )
 from backend.config import AppSettings
+from backend.live_state import live_hub
 from backend.market.binance_data import BinanceMarketClient
 from backend.market.chart_gen import render_dual_kline_chart
 from backend.market.indicators import _smart_round, summarize_timeframe
@@ -80,6 +81,30 @@ class TradingCommittee:
 
         symbols = [c["symbol"] for c in selected_items]
         bases = [c.get("base") or c["symbol"].replace("USDT", "") for c in selected_items]
+        sym_str = " / ".join(bases)
+
+        live_hub.set_phase("COMMITTEE", active_symbols=symbols)
+        live_hub.set_node(
+            "technical_vision",
+            "working",
+            f"正在拉取多周期 K 线并渲染 {sym_str} 4H+1H 视觉图...",
+            model=llm_cfg.routes["technical_vision"].model,
+            log_level="INFO",
+        )
+        live_hub.set_node(
+            "derivatives_flow",
+            "working",
+            f"正在采集 {sym_str} 资金费率、OI 持仓与多空比...",
+            model=llm_cfg.routes["derivatives_flow"].model,
+        )
+        live_hub.set_node(
+            "news_macro",
+            "working",
+            f"正在抓取加密快讯并匹配 {sym_str} 与宏观日历...",
+            model=llm_cfg.routes["news_macro"].model,
+        )
+        live_hub.set_node("risk_challenger", "idle", "排队中 · 等待前三路分析师提交报告", model=llm_cfg.routes["risk_challenger"].model)
+        live_hub.set_node("chief_trader", "idle", "排队中 · 等待完整投委会材料", model=llm_cfg.routes["chief_trader"].model)
 
         # Step 1: Collect multi-timeframe OHLCV, derivatives, dual K-line charts, and news concurrently
         async def prep_symbol(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -150,81 +175,182 @@ class TradingCommittee:
         challenger_route = llm_cfg.routes["risk_challenger"]
         chief_route = llm_cfg.routes["chief_trader"]
 
-        async def run_tech(sym: str) -> tuple[str, dict[str, Any]]:
-            b = sym_bundles[sym]
-            prompt = build_technical_user_prompt(
-                sym, b["tf_4h"], b["tf_1h"], b["tf_15m"], has_image=llm_cfg.vision_enabled
+        async def run_tech_all() -> dict[str, Any]:
+            t_s = time.perf_counter()
+            live_hub.set_node(
+                "technical_vision",
+                "working",
+                f"正在识图研判 {sym_str} 4H+1H 形态与支撑压力位...",
+                model=tech_route.model,
             )
-            res = await self.client.call_json(
-                llm_cfg,
-                tech_route,
-                TECHNICAL_VISION_SYSTEM,
-                prompt,
-                image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
+            results: dict[str, Any] = {}
+            used_m = tech_route.model
+            for sym in symbols:
+                b = sym_bundles[sym]
+                live_hub.emit("technical_vision", f"正在看图分析 {sym}（现价 {b['tf_1h']['price']}）")
+                prompt = build_technical_user_prompt(
+                    sym, b["tf_4h"], b["tf_1h"], b["tf_15m"], has_image=llm_cfg.vision_enabled
+                )
+                res = await self.client.call_json(
+                    llm_cfg,
+                    tech_route,
+                    TECHNICAL_VISION_SYSTEM,
+                    prompt,
+                    image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
+                )
+                _acc_usage("technical_vision", res)
+                used_m = f"{res['provider']}/{res['model']}"
+                results[sym] = res["data"]
+            top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('bias','--')}({r.get('tech_score','-')})" for s, r in results.items())
+            live_hub.set_node(
+                "technical_vision",
+                "done",
+                "K 线视觉与点位研判完成",
+                detail=top_line,
+                model=used_m,
+                duration_ms=int((time.perf_counter() - t_s) * 1000),
+                log_level="INFO",
             )
-            _acc_usage("technical_vision", res)
-            return sym, res["data"]
+            return results
 
-        async def run_deriv(sym: str) -> tuple[str, dict[str, Any]]:
-            b = sym_bundles[sym]
-            prompt = build_derivatives_user_prompt(sym, b["radar"], b["derivatives"], btc_context)
-            res = await self.client.call_json(llm_cfg, deriv_route, DERIVATIVES_FLOW_SYSTEM, prompt)
-            _acc_usage("derivatives_flow", res)
-            return sym, res["data"]
+        async def run_deriv_all() -> dict[str, Any]:
+            t_s = time.perf_counter()
+            live_hub.set_node(
+                "derivatives_flow",
+                "working",
+                f"正在分析 {sym_str} 资金费率拥挤度与 OI 异动...",
+                model=deriv_route.model,
+            )
+            results: dict[str, Any] = {}
+            used_m = deriv_route.model
+            for sym in symbols:
+                b = sym_bundles[sym]
+                prompt = build_derivatives_user_prompt(sym, b["radar"], b["derivatives"], btc_context)
+                res = await self.client.call_json(llm_cfg, deriv_route, DERIVATIVES_FLOW_SYSTEM, prompt)
+                _acc_usage("derivatives_flow", res)
+                used_m = f"{res['provider']}/{res['model']}"
+                results[sym] = res["data"]
+            top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('flow_bias','--')}({r.get('crowding_risk','-')})" for s, r in results.items())
+            live_hub.set_node(
+                "derivatives_flow",
+                "done",
+                "合约资金与流通面研判完成",
+                detail=top_line,
+                model=used_m,
+                duration_ms=int((time.perf_counter() - t_s) * 1000),
+                log_level="INFO",
+            )
+            return results
 
         async def run_news() -> dict[str, Any]:
+            t_s = time.perf_counter()
+            live_hub.set_node(
+                "news_macro",
+                "working",
+                f"正在研判 {news_bundle.get('total_headlines', 0)} 条加密新闻与宏观情绪...",
+                model=news_route.model,
+            )
             prompt = build_news_user_prompt(symbols, news_bundle, btc_context)
             res = await self.client.call_json(llm_cfg, news_route, NEWS_MACRO_SYSTEM, prompt)
             _acc_usage("news_macro", res)
-            return res["data"]
+            data = res["data"]
+            live_hub.set_node(
+                "news_macro",
+                "done",
+                "外部新闻与宏观情绪研判完成",
+                detail=f"宏观 {data.get('macro_regime', '--')} | 情绪分 {data.get('sentiment_score', 0)}",
+                model=f"{res['provider']}/{res['model']}",
+                duration_ms=int((time.perf_counter() - t_s) * 1000),
+                log_level="INFO",
+            )
+            return data
 
-        tech_list, deriv_list, news_report = await asyncio.gather(
-            asyncio.gather(*(run_tech(s) for s in symbols)),
-            asyncio.gather(*(run_deriv(s) for s in symbols)),
-            run_news(),
-        )
-        tech_reports = dict(tech_list)
-        deriv_reports = dict(deriv_list)
+        try:
+            tech_reports, deriv_reports, news_report = await asyncio.gather(
+                run_tech_all(),
+                run_deriv_all(),
+                run_news(),
+            )
 
-        # Step 3: Agent 4 — Risk Challenger (Devil's Advocate)
-        challenger_prompt = build_challenger_user_prompt(
-            tech_reports, deriv_reports, news_report, btc_context, open_positions
-        )
-        challenger_res = await self.client.call_json(
-            llm_cfg, challenger_route, RISK_CHALLENGER_SYSTEM, challenger_prompt
-        )
-        _acc_usage("risk_challenger", challenger_res)
-        challenger_report = challenger_res["data"]
+            # Step 3: Agent 4 — Risk Challenger (Devil's Advocate)
+            t_c = time.perf_counter()
+            live_hub.set_node(
+                "risk_challenger",
+                "working",
+                "魔鬼代言人正在挑刺：排查假突破、BTC 联动与诱多隐患...",
+                model=challenger_route.model,
+                log_level="INFO",
+            )
+            challenger_prompt = build_challenger_user_prompt(
+                tech_reports, deriv_reports, news_report, btc_context, open_positions
+            )
+            challenger_res = await self.client.call_json(
+                llm_cfg, challenger_route, RISK_CHALLENGER_SYSTEM, challenger_prompt
+            )
+            _acc_usage("risk_challenger", challenger_res)
+            challenger_report = challenger_res["data"]
+            live_hub.set_node(
+                "risk_challenger",
+                "done",
+                "风险挑刺与反方审视完成",
+                detail=f"风险评级: {challenger_report.get('overall_risk_level', '--')} | {str(challenger_report.get('recommended_caution', ''))[:60]}",
+                model=f"{challenger_res['provider']}/{challenger_res['model']}",
+                duration_ms=int((time.perf_counter() - t_c) * 1000),
+                log_level="INFO",
+            )
 
-        # Step 4: Agent 5 — Chief Trader / Portfolio Manager
-        precise_levels = {
-            sym: {
-                "current_price": b["tf_1h"]["price"],
-                "atr_1h": b["tf_1h"]["atr14"],
-                "atr_1h_pct": b["tf_1h"]["atr_pct"],
-                "supports_1h": b["tf_1h"]["supports"],
-                "resistances_1h": b["tf_1h"]["resistances"],
-                "supports_4h": b["tf_4h"]["supports"],
-                "resistances_4h": b["tf_4h"]["resistances"],
-                "funding_rate_pct": b["derivatives"].get("funding_rate_pct"),
+            # Step 4: Agent 5 — Chief Trader / Portfolio Manager
+            t_chief = time.perf_counter()
+            live_hub.set_node(
+                "chief_trader",
+                "working",
+                "大总管正在综合 4 份报告 + 历史复盘记忆，匹配策略并拍板点位...",
+                model=chief_route.model,
+                log_level="INFO",
+            )
+            precise_levels = {
+                sym: {
+                    "current_price": b["tf_1h"]["price"],
+                    "atr_1h": b["tf_1h"]["atr14"],
+                    "atr_1h_pct": b["tf_1h"]["atr_pct"],
+                    "supports_1h": b["tf_1h"]["supports"],
+                    "resistances_1h": b["tf_1h"]["resistances"],
+                    "supports_4h": b["tf_4h"]["supports"],
+                    "resistances_4h": b["tf_4h"]["resistances"],
+                    "funding_rate_pct": b["derivatives"].get("funding_rate_pct"),
+                }
+                for sym, b in sym_bundles.items()
             }
-            for sym, b in sym_bundles.items()
-        }
-        chief_prompt = build_chief_user_prompt(
-            candidates_market_data=precise_levels,
-            tech_reports=tech_reports,
-            deriv_reports=deriv_reports,
-            news_report=news_report,
-            challenger_report=challenger_report,
-            account_summary=account_summary,
-            open_positions=open_positions,
-            pending_orders=pending_orders,
-            recent_lessons=recent_lessons,
-            risk_rules=settings.risk.model_dump(),
-        )
-        chief_res = await self.client.call_json(llm_cfg, chief_route, CHIEF_TRADER_SYSTEM, chief_prompt)
-        _acc_usage("chief_trader", chief_res)
-        chief_decision = chief_res["data"]
+            chief_prompt = build_chief_user_prompt(
+                candidates_market_data=precise_levels,
+                tech_reports=tech_reports,
+                deriv_reports=deriv_reports,
+                news_report=news_report,
+                challenger_report=challenger_report,
+                account_summary=account_summary,
+                open_positions=open_positions,
+                pending_orders=pending_orders,
+                recent_lessons=recent_lessons,
+                risk_rules=settings.risk.model_dump(),
+            )
+            chief_res = await self.client.call_json(llm_cfg, chief_route, CHIEF_TRADER_SYSTEM, chief_prompt)
+            _acc_usage("chief_trader", chief_res)
+            chief_decision = chief_res["data"]
+            live_hub.set_node(
+                "chief_trader",
+                "done",
+                f"最终决议: {chief_decision.get('action', 'HOLD')} {chief_decision.get('symbol', '')}".strip(),
+                detail=f"行情 {chief_decision.get('market_regime', '--')} · 策略 {chief_decision.get('selected_strategy', '--')} · 信心 {chief_decision.get('confidence', 0)}/100",
+                model=f"{chief_res['provider']}/{chief_res['model']}",
+                duration_ms=int((time.perf_counter() - t_chief) * 1000),
+                log_level="INFO",
+            )
+        except Exception as exc:
+            for nid in ("technical_vision", "derivatives_flow", "news_macro", "risk_challenger", "chief_trader"):
+                if live_hub.nodes[nid]["status"] == "working":
+                    live_hub.set_node(nid, "error", f"调用异常: {str(exc)[:100]}", log_level="ERROR")
+            live_hub.set_phase("MONITORING")
+            raise
 
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return {
@@ -351,6 +477,49 @@ class TradingCommittee:
             "reasoning": f"[演示演练模式 - 填入 Gemini API Key 后将由真实 Gemini 看图决策] 综合 5 智能体会诊，{best_sym} 在候选池中结构最清晰，结合 4H/1H K 线图与支撑阻力测算，采用 {strategy} 策略入场 {entry}，止损 {sl}（保留 1.5x ATR 抗插针缓冲），第一止盈 {tp1} 兑现半仓并自动移保本损，第二止盈 {tp2} 博弈波段延展。",
         }
 
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        live_hub.set_node(
+            "technical_vision",
+            "done",
+            "演示视觉与 K 线结构解析完成",
+            detail=f"优选 {best_sym.replace('USDT','')} ({tech_reports[best_sym]['bias']} · {tech_reports[best_sym]['tech_score']}分)",
+            model="demo/kline-vision",
+            duration_ms=max(120, latency_ms // 5),
+        )
+        live_hub.set_node(
+            "derivatives_flow",
+            "done",
+            "演示合约资金与流通面研判完成",
+            detail=f"费率与 OI 健康 · {best_sym.replace('USDT','')} 资金分 {deriv_reports[best_sym]['flow_score']}",
+            model="demo/flow-simulator",
+            duration_ms=max(80, latency_ms // 6),
+        )
+        live_hub.set_node(
+            "news_macro",
+            "done",
+            "外部新闻与宏观情绪研判完成",
+            detail=f"宏观 {news_report['macro_regime']} · 扫描 {news_bundle.get('total_headlines', 0)} 条快讯",
+            model="demo/news-simulator",
+            duration_ms=max(80, latency_ms // 6),
+        )
+        live_hub.set_node(
+            "risk_challenger",
+            "done",
+            "反方挑刺与风险审视完成",
+            detail=f"风险评级: {challenger_report['overall_risk_level']} · {challenger_report['recommended_caution']}",
+            model="demo/challenger-simulator",
+            duration_ms=max(90, latency_ms // 6),
+        )
+        live_hub.set_node(
+            "chief_trader",
+            "done",
+            f"演示决议: {chief_decision['action']} {best_sym}",
+            detail=f"行情 {regime} · 策略 {strategy} · 信心 {chief_decision['confidence']}/100",
+            model="demo/chief-simulator",
+            duration_ms=max(110, latency_ms // 5),
+            log_level="INFO",
+        )
+
         return {
             "candidate_symbols": symbols,
             "chart_paths": chart_paths,
@@ -369,5 +538,5 @@ class TradingCommittee:
                 "chief_trader": "demo/chief-simulator",
             },
             "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-            "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "latency_ms": latency_ms,
         }

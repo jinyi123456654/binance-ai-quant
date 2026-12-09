@@ -14,6 +14,7 @@ from backend.agents.committee import TradingCommittee
 from backend.agents.llm_client import LLMCallError
 from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
+from backend.live_state import live_hub
 from backend.market.binance_data import BinanceMarketClient, market_client
 from backend.market.news_macro import NewsMacroService, news_macro_service
 from backend.market.screener import Top30Screener
@@ -87,7 +88,29 @@ class TradingEngine:
         self.scheduler.add_job(self.daily_summary_job, "cron", hour=0, minute=5, id="daily_summary")
         self.scheduler.start()
         self._started = True
+        self.sync_agent_models()
+        self._refresh_schedule_times()
+        live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 自动巡航守护")
         await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 自动监控状态")
+
+    def sync_agent_models(self) -> None:
+        routes = self.cfg_mgr.settings.llm.routes
+        top_n = self.cfg_mgr.settings.trading.top_n_market_cap
+        if "radar" in live_hub.nodes:
+            live_hub.nodes["radar"]["model"] = f"Top-{top_n} Quant"
+        for key, route in routes.items():
+            if key in live_hub.nodes:
+                live_hub.nodes[key]["model"] = f"{route.provider}/{route.model}"
+        live_hub._schedule_broadcast()
+
+    def _refresh_schedule_times(self) -> None:
+        if not self._started:
+            return
+        r_job = self.scheduler.get_job("radar_scan")
+        c_job = self.scheduler.get_job("committee_cycle")
+        r_next = r_job.next_run_time.isoformat() if r_job and r_job.next_run_time else None
+        c_next = c_job.next_run_time.isoformat() if c_job and c_job.next_run_time else None
+        live_hub.set_schedule_times(r_next, c_next)
 
     async def stop(self) -> None:
         if self._started:
@@ -145,6 +168,7 @@ class TradingEngine:
                 logger.warning("Exchange state sync error (%s): %s", mode, exc)
 
         for ev in events:
+            live_hub.emit("risk_executor", ev["message"], level="INFO")
             await self.db.log_event("INFO", "EXECUTION", ev["message"], ev)
             if settings.notify.notify_on_trade:
                 color = "green" if "TP" in ev["message"] or "+" in ev["message"] else "orange"
@@ -161,7 +185,7 @@ class TradingEngine:
         now_ts = time.time()
         if (now_ts - self._last_snapshot_ts) >= 300:
             summary = await self.get_account_summary()
-            if not summary.get("exchange_error"):
+            if not summary.get("exchange_error") and summary["equity"] > 0:
                 await self.db.add_equity_snapshot(
                     mode,
                     summary["wallet_balance"],
@@ -171,25 +195,56 @@ class TradingEngine:
                 )
             self._last_snapshot_ts = now_ts
 
+        self._refresh_schedule_times()
         return events
 
     async def run_radar_scan(self) -> dict[str, Any]:
         settings = self.cfg_mgr.settings
-        news = await self.news_svc.fetch_news(cryptopanic_key=settings.trading.cryptopanic_api_key)
-        scan = await self.screener.run_radar_scan(
-            top_n=settings.trading.top_n_market_cap,
-            top_k=settings.trading.radar_top_k,
-            blacklist=settings.trading.symbol_blacklist,
-            news_mentions=news.get("mentions", {}),
+        top_n = settings.trading.top_n_market_cap
+        t0 = time.perf_counter()
+        live_hub.set_phase("SCANNING")
+        live_hub.set_node(
+            "radar",
+            "working",
+            f"正在并发扫描市值前 {top_n} 非稳定币 K 线、量能与支撑压力位...",
+            model=f"Top-{top_n} Quant",
+            log_level="INFO",
         )
-        await self.db.save_radar_scan(
-            universe_size=scan["universe_size"],
-            btc_price=scan["btc_price"],
-            btc_change_24h=scan["btc_change_24h"],
-            top_candidates=scan["top_candidates"],
-            all_scores=scan["all_scores"],
-        )
-        return scan
+        try:
+            news = await self.news_svc.fetch_news(cryptopanic_key=settings.trading.cryptopanic_api_key)
+            scan = await self.screener.run_radar_scan(
+                top_n=top_n,
+                top_k=settings.trading.radar_top_k,
+                blacklist=settings.trading.symbol_blacklist,
+                news_mentions=news.get("mentions", {}),
+            )
+            await self.db.save_radar_scan(
+                universe_size=scan["universe_size"],
+                btc_price=scan["btc_price"],
+                btc_change_24h=scan["btc_change_24h"],
+                top_candidates=scan["top_candidates"],
+                all_scores=scan["all_scores"],
+            )
+            top_str = " · ".join(
+                f"{c['base']}({c['score']})" for c in scan["top_candidates"][:4]
+            )
+            live_hub.set_node(
+                "radar",
+                "done",
+                f"已扫完 {scan['universe_size']} 币种（BTC {scan['btc_price']:,.2f}）",
+                detail=f"锁定高分候选: {top_str}",
+                model=f"{scan.get('data_source', 'binance')}",
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                log_level="INFO",
+            )
+            if live_hub.phase == "SCANNING":
+                live_hub.set_phase("MONITORING")
+            self._refresh_schedule_times()
+            return scan
+        except Exception as exc:
+            live_hub.set_node("radar", "error", f"雷达扫描失败: {str(exc)[:90]}", log_level="ERROR")
+            live_hub.set_phase("MONITORING")
+            raise
 
     async def scheduled_radar_job(self) -> None:
         try:
@@ -274,6 +329,14 @@ class TradingEngine:
                 atr_1h = 0.0
 
             # Deterministic Hard Risk Audit
+            live_hub.set_phase("EXECUTING")
+            live_hub.set_node(
+                "risk_executor",
+                "working",
+                f"硬风控官正在审查 {action} {chosen_symbol}（以损定仓 + 12 条风控红线）...",
+                model="Deterministic Guard",
+                log_level="INFO",
+            )
             acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
             audit = self.risk.audit_decision(
                 settings=settings,
@@ -364,6 +427,16 @@ class TradingEngine:
                         lines,
                         color=color,
                     )
+
+            live_hub.set_node(
+                "risk_executor",
+                "done" if audit.approved else "blocked",
+                exec_summary[:95],
+                detail="20s 实时盯盘守护中 · 硬止损/TP1移保本已武装",
+                log_level="INFO" if audit.approved else "WARN",
+            )
+            live_hub.set_phase("MONITORING")
+            self._refresh_schedule_times()
 
             self._last_committee_ts = time.time()
             await self.db.log_event(

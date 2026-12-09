@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from backend.agents.llm_client import LLMCallError
 from backend.config import BASE_DIR, CHARTS_DIR, LLM_PROFILES, RISK_PRESETS, config_manager
 from backend.database import db
+from backend.live_state import live_hub
 from backend.trading.engine import engine
 
 logging.basicConfig(
@@ -86,6 +87,24 @@ async def health():
     return {"status": "ok", "mode": config_manager.settings.trading.mode, "paused": config_manager.settings.trading.paused}
 
 
+@app.get("/api/live-status")
+async def get_live_status() -> dict[str, Any]:
+    return live_hub.snapshot()
+
+
+@app.websocket("/ws/live")
+async def websocket_live(ws: WebSocket):
+    await live_hub.connect(ws)
+    try:
+        while True:
+            # Keep-alive listener; client pings or disconnects cleanly
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        live_hub.disconnect(ws)
+    except Exception:
+        live_hub.disconnect(ws)
+
+
 @app.get("/api/dashboard")
 async def get_dashboard() -> dict[str, Any]:
     mode = config_manager.settings.trading.mode
@@ -110,6 +129,7 @@ async def get_dashboard() -> dict[str, Any]:
         "risk_presets": RISK_PRESETS,
         "llm_profiles": LLM_PROFILES,
         "data_source": engine.market.last_source,
+        "live_status": live_hub.snapshot(),
     }
 
 
@@ -140,6 +160,7 @@ async def get_settings() -> dict[str, Any]:
 async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     try:
         config_manager.update(patch)
+        engine.sync_agent_models()
         await db.log_event("INFO", "CONFIG", "用户通过网页后台更新了系统配置")
         return {"ok": True, "settings": config_manager.get_public_dict()}
     except Exception as exc:
