@@ -231,6 +231,8 @@ class TradingEngine:
         async with self._committee_lock:
             settings = self.cfg_mgr.settings
             mode = settings.trading.mode
+            if demo_mode and mode != "paper":
+                raise RuntimeError("实盘/测试网模式下禁止执行演示演练。")
             scan = precomputed_scan or await self.run_radar_scan()
             btc_context = {
                 "btc_price": scan["btc_price"],

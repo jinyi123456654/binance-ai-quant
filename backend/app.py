@@ -146,6 +146,11 @@ async def trigger_radar() -> dict[str, Any]:
 
 @app.post("/api/actions/committee")
 async def trigger_committee(req: CommitteeRunRequest) -> dict[str, Any]:
+    if req.demo_mode and config_manager.settings.trading.mode != "paper":
+        raise HTTPException(
+            status_code=400,
+            detail="实盘/币安模拟盘模式下已禁用「演示演练」，防止模拟信号触发真实交易所下单。",
+        )
     try:
         result = await engine.run_committee_cycle(
             trigger_type="manual_demo" if req.demo_mode else "manual",

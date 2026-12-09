@@ -163,9 +163,20 @@ function renderTopbarAndSidebar(d) {
   const acc = d.account;
   const s = d.settings;
   const mode = s.trading.mode;
+  const isPaper = mode === "paper";
   const badge = document.getElementById("mode-badge");
   badge.className = `mode-badge mode-${mode}`;
-  badge.textContent = mode === "paper" ? "模拟盘 PAPER" : mode === "testnet" ? "测试网 TESTNET" : "实盘 LIVE";
+  badge.textContent = isPaper ? "模拟盘 PAPER" : mode === "testnet" ? "币安模拟 DEMO" : "实盘 LIVE";
+
+  // Hide paper-only demo & reset buttons automatically in Live / Binance Demo modes to prevent accidental clicks
+  ["btn-run-demo", "btn-committee-demo", "btn-reset-paper"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("hidden", !isPaper);
+  });
+  const curveMeta = document.getElementById("curve-meta");
+  if (curveMeta) {
+    curveMeta.textContent = isPaper ? "模拟盘实时跟踪" : mode === "testnet" ? "币安官方模拟盘实时跟踪" : "币安实盘实时跟踪";
+  }
 
   const haltBadge = document.getElementById("halt-badge");
   const clearBtn = document.getElementById("btn-clear-halt");
