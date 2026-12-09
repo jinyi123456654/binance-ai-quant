@@ -220,3 +220,34 @@ def test_fastapi_endpoints_smoke():
         assert r_resume.status_code == 200
         assert r_resume.json()["paused"] is False
 
+
+def test_llm_cross_provider_failover():
+    import httpx
+    from backend.agents.llm_client import UnifiedLLMClient
+    from backend.config import AgentModelRoute, LLMConfig
+
+    async def _run():
+        client = UnifiedLLMClient()
+        cfg = LLMConfig(gemini_api_key="AIzaFake", deepseek_api_key="sk-fake", vision_enabled=True)
+        route = AgentModelRoute(provider="gemini", model="gemini-3.8-flash")
+        called = []
+
+        async def fake_gemini(**kwargs):
+            called.append(("gemini", kwargs["model"]))
+            raise httpx.ReadTimeout("")  # Blank message timeout just like real httpx
+
+        async def fake_openai(**kwargs):
+            called.append(("deepseek", kwargs["model"]))
+            return '{"ok": true, "source": "deepseek_backup"}', {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+        client._call_gemini = fake_gemini
+        client._call_openai_compat = fake_openai
+        res = await client.call_json(cfg, route, "sys", "usr", image_b64="ZmFrZQ==")
+        assert res["provider"] == "deepseek"
+        assert res["data"]["source"] == "deepseek_backup"
+        assert any(p == "gemini" for p, _ in called)
+        await client.close()
+
+    asyncio.run(_run())
+
+

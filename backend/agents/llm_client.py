@@ -55,7 +55,7 @@ class UnifiedLLMClient:
     """Routes agent calls to Gemini, DeepSeek, or OpenRouter with multimodal K-line PNG support."""
 
     def __init__(self) -> None:
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0))
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(150.0, connect=15.0))
         # Throttle concurrent LLM calls to avoid triggering Google AI Studio 503/429 burst spikes
         self._sem = asyncio.Semaphore(2)
 
@@ -79,7 +79,7 @@ class UnifiedLLMClient:
         user_prompt: str,
         image_b64: str | None = None,
     ) -> dict[str, Any]:
-        """Invoke configured LLM provider with automatic retry and sibling model failover on 503/429 spikes."""
+        """Invoke configured LLM provider with automatic retry and sibling model failover on 503/429/timeout spikes."""
         provider = route.provider
         model = route.model
 
@@ -100,14 +100,14 @@ class UnifiedLLMClient:
             if provider != "gemini" and self.has_key_for(llm_cfg, "gemini"):
                 logger.info("Provider %s key not configured; falling back to Gemini.", provider)
                 provider = "gemini"
-                model = "gemini-3.8-flash"
+                model = "gemini-3.5-flash-lite"
             elif provider != "deepseek" and self.has_key_for(llm_cfg, "deepseek"):
                 logger.info("Provider %s key not configured; falling back to DeepSeek.", provider)
                 provider = "deepseek"
                 model = "deepseek-chat"
             elif provider != "openrouter" and self.has_key_for(llm_cfg, "openrouter"):
                 provider = "openrouter"
-                model = "google/gemini-3.8-flash"
+                model = "google/gemini-3.5-flash-lite"
             else:
                 raise LLMCallError(
                     f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini 或 DeepSeek API Key（或运行免 Key 演示演练）。"
@@ -116,24 +116,41 @@ class UnifiedLLMClient:
         use_image = image_b64 if llm_cfg.vision_enabled else None
         t0 = time.perf_counter()
 
-        # Build resilient failover chain so a temporary 503 high-demand spike on one Gemini model doesn't break the cycle
+        # Build full cross-provider failover chain: primary -> same-provider siblings -> other configured providers
         candidate_targets: list[tuple[str, str]] = [(provider, model)]
         if provider == "gemini":
             for alt in [
-                "gemini-3.8-flash",
-                "gemini-3.6-flash",
-                "gemini-4-hydrogen",
-                "gemini-3.1-flash-lite",
                 "gemini-3.5-flash-lite",
+                "gemini-3.6-flash",
+                "gemini-3.1-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-4-hydrogen",
             ]:
                 if alt != model:
                     candidate_targets.append(("gemini", alt))
-            if not use_image and self.has_key_for(llm_cfg, "deepseek"):
+            if self.has_key_for(llm_cfg, "deepseek"):
+                # Even for vision agent, DeepSeek can seamlessly take over using exact computed indicators & S/R data
+                ds_model = "deepseek-reasoner" if "pro" in model or "3.8" in model or "4-" in model else "deepseek-chat"
+                candidate_targets.append(("deepseek", ds_model))
+                if ds_model != "deepseek-chat":
+                    candidate_targets.append(("deepseek", "deepseek-chat"))
+            if self.has_key_for(llm_cfg, "openrouter"):
+                candidate_targets.append(("openrouter", "google/gemini-3.5-flash-lite"))
+        elif provider == "deepseek":
+            if model != "deepseek-chat":
                 candidate_targets.append(("deepseek", "deepseek-chat"))
-        elif provider == "deepseek" and self.has_key_for(llm_cfg, "gemini"):
-            candidate_targets.append(("gemini", "gemini-3.8-flash"))
+            if self.has_key_for(llm_cfg, "gemini"):
+                candidate_targets.append(("gemini", "gemini-3.5-flash-lite"))
+                candidate_targets.append(("gemini", "gemini-3.8-flash"))
+            if self.has_key_for(llm_cfg, "openrouter"):
+                candidate_targets.append(("openrouter", "deepseek/deepseek-chat-v3-0324"))
+        elif provider == "openrouter":
+            if self.has_key_for(llm_cfg, "gemini"):
+                candidate_targets.append(("gemini", "gemini-3.5-flash-lite"))
+            if self.has_key_for(llm_cfg, "deepseek"):
+                candidate_targets.append(("deepseek", "deepseek-chat"))
 
-        last_err: Exception | None = None
+        last_err_desc = "UnknownError"
         async with self._sem:
             for idx, (cur_provider, cur_model) in enumerate(candidate_targets):
                 max_attempts = 2 if idx == 0 else 1
@@ -175,6 +192,14 @@ class UnifiedLLMClient:
                         else:
                             raise LLMCallError(f"Unsupported provider: {cur_provider}")
 
+                        if idx > 0:
+                            logger.info(
+                                "Failover succeeded: %s/%s stepped in for %s/%s",
+                                cur_provider,
+                                cur_model,
+                                provider,
+                                model,
+                            )
                         latency_ms = int((time.perf_counter() - t0) * 1000)
                         return {
                             "data": extract_json_object(raw_text),
@@ -184,23 +209,33 @@ class UnifiedLLMClient:
                             "model": cur_model,
                         }
                     except Exception as exc:
-                        last_err = exc
-                        err_str = str(exc)
-                        is_transient = any(code in err_str for code in ("503", "429", "500", "502", "504", "404", "UNAVAILABLE", "overloaded"))
-                        if is_transient:
-                            logger.warning(
-                                "LLM transient error on %s/%s (attempt %d): %s — backing off / failing over...",
-                                cur_provider,
-                                cur_model,
-                                attempt + 1,
-                                err_str[:160],
-                            )
-                            await asyncio.sleep(2.0 if attempt == 0 else 1.2)
+                        err_text = str(exc).strip()
+                        err_desc = f"{type(exc).__name__}: {err_text}" if err_text else type(exc).__name__
+                        last_err_desc = err_desc
+                        has_more_targets = idx < len(candidate_targets) - 1
+                        is_net_or_timeout = isinstance(
+                            exc, (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError)
+                        )
+                        is_transient = is_net_or_timeout or any(
+                            code in err_desc
+                            for code in ("503", "429", "500", "502", "504", "404", "UNAVAILABLE", "overloaded", "RESOURCE_EXHAUSTED")
+                        )
+                        logger.warning(
+                            "LLM error on %s/%s (attempt %d): %s — %s",
+                            cur_provider,
+                            cur_model,
+                            attempt + 1,
+                            err_desc[:180],
+                            "switching to backup model" if has_more_targets else "no backups left",
+                        )
+                        # On timeout or non-transient error (e.g. quota/billing/key issue on one provider), jump directly to backup model
+                        if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)) or not is_transient:
+                            break
+                        if attempt + 1 < max_attempts:
+                            await asyncio.sleep(2.0)
                             continue
-                        # Non-transient error (e.g., 401/403 invalid API key) — fail immediately
-                        raise LLMCallError(f"{cur_provider}/{cur_model} 调用失败: {exc}") from exc
 
-        raise LLMCallError(f"{provider}/{model} 及备用模型均暂时不可用: {last_err}")
+        raise LLMCallError(f"{provider}/{model} 及全部备用模型均调用失败: {last_err_desc}")
 
     async def _call_gemini(
         self,
@@ -233,7 +268,9 @@ class UnifiedLLMClient:
         if not candidates:
             raise RuntimeError(f"Gemini returned empty candidates: {str(body)[:240]}")
         resp_parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(p.get("text", "") for p in resp_parts if "text" in p)
+        # Gemini 3/4 reasoning models may emit internal thought parts with {"thought": true}; exclude them from JSON output
+        non_thought = [p.get("text", "") for p in resp_parts if "text" in p and not p.get("thought")]
+        text = "".join(non_thought) if non_thought else "".join(p.get("text", "") for p in resp_parts if "text" in p)
         um = body.get("usageMetadata", {})
         usage = {
             "prompt_tokens": int(um.get("promptTokenCount", 0)),
