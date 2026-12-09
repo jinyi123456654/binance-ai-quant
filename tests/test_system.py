@@ -461,6 +461,51 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_runaway_limit_order_auto_cancel(tmp_path: Path):
+    async def _run():
+        test_db = Database(tmp_path / "runaway.db")
+        await test_db.init()
+        broker = PaperBroker(test_db)
+        settings = AppSettings()
+        await test_db.ensure_account("paper", 1000.0)
+
+        # Resting LONG limit at 0.3315 with TP1 at 0.3415
+        res = await broker.execute_order(
+            settings,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "AEROUSDT",
+                "side": "LONG",
+                "order_type": "LIMIT",
+                "strategy": "TREND_PULLBACK",
+                "regime": "TRENDING_UP",
+                "entry_price": 0.3315,
+                "stop_loss": 0.3265,
+                "tp1_price": 0.3415,
+                "tp2_price": 0.3550,
+                "quantity": 600.0,
+                "notional_usdt": 198.9,
+                "margin_usdt": 9.95,
+                "leverage": 20.0,
+                "risk_usdt": 3.0,
+                "rr_ratio": 2.5,
+            },
+            current_price=0.3340,
+        )
+        assert res["status"] == "pending_limit"
+
+        # Price surges to 0.3400 (>= 80% of 0.3315 -> 0.3415 = 0.3395) -> auto-cancelled!
+        evs = await broker.process_market_ticks(settings, {"AEROUSDT": 0.3400})
+        assert any(e["type"] == "order_runaway_cancelled" for e in evs)
+        assert len(await test_db.get_pending_orders("paper")) == 0
+        # Subsequent crash back to 0.3310 will NOT catch the falling knife
+        evs2 = await broker.process_market_ticks(settings, {"AEROUSDT": 0.3310})
+        assert len(await test_db.get_open_positions("paper")) == 0
+
+    asyncio.run(_run())
+
+
+
 
 
 

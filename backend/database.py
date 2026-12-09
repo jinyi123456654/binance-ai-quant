@@ -348,6 +348,15 @@ class Database:
         finally:
             await conn.close()
 
+    async def get_pending_order(self, order_id: int) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM pending_orders WHERE id = ?", (order_id,))
+            row = await cur.fetchone()
+            return dict(row) if row else None
+        finally:
+            await conn.close()
+
     async def update_pending_order(self, order_id: int, **fields: Any) -> None:
         fields["updated_at"] = utc_now_iso()
         cols = ", ".join(f"{k} = ?" for k in fields)

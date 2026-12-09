@@ -214,6 +214,24 @@ class PaperBroker:
                 continue
             if px is None:
                 continue
+            lim_px = float(order["limit_price"])
+            tp1_px = float(order["tp1_price"])
+            runaway = False
+            if lim_px > 0 and tp1_px > 0:
+                if order["side"] == "LONG" and tp1_px > lim_px:
+                    runaway = px >= lim_px + (tp1_px - lim_px) * 0.80
+                elif order["side"] == "SHORT" and tp1_px < lim_px:
+                    runaway = px <= lim_px - (lim_px - tp1_px) * 0.80
+            if runaway:
+                await self.db.update_pending_order(order["id"], status="EXPIRED")
+                events.append(
+                    {
+                        "type": "order_runaway_cancelled",
+                        "symbol": sym,
+                        "message": f"{sym} 行情已踏空冲至 {px:g}（逼近 TP1={tp1_px:g}），自动撤单防止高位回调接飞刀",
+                    }
+                )
+                continue
             hit = (order["side"] == "LONG" and px <= order["limit_price"]) or (
                 order["side"] == "SHORT" and px >= order["limit_price"]
             )

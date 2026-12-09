@@ -240,8 +240,15 @@ async def close_single_position(position_id: int) -> dict[str, Any]:
 
 @app.post("/api/actions/cancel-order/{order_id}")
 async def cancel_single_order(order_id: int) -> dict[str, Any]:
-    res = await engine.paper_broker.cancel_pending_order(order_id)
-    await db.log_event("INFO", "MANUAL", f"已撤销限价挂单 #{order_id}")
+    settings = config_manager.settings
+    order = await db.get_pending_order(order_id)
+    if not order or order["status"] != "PENDING":
+        raise HTTPException(status_code=404, detail="限价挂单不存在或已结束")
+    if order["mode"] == "paper":
+        res = await engine.paper_broker.cancel_pending_order(order_id)
+    else:
+        res = await engine.binance_broker.cancel_pending_order(settings, order["mode"], order)
+    await db.log_event("INFO", "MANUAL", res.get("summary", f"已撤销限价挂单 #{order_id}"))
     return {"ok": True, "result": res}
 
 

@@ -426,6 +426,34 @@ class BinanceFuturesBroker:
                     events.append(
                         {"type": "order_expired", "symbol": order["symbol"], "message": f"[{mode.upper()}] {order['symbol']} 限价挂单超时已自动撤销"}
                     )
+                else:
+                    # Runaway limit protection: if price already surged >=80% toward TP1 without filling, cancel to avoid catching a falling knife later
+                    try:
+                        ticker = await exchange.fetch_ticker(ccxt_sym)
+                        live_px = float(ticker.get("last") or ticker.get("mark") or 0.0)
+                    except Exception:
+                        live_px = 0.0
+                    lim_px = float(order["limit_price"])
+                    tp1_px = float(order["tp1_price"])
+                    runaway = False
+                    if live_px > 0 and lim_px > 0 and tp1_px > 0:
+                        if order["side"] == "LONG" and tp1_px > lim_px:
+                            runaway = live_px >= lim_px + (tp1_px - lim_px) * 0.80
+                        elif order["side"] == "SHORT" and tp1_px < lim_px:
+                            runaway = live_px <= lim_px - (lim_px - tp1_px) * 0.80
+                    if runaway:
+                        try:
+                            await exchange.cancel_order(ex_id, ccxt_sym)
+                        except Exception:
+                            pass
+                        await self.db.update_pending_order(order["id"], status="EXPIRED")
+                        events.append(
+                            {
+                                "type": "order_runaway_cancelled",
+                                "symbol": order["symbol"],
+                                "message": f"[{mode.upper()}] {order['symbol']} 行情已踏空冲至 {live_px:g}（逼近 TP1={tp1_px:g}），自动撤单防止高位回调接飞刀",
+                            }
+                        )
 
             # 2. Reconcile open positions with Binance live positions
             open_pos = await self.db.get_open_positions(mode)
@@ -618,6 +646,29 @@ class BinanceFuturesBroker:
                 "status": "updated",
                 "stop_loss": sl_px,
                 "summary": f"[{mode.upper()}] {pos['symbol']} 币安硬止损已自动收紧至 {sl_px:g}",
+            }
+        finally:
+            await exchange.close()
+
+    async def cancel_pending_order(
+        self, settings: AppSettings, mode: str, order: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Cancel a resting limit order on Binance Futures and mark it CANCELLED locally."""
+        exchange = self._create_exchange(settings, mode)
+        try:
+            await exchange.load_markets()
+            ccxt_sym = self._to_ccxt_symbol(order["symbol"])
+            ex_id = order.get("exchange_order_id")
+            if ex_id:
+                try:
+                    await exchange.cancel_order(ex_id, ccxt_sym)
+                except Exception as exc:
+                    logger.warning("Binance cancel_order(%s, %s) warning: %s", ex_id, ccxt_sym, exc)
+            await self.db.update_pending_order(order["id"], status="CANCELLED")
+            return {
+                "status": "cancelled",
+                "order_id": order["id"],
+                "summary": f"[{mode.upper()}] 已在币安撤销 {order['symbol']} 限价挂单 (#{order['id']})",
             }
         finally:
             await exchange.close()
