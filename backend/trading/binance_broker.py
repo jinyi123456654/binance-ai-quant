@@ -177,12 +177,25 @@ class BinanceFuturesBroker:
                 await exchange.set_margin_mode("isolated", ccxt_sym)
             except Exception:
                 pass
+            actual_lev = lev
             try:
                 await exchange.set_leverage(lev, ccxt_sym)
             except Exception as exc:
-                logger.warning("set_leverage warning for %s: %s", ccxt_sym, exc)
+                logger.warning("set_leverage(%s) warning for %s: %s", lev, ccxt_sym, exc)
+                for fallback_lev in (15, 10, 5):
+                    if fallback_lev < lev:
+                        try:
+                            await exchange.set_leverage(fallback_lev, ccxt_sym)
+                            actual_lev = fallback_lev
+                            break
+                        except Exception:
+                            continue
 
-            qty = float(exchange.amount_to_precision(ccxt_sym, sized_order["quantity"]))
+            raw_qty = sized_order["quantity"]
+            if actual_lev < lev and sized_order.get("sizing_mode") == "fixed_margin":
+                raw_qty = raw_qty * (actual_lev / lev)
+            lev = actual_lev
+            qty = float(exchange.amount_to_precision(ccxt_sym, raw_qty))
             if qty <= 0:
                 raise RuntimeError(f"计算后的下单数量 {qty} 小于币安最小下单精度（请检查账户余额是否过小）")
 

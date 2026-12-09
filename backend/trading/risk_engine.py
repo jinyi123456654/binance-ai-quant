@@ -184,17 +184,44 @@ class RiskEngine:
 
         sl_dist_pct = abs(entry - sl) / entry * 100.0
         min_sl_pct = (atr_1h / entry * 100.0) * risk.min_sl_atr_multiple if atr_1h > 0 else 0.3
-        sl_ok = min_sl_pct <= sl_dist_pct <= risk.max_sl_distance_pct
-        if not add_check(
-            "止损宽度校验",
-            sl_ok,
-            f"止损距离 {sl_dist_pct:.2f}% (允许范围 {min_sl_pct:.2f}% ~ {risk.max_sl_distance_pct:.1f}%)",
-        ):
-            return RiskAuditResult(
-                approved=False,
-                checks=checks,
-                rejection_reason=f"止损距离 {sl_dist_pct:.2f}% 超出合理范围 ({min_sl_pct:.2f}%~{risk.max_sl_distance_pct:.1f}%)",
-            )
+        is_fixed_margin = risk.position_sizing_mode == "fixed_margin"
+
+        if is_fixed_margin:
+            fixed_lev = float(risk.fixed_leverage)
+            # Keep stop-loss safely inside isolated liquidation distance (~100/lev * 0.78 -> 3.9% at 20x)
+            max_safe_sl_pct = min(risk.max_sl_distance_pct, round((100.0 / max(fixed_lev, 1.0)) * 0.78, 2))
+            if sl_dist_pct > max_safe_sl_pct and sl_dist_pct <= max_safe_sl_pct * 1.45:
+                orig_sl_pct = sl_dist_pct
+                sl = entry * (1.0 - max_safe_sl_pct / 100.0) if side == "LONG" else entry * (1.0 + max_safe_sl_pct / 100.0)
+                sl_dist_pct = max_safe_sl_pct
+                add_check(
+                    "高杠杆防爆仓止损收紧",
+                    True,
+                    f"{fixed_lev:.0f}x 逐仓模式自动将止损从 {orig_sl_pct:.2f}% 收紧至 {sl_dist_pct:.2f}%（远早于爆仓线）",
+                )
+            sl_ok = min_sl_pct <= sl_dist_pct <= max_safe_sl_pct
+            if not add_check(
+                "止损宽度校验",
+                sl_ok,
+                f"止损距离 {sl_dist_pct:.2f}% ({fixed_lev:.0f}x 安全范围 {min_sl_pct:.2f}% ~ {max_safe_sl_pct:.2f}%)",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"{fixed_lev:.0f}x 杠杆下止损距离 {sl_dist_pct:.2f}% 超出防爆仓安全范围 ({min_sl_pct:.2f}%~{max_safe_sl_pct:.2f}%)",
+                )
+        else:
+            sl_ok = min_sl_pct <= sl_dist_pct <= risk.max_sl_distance_pct
+            if not add_check(
+                "止损宽度校验",
+                sl_ok,
+                f"止损距离 {sl_dist_pct:.2f}% (允许范围 {min_sl_pct:.2f}% ~ {risk.max_sl_distance_pct:.1f}%)",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"止损距离 {sl_dist_pct:.2f}% 超出合理范围 ({min_sl_pct:.2f}%~{risk.max_sl_distance_pct:.1f}%)",
+                )
 
         # 5. Weighted Risk-Reward Ratio Check
         weighted_tp = tp1 * risk.tp1_close_ratio + tp2 * (1.0 - risk.tp1_close_ratio)
@@ -212,14 +239,37 @@ class RiskEngine:
                 rejection_reason=f"盈亏比不足 ({rr_ratio:.2f}:1 < {risk.min_rr_ratio:.2f}:1)",
             )
 
-        # 6. Same-Direction Correlated Risk Exposure Check
+        # 6 & 7. Position Sizing & Same-Direction Correlated Risk Exposure Check
+        fee_and_slip_buffer = (trading.taker_fee_rate * 2.0) + (trading.slippage_bps / 10000.0)
+        effective_sl_frac = (sl_dist_pct / 100.0) + fee_and_slip_buffer
+
+        if is_fixed_margin:
+            leverage = float(risk.fixed_leverage)
+            margin_required = equity * (risk.fixed_margin_pct / 100.0)
+            if margin_required > available_balance * 0.92:
+                margin_required = available_balance * 0.90
+            notional = margin_required * leverage
+            projected_trade_risk_usdt = min(margin_required, notional * effective_sl_frac)
+        else:
+            target_risk_usdt = equity * (risk.risk_per_trade_pct / 100.0)
+            raw_notional = target_risk_usdt / max(effective_sl_frac, 1e-6)
+            max_notional_by_leverage = equity * risk.max_leverage
+            notional = min(raw_notional, max_notional_by_leverage)
+
+            raw_lev = notional / max(equity * 0.25, 1.0)
+            leverage = float(min(risk.max_leverage, max(1.0, round(raw_lev + 0.49))))
+            margin_required = notional / leverage
+            if margin_required > available_balance * 0.90:
+                margin_required = available_balance * 0.85
+                notional = margin_required * leverage
+            projected_trade_risk_usdt = target_risk_usdt
+
         same_dir_risk_usdt = sum(
             float(p.get("risk_usdt") or 0.0) for p in open_positions if p["side"] == side
         ) + sum(
             float(o.get("risk_usdt") or 0.0) for o in pending_orders if o["side"] == side
         )
-        target_risk_usdt = equity * (risk.risk_per_trade_pct / 100.0)
-        projected_same_dir_pct = (same_dir_risk_usdt + target_risk_usdt) / max(equity, 1e-9) * 100.0
+        projected_same_dir_pct = (same_dir_risk_usdt + projected_trade_risk_usdt) / max(equity, 1e-9) * 100.0
         if not add_check(
             "同方向总风险敞口",
             projected_same_dir_pct <= risk.max_same_dir_risk_pct + 0.05,
@@ -231,40 +281,23 @@ class RiskEngine:
                 rejection_reason=f"同方向风险敞口超限 ({projected_same_dir_pct:.2f}% > {risk.max_same_dir_risk_pct:.1f}%)",
             )
 
-        # 7. Position Sizing by Risk (以损定仓)
-        fee_and_slip_buffer = (trading.taker_fee_rate * 2.0) + (trading.slippage_bps / 10000.0)
-        effective_sl_frac = (sl_dist_pct / 100.0) + fee_and_slip_buffer
-        raw_notional = target_risk_usdt / max(effective_sl_frac, 1e-6)
-
-        # Cap by max_leverage and available balance
-        max_notional_by_leverage = equity * risk.max_leverage
-        # Reserve margin safely: allocate at most 45% of available balance per position at selected leverage
-        notional = min(raw_notional, max_notional_by_leverage)
-
-        # Choose isolated leverage cleanly (min integer >= needed to keep margin <= 35% equity, capped at max_leverage)
-        raw_lev = notional / max(equity * 0.25, 1.0)
-        leverage = float(min(risk.max_leverage, max(1.0, round(raw_lev + 0.49))))
-        margin_required = notional / leverage
-
-        if margin_required > available_balance * 0.90:
-            margin_required = available_balance * 0.85
-            notional = margin_required * leverage
-
+        actual_risk_usdt = round(min(margin_required, notional * effective_sl_frac), 2)
+        sizing_label = "固定本金×杠杆核算" if is_fixed_margin else "以损定仓与可用保证金"
         if not add_check(
-            "以损定仓与可用保证金",
-            notional >= 20.0 and margin_required <= available_balance,
-            f"名义仓位 ${notional:,.1f} | 杠杆 {leverage:.0f}x | 占用保证金 ${margin_required:,.1f} | 预计最大风险 ${target_risk_usdt:,.1f}",
+            sizing_label,
+            notional >= 20.0 and margin_required >= 2.0 and margin_required <= available_balance,
+            f"名义仓位 ${notional:,.1f} | 杠杆 {leverage:.0f}x | 投入保证金 ${margin_required:,.2f} | 止损预计风险 ${actual_risk_usdt:,.2f}",
         ):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason="可用保证金不足或仓位过小")
 
         quantity = notional / entry
-        actual_risk_usdt = round(notional * effective_sl_frac, 2)
 
         sized_order = {
             "action": action,
             "symbol": symbol,
             "side": side,
             "order_type": order_type,
+            "sizing_mode": risk.position_sizing_mode,
             "strategy": str(decision.get("selected_strategy", "TREND_PULLBACK")),
             "regime": str(decision.get("market_regime", "RANGING")),
             "entry_price": entry,

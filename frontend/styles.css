@@ -828,6 +828,7 @@ html, body {
   border-color: var(--accent-gold);
 }
 
+.field-full,
 .checkbox-field {
   grid-column: 1 / -1;
 }

@@ -288,4 +288,50 @@ def test_live_telemetry_http_and_websocket():
         live_hub.set_node("technical_vision", "idle", "待命中 · 准备渲染 K 线视觉图")
 
 
+def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
+    re = RiskEngine()
+    settings = AppSettings()
+    settings.risk.position_sizing_mode = "fixed_margin"
+    settings.risk.fixed_margin_pct = 10.0
+    settings.risk.fixed_leverage = 20.0
+    settings.risk.max_same_dir_risk_pct = 20.0
+    settings.risk.min_rr_ratio = 1.5
+
+    acc = {"daily_start_equity": 105.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+
+    # 1. Normal 2% SL on $105 equity -> margin = $10.50, leverage = 20x, notional = $210
+    dec = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "selected_strategy": "TREND_PULLBACK",
+        "market_regime": "TRENDING_UP",
+        "entry_price": 100.0,
+        "stop_loss": 98.0,  # 2% SL
+        "take_profit_1": 103.5,
+        "take_profit_2": 106.0,
+    }
+    audit = re.audit_decision(settings, dec, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    assert audit.approved is True
+    assert audit.sized_order is not None
+    assert audit.sized_order["leverage"] == 20.0
+    assert audit.sized_order["margin_usdt"] == pytest.approx(10.5, rel=1e-2)
+    assert audit.sized_order["notional_usdt"] == pytest.approx(210.0, rel=1e-2)
+    assert 4.0 <= audit.sized_order["risk_usdt"] <= 5.0
+
+    # 2. Slightly wide 4.5% SL at 20x (near ~4.5% liquidation) -> auto-tightened to 3.9% safely before liquidation
+    wide_near = dict(dec, stop_loss=95.5, take_profit_1=106.0, take_profit_2=109.0)
+    audit_clamped = re.audit_decision(settings, wide_near, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    assert audit_clamped.approved is True
+    assert audit_clamped.sized_order is not None
+    assert audit_clamped.sized_order["stop_loss"] == pytest.approx(96.1, rel=1e-3)
+
+    # 3. Way-too-wide 8.0% SL at 20x -> rejected cleanly
+    too_wide = dict(dec, stop_loss=92.0, take_profit_1=114.0, take_profit_2=120.0)
+    audit_rej = re.audit_decision(settings, too_wide, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    assert audit_rej.approved is False
+    assert "防爆仓" in audit_rej.rejection_reason
+
+
+
 

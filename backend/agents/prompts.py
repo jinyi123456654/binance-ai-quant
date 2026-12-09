@@ -210,12 +210,23 @@ def build_chief_user_prompt(
     recent_lessons: list[dict[str, Any]],
     risk_rules: dict[str, Any],
 ) -> str:
+    sizing_mode = risk_rules.get("position_sizing_mode", "risk_based")
+    fixed_lev = float(risk_rules.get("fixed_leverage", 20.0))
+    max_safe_sl = (
+        min(float(risk_rules.get("max_sl_distance_pct", 8.0)), round((100.0 / max(fixed_lev, 1.0)) * 0.78, 2))
+        if sizing_mode == "fixed_margin"
+        else float(risk_rules.get("max_sl_distance_pct", 8.0))
+    )
     payload = {
         "account_and_risk_context": {
             "equity_usdt": account_summary.get("equity"),
             "open_position_count": len(open_positions),
             "max_open_positions": risk_rules.get("max_open_positions"),
             "min_rr_ratio": risk_rules.get("min_rr_ratio"),
+            "position_sizing_mode": sizing_mode,
+            "fixed_margin_pct": risk_rules.get("fixed_margin_pct"),
+            "fixed_leverage": fixed_lev,
+            "max_safe_stop_loss_pct": max_safe_sl,
             "risk_per_trade_pct": risk_rules.get("risk_per_trade_pct"),
             "max_leverage": risk_rules.get("max_leverage"),
         },

@@ -27,11 +27,14 @@ class AgentModelRoute(BaseModel):
 
 class RiskConfig(BaseModel):
     preset: Literal["conservative", "aggressive", "extreme", "custom"] = "aggressive"
+    position_sizing_mode: Literal["risk_based", "fixed_margin"] = "risk_based"
+    fixed_margin_pct: float = Field(default=10.0, ge=1.0, le=50.0)
+    fixed_leverage: float = Field(default=20.0, ge=1.0, le=50.0)
     risk_per_trade_pct: float = Field(default=3.0, ge=0.2, le=10.0)
     max_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
     max_open_positions: int = Field(default=5, ge=1, le=10)
-    max_same_dir_risk_pct: float = Field(default=10.0, ge=1.0, le=25.0)
-    daily_loss_limit_pct: float = Field(default=8.0, ge=1.0, le=25.0)
+    max_same_dir_risk_pct: float = Field(default=10.0, ge=1.0, le=50.0)
+    daily_loss_limit_pct: float = Field(default=8.0, ge=1.0, le=50.0)
     max_consecutive_losses: int = Field(default=5, ge=1, le=15)
     cooldown_hours: float = Field(default=4.0, ge=0.5, le=48.0)
     min_rr_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
@@ -46,6 +49,7 @@ class RiskConfig(BaseModel):
 RISK_PRESETS: dict[str, dict[str, Any]] = {
     "conservative": {
         "preset": "conservative",
+        "position_sizing_mode": "risk_based",
         "risk_per_trade_pct": 1.5,
         "max_leverage": 3.0,
         "max_open_positions": 3,
@@ -63,6 +67,7 @@ RISK_PRESETS: dict[str, dict[str, Any]] = {
     },
     "aggressive": {
         "preset": "aggressive",
+        "position_sizing_mode": "risk_based",
         "risk_per_trade_pct": 3.0,
         "max_leverage": 10.0,
         "max_open_positions": 5,
@@ -80,6 +85,7 @@ RISK_PRESETS: dict[str, dict[str, Any]] = {
     },
     "extreme": {
         "preset": "extreme",
+        "position_sizing_mode": "risk_based",
         "risk_per_trade_pct": 5.0,
         "max_leverage": 15.0,
         "max_open_positions": 6,

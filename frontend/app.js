@@ -826,16 +826,39 @@ function renderSessionDetail(s) {
 }
 
 /* ---- Forms Hydration ---- */
+function updateSizingModeUI() {
+  const mode = document.getElementById("position_sizing_mode")?.value || "risk_based";
+  const isFixed = mode === "fixed_margin";
+  document.querySelectorAll(".sizing-fixed-field").forEach((el) => el.classList.toggle("hidden", !isFixed));
+  document.querySelectorAll(".sizing-risk-field").forEach((el) => el.classList.toggle("hidden", isFixed));
+  const preview = document.getElementById("sizing-preview-box");
+  if (!preview) return;
+  preview.classList.toggle("hidden", !isFixed);
+  if (isFixed) {
+    const eq = Number(STATE.dashboard?.account?.equity || 100);
+    const pct = Number(document.getElementById("fixed_margin_pct")?.value || 10);
+    const lev = Number(document.getElementById("fixed_leverage")?.value || 20);
+    const margin = (eq * pct) / 100;
+    const notional = margin * lev;
+    const maxSl = Math.min(8.0, Number(((100 / Math.max(lev, 1)) * 0.78).toFixed(2)));
+    const estRisk2 = Math.min(margin, notional * 0.025);
+    preview.innerHTML = `<strong>实时算仓预览（按当前总权益 ${fmtUSD(eq)}）：</strong> 每单投入逐仓保证金 <span class="mono accent-gold">${fmtUSD(margin)}</span>（${pct}%） × <span class="mono accent-gold">${lev}x</span> = 名义仓位 <span class="mono">${fmtUSD(notional)}</span>；防爆仓护盾会自动把止损锁在 <span class="mono bull">≤ ${maxSl}%</span>（远早于约 ${(100 / Math.max(lev, 1) * 0.9).toFixed(1)}% 强平线），常规 2.5% 止损约亏 <span class="mono">${fmtUSD(estRisk2)}</span>。`;
+  }
+}
+
 function hydrateSettingsForms(s) {
   // Risk form
   const r = s.risk;
-  document.querySelectorAll(".preset-card").forEach((c) => c.classList.toggle("active", c.dataset.preset === r.preset));
-  ["risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio"].forEach((k) => {
+  document.querySelectorAll(".preset-card").forEach((c) => c.classList.toggle("active", c.dataset.preset === r.preset && r.position_sizing_mode !== "fixed_margin"));
+  const modeSel = document.getElementById("position_sizing_mode");
+  if (modeSel) modeSel.value = r.position_sizing_mode || "risk_based";
+  ["fixed_margin_pct", "fixed_leverage", "risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio"].forEach((k) => {
     const el = document.getElementById(k);
-    if (el) el.value = r[k];
+    if (el && r[k] !== undefined) el.value = r[k];
   });
   document.getElementById("auto_breakeven_after_tp1").checked = Boolean(r.auto_breakeven_after_tp1);
   document.getElementById("macro_blackout_enabled").checked = Boolean(r.macro_blackout_enabled);
+  updateSizingModeUI();
 
   // LLM form
   const l = s.llm;
@@ -1064,11 +1087,20 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
+  // Position Sizing Mode live UI switcher & formula preview listeners
+  ["position_sizing_mode", "fixed_margin_pct", "fixed_leverage"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener(id === "position_sizing_mode" ? "change" : "input", updateSizingModeUI);
+  });
+
   // Save custom Risk Form
   document.getElementById("risk-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const risk = {
       preset: "custom",
+      position_sizing_mode: document.getElementById("position_sizing_mode").value,
+      fixed_margin_pct: Number(document.getElementById("fixed_margin_pct").value),
+      fixed_leverage: Number(document.getElementById("fixed_leverage").value),
       risk_per_trade_pct: Number(document.getElementById("risk_per_trade_pct").value),
       max_leverage: Number(document.getElementById("max_leverage").value),
       max_open_positions: Number(document.getElementById("max_open_positions").value),
@@ -1082,7 +1114,11 @@ document.addEventListener("DOMContentLoaded", () => {
     };
     try {
       await api("/api/settings", { method: "POST", body: JSON.stringify({ risk }) });
-      showToast("自定义风控红线已保存生效");
+      showToast(
+        risk.position_sizing_mode === "fixed_margin"
+          ? `已启用固定投入模式：每次 ${risk.fixed_margin_pct}% 本金 × ${risk.fixed_leverage}x 逐仓`
+          : "自定义风控红线已保存生效"
+      );
       await refreshDashboard(true);
     } catch (err) {
       showToast(err.message, true);

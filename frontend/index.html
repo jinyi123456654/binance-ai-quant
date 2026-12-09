@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_6" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_7" />
 </head>
 <body>
   <div class="app-shell">
@@ -353,7 +353,7 @@
             <div class="panel-header">
               <div>
                 <h2>铁血风控红线（纯代码写死，AI 无法绕过）</h2>
-                <p class="muted">系统始终采用「以损定仓」：高杠杆只用于窄止损高盈亏比点位，单笔打止损绝不超过设定风险比例。</p>
+                <p class="muted">支持两种下单仓位模式：「以损定仓」按止损控亏，或「固定本金占比 × 固定杠杆」（例如每次投入 10% 本金 × 20 倍逐仓杠杆 + 防爆仓自动止损保护）。</p>
               </div>
               <button class="btn btn-secondary hidden" id="btn-clear-halt">人工解除熔断/冷静期</button>
             </div>
@@ -377,11 +377,29 @@
             </div>
 
             <form class="form-grid" id="risk-form">
-              <div class="field">
+              <div class="field field-full">
+                <label for="position_sizing_mode">下单仓位计算模式</label>
+                <select id="position_sizing_mode">
+                  <option value="risk_based">以损定仓模式（按止损宽度自动计算仓位和杠杆，严控单笔最大亏损）</option>
+                  <option value="fixed_margin">固定本金占比 × 固定杠杆模式（每次投入现有本金 X% 做逐仓保证金 × 固定 Y 倍杠杆）</option>
+                </select>
+              </div>
+              <div class="field field-full hidden" id="sizing-preview-box" style="background:rgba(240,185,11,0.08);border:1px solid rgba(240,185,11,0.32);border-radius:6px;padding:10px 12px;font-size:12.5px;color:#f1f5f9;"></div>
+
+              <div class="field sizing-fixed-field hidden">
+                <label for="fixed_margin_pct">每次投入现有本金占比 (% 逐仓保证金)</label>
+                <input type="number" step="1" min="1" max="50" id="fixed_margin_pct" />
+              </div>
+              <div class="field sizing-fixed-field hidden">
+                <label for="fixed_leverage">固定开仓杠杆 (x)</label>
+                <input type="number" step="1" min="1" max="50" id="fixed_leverage" />
+              </div>
+
+              <div class="field sizing-risk-field">
                 <label for="risk_per_trade_pct">单笔最大亏损占本金 (%)</label>
                 <input type="number" step="0.1" min="0.2" max="10" id="risk_per_trade_pct" />
               </div>
-              <div class="field">
+              <div class="field sizing-risk-field">
                 <label for="max_leverage">最大杠杆上限 (x)</label>
                 <input type="number" step="1" min="1" max="20" id="max_leverage" />
               </div>
@@ -391,11 +409,11 @@
               </div>
               <div class="field">
                 <label for="max_same_dir_risk_pct">同方向最大总风险敞口 (%)</label>
-                <input type="number" step="0.5" min="1" max="25" id="max_same_dir_risk_pct" />
+                <input type="number" step="0.5" min="1" max="50" id="max_same_dir_risk_pct" />
               </div>
               <div class="field">
                 <label for="daily_loss_limit_pct">单日亏损熔断停机线 (%)</label>
-                <input type="number" step="0.5" min="1" max="25" id="daily_loss_limit_pct" />
+                <input type="number" step="0.5" min="1" max="50" id="daily_loss_limit_pct" />
               </div>
               <div class="field">
                 <label for="max_consecutive_losses">连亏触发冷静期次数</label>
@@ -565,6 +583,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_6"></script>
+  <script src="/static/app.js?v=20261209_7"></script>
 </body>
 </html>
