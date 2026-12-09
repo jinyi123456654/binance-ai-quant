@@ -110,7 +110,21 @@ class BinanceFuturesBroker:
             acc = await self.db.ensure_account(mode, equity or 100.0)
             today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             updates: dict[str, Any] = {"wallet_balance": round(wallet, 2)}
-            if acc.get("daily_start_date") != today:
+
+            # Auto-heal poisoned baseline (e.g. $10,000 paper default recorded before live API key was configured)
+            closed_any = await self.db.get_closed_positions(mode, limit=1)
+            if (
+                equity > 0
+                and not closed_any
+                and abs(float(acc.get("initial_balance") or 0.0) - settings.trading.initial_paper_balance) < 1.0
+                and abs(equity - float(acc.get("initial_balance") or 0.0)) > max(equity * 0.5, 50.0)
+            ):
+                logger.info("Auto-healing %s account baseline from %.2f to real equity %.2f", mode, acc["initial_balance"], equity)
+                updates["initial_balance"] = round(equity, 2)
+                updates["daily_start_equity"] = round(equity, 2)
+                updates["daily_start_date"] = today
+                updates["halted_reason"] = None
+            elif acc.get("daily_start_date") != today:
                 updates["daily_start_equity"] = round(equity, 2)
                 updates["daily_start_date"] = today
                 updates["halted_reason"] = None

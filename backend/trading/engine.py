@@ -106,23 +106,22 @@ class TradingEngine:
             return await self.binance_broker.get_account_summary(settings, mode)
         except Exception as exc:
             logger.warning("Exchange account fetch failed (%s): %s", mode, exc)
-            acc = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
             return {
                 "mode": mode,
-                "wallet_balance": float(acc["wallet_balance"]),
-                "initial_balance": float(acc["initial_balance"]),
+                "wallet_balance": 0.0,
+                "initial_balance": 0.0,
                 "unrealized_pnl": 0.0,
-                "equity": float(acc["wallet_balance"]),
+                "equity": 0.0,
                 "used_margin": 0.0,
-                "available_balance": float(acc["wallet_balance"]),
+                "available_balance": 0.0,
                 "daily_pnl": 0.0,
                 "daily_pnl_pct": 0.0,
                 "total_pnl": 0.0,
                 "total_pnl_pct": 0.0,
-                "consecutive_losses": int(acc.get("consecutive_losses", 0)),
-                "cooldown_until": acc.get("cooldown_until"),
-                "halted_reason": acc.get("halted_reason"),
-                "daily_start_equity": float(acc["daily_start_equity"]),
+                "consecutive_losses": 0,
+                "cooldown_until": None,
+                "halted_reason": None,
+                "daily_start_equity": 0.0,
                 "exchange_error": str(exc),
             }
 
