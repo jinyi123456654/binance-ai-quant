@@ -440,6 +440,36 @@ class Database:
         finally:
             await conn.close()
 
+    async def get_committee_session(self, session_id: int) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute("SELECT * FROM committee_sessions WHERE id = ?", (session_id,))
+            row = await cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            for key in [
+                "candidate_symbols",
+                "chart_paths",
+                "technical_reports",
+                "derivatives_reports",
+                "news_report",
+                "challenger_report",
+                "chief_decision",
+                "risk_audit",
+                "models_used",
+                "token_usage",
+            ]:
+                raw_val = d.pop(f"{key}_json", "{}")
+                try:
+                    d[key] = json.loads(raw_val)
+                except Exception:
+                    d[key] = {}
+            d["risk_passed"] = bool(d["risk_passed"])
+            return d
+        finally:
+            await conn.close()
+
     # ---- Trade Lessons ----
     async def save_lesson(self, data: dict[str, Any]) -> int:
         data.setdefault("created_at", utc_now_iso())
@@ -453,6 +483,29 @@ class Database:
             )
             await conn.commit()
             return int(cur.lastrowid)
+        finally:
+            await conn.close()
+
+    async def update_lesson(self, lesson_id: int, lesson_summary: str) -> None:
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                "UPDATE trade_lessons SET lesson_summary = ? WHERE id = ?",
+                (lesson_summary, lesson_id),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def get_lesson_by_position(self, position_id: int) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM trade_lessons WHERE position_id = ? ORDER BY id DESC LIMIT 1",
+                (position_id,),
+            )
+            row = await cur.fetchone()
+            return dict(row) if row else None
         finally:
             await conn.close()
 

@@ -230,10 +230,13 @@ async def close_single_position(position_id: int) -> dict[str, Any]:
         prices = await engine.market.get_mark_prices([pos["symbol"]])
         px = prices.get(pos["symbol"]) or float(pos["mark_price"])
         res = await engine.paper_broker.close_position(settings, position_id, px, reason="网页后台手动平仓")
+        engine.schedule_post_trade_review(position_id, res.get("lesson_id"))
     else:
-        res = await engine.binance_broker.execute_order(
-            settings, pos["mode"], {"action": "CLOSE_POSITION", "symbol": pos["symbol"]}
+        res = await engine.binance_broker.close_symbol_market(
+            settings, pos["mode"], pos["symbol"], reason="网页后台手动平仓"
         )
+        for pid, lid in zip(res.get("position_ids", []), res.get("lesson_ids", [])):
+            engine.schedule_post_trade_review(pid, lid)
     await db.log_event("INFO", "MANUAL", res.get("summary", "手动平仓完成"))
     return {"ok": True, "result": res}
 

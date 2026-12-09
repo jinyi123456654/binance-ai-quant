@@ -13,6 +13,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from backend.agents.committee import TradingCommittee
 from backend.agents.llm_client import LLMCallError
 from backend.agents.position_guard import PositionGuardian
+from backend.agents.review_coach import PostTradeCoach
 from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
 from backend.live_state import live_hub
@@ -48,6 +49,7 @@ class TradingEngine:
         self.screener = Top30Screener(market)
         self.committee = TradingCommittee(market, news_svc)
         self.position_guard = PositionGuardian(market)
+        self.review_coach = PostTradeCoach(market)
         self.paper_broker = PaperBroker(database)
         self.binance_broker = BinanceFuturesBroker(database)
         self.scheduler = AsyncIOScheduler(timezone="UTC")
@@ -182,6 +184,11 @@ class TradingEngine:
         for ev in events:
             live_hub.emit("risk_executor", ev["message"], level="INFO")
             await self.db.log_event("INFO", "EXECUTION", ev["message"], ev)
+            if ev.get("type") == "position_closed":
+                pid = ev.get("position_id") or ev.get("detail", {}).get("position_id")
+                lid = ev.get("lesson_id") or ev.get("detail", {}).get("lesson_id")
+                if pid:
+                    self.schedule_post_trade_review(int(pid), int(lid) if lid else None)
             if settings.notify.notify_on_trade:
                 color = "green" if "TP" in ev["message"] or "+" in ev["message"] else "orange"
                 await self.notify.send_alert(settings.notify, f"交易动态 | {ev['symbol']}", [ev["message"]], color=color)
@@ -209,6 +216,50 @@ class TradingEngine:
 
         self._refresh_schedule_times()
         return events
+
+    def schedule_post_trade_review(self, position_id: int, lesson_id: int | None = None) -> None:
+        """Fire-and-forget async deep post-trade AI review so closing an order is never delayed."""
+        if not self.review_coach.has_any_llm_key(self.cfg_mgr.settings):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self.run_post_trade_review(position_id, lesson_id))
+        except RuntimeError:
+            pass
+
+    async def run_post_trade_review(self, position_id: int, lesson_id: int | None = None) -> dict[str, Any] | None:
+        """Run AI Post-Trade Deep Review Coach and upgrade the stored trade_lesson with actionable rules."""
+        settings = self.cfg_mgr.settings
+        if not self.review_coach.has_any_llm_key(settings):
+            return None
+        pos = await self.db.get_position(position_id)
+        if not pos:
+            return None
+        orig_session = None
+        if pos.get("decision_id"):
+            orig_session = await self.db.get_committee_session(int(pos["decision_id"]))
+        if lesson_id is None:
+            existing = await self.db.get_lesson_by_position(position_id)
+            if existing:
+                lesson_id = int(existing["id"])
+        try:
+            live_hub.emit("chief_trader", f"AI 战后复盘教练正在深度复盘 {pos['symbol']} 已平仓交易...", level="INFO")
+            review = await self.review_coach.review_closed_position(settings, pos, original_session=orig_session)
+            if lesson_id:
+                await self.db.update_lesson(lesson_id, review["summary"])
+            live_hub.emit("chief_trader", f"战后深度复盘已写入大总管错题本：{review['summary'][:110]}", level="INFO")
+            await self.db.log_event("INFO", "COACH", review["summary"], review.get("data"))
+            if settings.notify.notify_on_trade:
+                await self.notify.send_alert(
+                    settings.notify,
+                    f"AI 战后深度复盘 | {pos['symbol']}",
+                    [review["summary"]],
+                    color="blue",
+                )
+            return review
+        except Exception as exc:
+            logger.warning("Post-trade review coach failed for position #%s: %s", position_id, exc)
+            return None
 
     async def run_radar_scan(self) -> dict[str, Any]:
         settings = self.cfg_mgr.settings
@@ -394,8 +445,11 @@ class TradingEngine:
                     close_reason = f"AI 持仓哨兵平仓 ({reason})"
                     if mode == "paper":
                         close_res = await self.paper_broker.close_position(settings, pos["id"], current_price, reason=close_reason)
+                        self.schedule_post_trade_review(pos["id"], close_res.get("lesson_id"))
                     else:
                         close_res = await self.binance_broker.close_symbol_market(settings, mode, sym, reason=close_reason)
+                        for pid, lid in zip(close_res.get("position_ids", []), close_res.get("lesson_ids", [])):
+                            self.schedule_post_trade_review(pid, lid)
                     close_summary = close_res.get("summary", close_reason)
                     live_hub.emit("risk_executor", close_summary, level="WARN")
                     await self.db.log_event("WARN", "GUARD", close_summary, dec)

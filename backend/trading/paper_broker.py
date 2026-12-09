@@ -408,7 +408,7 @@ class PaperBroker:
             f"{pos['symbol']} {side} 使用 {pos['strategy']}（{pos['regime']}行情），"
             f"入场 {entry:g} -> 出场 {exit_price:g}，结果 {outcome} ({net_after_all:+.2f} USDT)，原因：{reason}。"
         )
-        await self.db.save_lesson(
+        lesson_id = await self.db.save_lesson(
             {
                 "mode": "paper",
                 "position_id": position_id,
@@ -427,6 +427,7 @@ class PaperBroker:
         return {
             "status": "closed",
             "position_id": position_id,
+            "lesson_id": lesson_id,
             "symbol": pos["symbol"],
             "realized_pnl": round(net_after_all, 2),
             "halted_reason": halted_reason,

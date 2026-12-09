@@ -505,6 +505,98 @@ def test_runaway_limit_order_auto_cancel(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_post_trade_review_coach_enriches_lesson(tmp_path: Path):
+    from backend.config import ConfigManager
+    from backend.trading.engine import TradingEngine
+
+    async def _run():
+        cm = ConfigManager(tmp_path / "coach_settings.json")
+        cm.update({"llm": {"gemini_api_key": "AIzaFakeKey"}})
+        test_db = Database(tmp_path / "coach.db")
+        await test_db.init()
+        await test_db.ensure_account("paper", 1000.0)
+        eng = TradingEngine(cfg_mgr=cm, database=test_db)
+
+        # Save an original committee session to verify coach reads original thesis + challenger warning
+        sid = await test_db.save_committee_session(
+            {
+                "mode": "paper",
+                "trigger_type": "manual",
+                "candidate_symbols": ["SOLUSDT"],
+                "chosen_symbol": "SOLUSDT",
+                "market_regime": "TRENDING_UP",
+                "selected_strategy": "BREAKOUT_MOMENTUM",
+                "action": "OPEN_LONG",
+                "confidence": 78,
+                "chart_paths": {},
+                "technical_reports": {},
+                "derivatives_reports": {},
+                "news_report": {},
+                "challenger_report": {"overall_risk_level": "HIGH", "recommended_caution": "谨防高位假突破与BTC回落"},
+                "chief_decision": {"reasoning": "1H 突破前高追多"},
+                "risk_passed": True,
+                "risk_audit": {},
+                "execution_summary": "filled",
+                "latency_ms": 100,
+                "models_used": {},
+                "token_usage": {},
+            }
+        )
+        open_res = await eng.paper_broker.execute_order(
+            cm.settings,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "SOLUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "BREAKOUT_MOMENTUM",
+                "regime": "TRENDING_UP",
+                "entry_price": 200.0,
+                "stop_loss": 194.0,
+                "tp1_price": 208.0,
+                "tp2_price": 216.0,
+                "quantity": 1.0,
+                "notional_usdt": 200.0,
+                "margin_usdt": 10.0,
+                "leverage": 20.0,
+                "risk_usdt": 6.0,
+                "rr_ratio": 2.0,
+            },
+            current_price=200.0,
+            decision_id=sid,
+        )
+        close_res = await eng.paper_broker.close_position(cm.settings, open_res["position_id"], 194.0, reason="触发硬止损")
+
+        # Mock LLM call inside review_coach
+        async def fake_call_json(cfg, route, sys_p, user_p):
+            assert "谨防高位假突破" in user_p  # Confirmed challenger warning fed into coach!
+            return {
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
+                "data": {
+                    "root_cause": "高位追突破叠加止损过窄被假突破洗损",
+                    "what_worked": "硬止损严格执行避免了进一步爆仓",
+                    "mistake_or_risk": "无视风险挑刺员对高位假突破的警告",
+                    "actionable_rule": "挑战者报HIGH风险时禁止市价追突破，必须等1H回踩确认支撑再入场",
+                    "tags": ["假突破", "高杠杆止损"],
+                },
+            }
+
+        eng.review_coach.client.call_json = fake_call_json
+        updated = await eng.run_post_trade_review(open_res["position_id"], close_res["lesson_id"])
+        assert updated is not None
+        assert "AI深度复盘" in updated["summary"]
+        assert "下轮铁律" in updated["summary"]
+
+        lessons = await test_db.get_recent_lessons("paper", limit=5)
+        assert len(lessons) == 1
+        assert "挑战者报HIGH风险时禁止市价追突破" in lessons[0]["lesson_summary"]
+        await eng.stop()
+
+    asyncio.run(_run())
+
+
+
 
 
 

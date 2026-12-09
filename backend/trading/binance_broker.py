@@ -497,7 +497,7 @@ class BinanceFuturesBroker:
                         closed_at=utc_now_iso(),
                     )
                     outcome = "WIN" if total_pnl > 0.5 else ("BREAKEVEN" if total_pnl >= -0.5 else "LOSS")
-                    await self.db.save_lesson(
+                    lesson_id = await self.db.save_lesson(
                         {
                             "mode": mode,
                             "position_id": pos["id"],
@@ -506,7 +506,7 @@ class BinanceFuturesBroker:
                             "strategy": pos["strategy"],
                             "regime": pos["regime"],
                             "pnl_usdt": total_pnl,
-                            "pnl_pct": 0.0,
+                            "pnl_pct": round(total_pnl / max(float(pos.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
                             "outcome": outcome,
                             "close_reason": "交易所端止损/止盈已成交",
                             "lesson_summary": f"[{mode.upper()}] {sym} {pos['side']} ({pos['strategy']}) 交易所端平仓 @ {last_px:g}，预估盈亏 {total_pnl:+.2f} USDT。",
@@ -516,6 +516,8 @@ class BinanceFuturesBroker:
                         {
                             "type": "position_closed",
                             "symbol": sym,
+                            "position_id": pos["id"],
+                            "lesson_id": lesson_id,
                             "message": f"[{mode.upper()}] {sym} 已在币安端平仓（约 {total_pnl:+.2f} USDT），残留条件单已自动清理",
                         }
                     )
@@ -589,17 +591,65 @@ class BinanceFuturesBroker:
         await exchange.cancel_all_orders(ccxt_sym)
         positions = await exchange.fetch_positions([ccxt_sym])
         closed_any = False
+        fill_px = 0.0
         for p in positions:
             contracts = abs(float(p.get("contracts") or 0.0))
             if contracts > 0:
                 close_side = "sell" if p.get("side") == "long" else "buy"
-                await exchange.create_order(ccxt_sym, "market", close_side, contracts, params={"reduceOnly": True})
+                ord_res = await exchange.create_order(
+                    ccxt_sym, "market", close_side, contracts, params={"reduceOnly": True}
+                )
+                fill_px = float(ord_res.get("average") or ord_res.get("price") or p.get("markPrice") or 0.0)
                 closed_any = True
+
+        if fill_px <= 0:
+            try:
+                tk = await exchange.fetch_ticker(ccxt_sym)
+                fill_px = float(tk.get("last") or 0.0)
+            except Exception:
+                fill_px = 0.0
+
+        closed_ids: list[int] = []
+        lesson_ids: list[int] = []
         for row in await self.db.get_open_positions(mode):
             if row["symbol"] == binance_sym:
-                await self.db.update_position(row["id"], status="CLOSED", close_reason=reason, closed_at=utc_now_iso())
+                exit_px = fill_px or float(row["mark_price"] or row["entry_price"])
+                entry = float(row["entry_price"])
+                rem_qty = float(row["remaining_qty"] or row["quantity"])
+                est_pnl = (exit_px - entry) * rem_qty if row["side"] == "LONG" else (entry - exit_px) * rem_qty
+                total_pnl = round(float(row["realized_pnl"] or 0.0) + est_pnl, 2)
+                await self.db.update_position(
+                    row["id"],
+                    status="CLOSED",
+                    mark_price=exit_px,
+                    remaining_qty=0.0,
+                    realized_pnl=total_pnl,
+                    unrealized_pnl=0.0,
+                    close_reason=reason,
+                    closed_at=utc_now_iso(),
+                )
+                outcome = "WIN" if total_pnl > 0.5 else ("BREAKEVEN" if total_pnl >= -0.5 else "LOSS")
+                lid = await self.db.save_lesson(
+                    {
+                        "mode": mode,
+                        "position_id": row["id"],
+                        "symbol": binance_sym,
+                        "side": row["side"],
+                        "strategy": row["strategy"],
+                        "regime": row["regime"],
+                        "pnl_usdt": total_pnl,
+                        "pnl_pct": round(total_pnl / max(float(row.get("margin_usdt") or 1.0), 1.0) * 100.0, 2),
+                        "outcome": outcome,
+                        "close_reason": reason,
+                        "lesson_summary": f"[{mode.upper()}] {binance_sym} {row['side']} ({row['strategy']}) 平仓 @ {exit_px:g}，预估盈亏 {total_pnl:+.2f} USDT，原因：{reason}。",
+                    }
+                )
+                closed_ids.append(int(row["id"]))
+                lesson_ids.append(lid)
         return {
             "status": "closed" if closed_any else "ignored",
+            "position_ids": closed_ids,
+            "lesson_ids": lesson_ids,
             "summary": f"[{mode.upper()}] 已市价平仓并撤销 {binance_sym} 全部挂单（{reason}）",
         }
 
