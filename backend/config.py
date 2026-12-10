@@ -109,6 +109,151 @@ RISK_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
+    "pro_steady_10x": {
+        "name": "高胜率稳健复利方案（强烈推荐 · 10%×10x）",
+        "summary": "每次 10% 本金 × 10x 逐仓 · 前 30 主流币 · 方案C智能分级 · 30m 均衡 AI 会诊 · 禁自动反手 · 12% 日熔断 / 连亏 3 笔停手",
+        "risk": {
+            "preset": "custom",
+            "position_sizing_mode": "fixed_margin",
+            "fixed_margin_pct": 10.0,
+            "fixed_leverage": 10.0,
+            "risk_per_trade_pct": 2.5,
+            "max_leverage": 10.0,
+            "max_open_positions": 3,
+            "max_same_dir_risk_pct": 25.0,
+            "daily_loss_limit_pct": 12.0,
+            "max_consecutive_losses": 3,
+            "cooldown_hours": 4.0,
+            "min_rr_ratio": 1.6,
+            "max_sl_distance_pct": 6.0,
+            "tp1_close_ratio": 0.5,
+            "auto_breakeven_after_tp1": True,
+            "trailing_stop_after_tp1": True,
+            "btc_trend_guard_enabled": True,
+            "symbol_loss_cooldown_hours": 4.0,
+            "volatility_auto_deleverage": True,
+            "funding_guard_enabled": True,
+            "macro_blackout_enabled": True,
+        },
+        "trading": {
+            "top_n_market_cap": 30,
+            "radar_top_k": 4,
+            "radar_interval_minutes": 15,
+            "committee_interval_minutes": 30,
+            "limit_order_expiry_hours": 2.0,
+            "ai_aggression": "balanced",
+            "indicator_engine_enabled": True,
+            "indicator_execution_mode": "smart_tiered",
+            "indicator_scan_interval_minutes": 5,
+            "strat_boll_reversion": True,
+            "strat_macd_zero_cross": True,
+            "strat_macd_zero_breakout": True,
+            "strat_rsi_wick_reversal": True,
+            "strat_supertrend_kdj": True,
+            "position_guard_enabled": True,
+            "position_guard_interval_minutes": 5,
+            "position_guard_fast_trigger": True,
+            "position_guard_allow_reverse": False,
+        },
+    },
+    "pro_sniper_8x": {
+        "name": "极高胜率双共振狙击方案（8x · 宁缺毋滥）",
+        "summary": "每次 10% 本金 × 8x 逐仓 · 前 30 主流币 · 方案B严格双战法共振 · 45m 稳健狙击 · 10% 日熔断",
+        "risk": {
+            "preset": "custom",
+            "position_sizing_mode": "fixed_margin",
+            "fixed_margin_pct": 10.0,
+            "fixed_leverage": 8.0,
+            "risk_per_trade_pct": 2.0,
+            "max_leverage": 8.0,
+            "max_open_positions": 3,
+            "max_same_dir_risk_pct": 20.0,
+            "daily_loss_limit_pct": 10.0,
+            "max_consecutive_losses": 3,
+            "cooldown_hours": 6.0,
+            "min_rr_ratio": 1.8,
+            "max_sl_distance_pct": 6.0,
+            "tp1_close_ratio": 0.5,
+            "auto_breakeven_after_tp1": True,
+            "trailing_stop_after_tp1": True,
+            "btc_trend_guard_enabled": True,
+            "symbol_loss_cooldown_hours": 6.0,
+            "volatility_auto_deleverage": True,
+            "funding_guard_enabled": True,
+            "macro_blackout_enabled": True,
+        },
+        "trading": {
+            "top_n_market_cap": 30,
+            "radar_top_k": 3,
+            "radar_interval_minutes": 15,
+            "committee_interval_minutes": 45,
+            "limit_order_expiry_hours": 2.0,
+            "ai_aggression": "conservative",
+            "indicator_engine_enabled": True,
+            "indicator_execution_mode": "strict_confluence",
+            "indicator_scan_interval_minutes": 5,
+            "strat_boll_reversion": True,
+            "strat_macd_zero_cross": True,
+            "strat_macd_zero_breakout": True,
+            "strat_rsi_wick_reversal": True,
+            "strat_supertrend_kdj": True,
+            "position_guard_enabled": True,
+            "position_guard_interval_minutes": 10,
+            "position_guard_fast_trigger": True,
+            "position_guard_allow_reverse": False,
+        },
+    },
+    "pro_growth_15x": {
+        "name": "进取波段加速方案（15x · 跑顺盈利后提速）",
+        "summary": "每次 10% 本金 × 15x 逐仓 · 前 50 币种 · 方案C智能分级 · 20m 活跃波段 · 禁自动反手 · 15% 日熔断",
+        "risk": {
+            "preset": "custom",
+            "position_sizing_mode": "fixed_margin",
+            "fixed_margin_pct": 10.0,
+            "fixed_leverage": 15.0,
+            "risk_per_trade_pct": 3.0,
+            "max_leverage": 15.0,
+            "max_open_positions": 4,
+            "max_same_dir_risk_pct": 30.0,
+            "daily_loss_limit_pct": 15.0,
+            "max_consecutive_losses": 4,
+            "cooldown_hours": 4.0,
+            "min_rr_ratio": 1.5,
+            "max_sl_distance_pct": 6.0,
+            "tp1_close_ratio": 0.5,
+            "auto_breakeven_after_tp1": True,
+            "trailing_stop_after_tp1": True,
+            "btc_trend_guard_enabled": True,
+            "symbol_loss_cooldown_hours": 4.0,
+            "volatility_auto_deleverage": True,
+            "funding_guard_enabled": True,
+            "macro_blackout_enabled": True,
+        },
+        "trading": {
+            "top_n_market_cap": 50,
+            "radar_top_k": 4,
+            "radar_interval_minutes": 15,
+            "committee_interval_minutes": 20,
+            "limit_order_expiry_hours": 2.0,
+            "ai_aggression": "active",
+            "indicator_engine_enabled": True,
+            "indicator_execution_mode": "smart_tiered",
+            "indicator_scan_interval_minutes": 5,
+            "strat_boll_reversion": True,
+            "strat_macd_zero_cross": True,
+            "strat_macd_zero_breakout": True,
+            "strat_rsi_wick_reversal": True,
+            "strat_supertrend_kdj": True,
+            "position_guard_enabled": True,
+            "position_guard_interval_minutes": 5,
+            "position_guard_fast_trigger": True,
+            "position_guard_allow_reverse": False,
+        },
+    },
+}
+
+
 class LLMConfig(BaseModel):
     profile: Literal["gemini_only", "gemini_deepseek_hybrid", "openrouter_all", "custom"] = "gemini_only"
     gemini_api_key: str = ""
@@ -326,6 +471,13 @@ class ConfigManager:
         self.settings = AppSettings.model_validate(current)
         self._save(self.settings)
         return self.settings
+
+    def apply_system_profile(self, profile_id: str) -> AppSettings:
+        """Apply a complete risk + trading pro profile while preserving mode, API keys, notify & security."""
+        if profile_id not in SYSTEM_PROFILES:
+            raise ValueError(f"未知整套方案: {profile_id}")
+        prof = SYSTEM_PROFILES[profile_id]
+        return self.update({"risk": dict(prof["risk"]), "trading": dict(prof["trading"])})
 
 
 config_manager = ConfigManager()

@@ -1319,6 +1319,54 @@ def test_binance_algo_orphan_order_cleanup_and_high_winrate_filters(tmp_path: Pa
     assert detect_indicator_signals("SOLUSDT", df_15m_good_cvd, df_1h_crash) == []
 
 
+def test_turnkey_system_profiles_preserve_secrets_and_apply_atomically(tmp_path: Path):
+    from backend.config import ConfigManager
+
+    cm = ConfigManager(tmp_path / "pro_profile.json")
+    # Simulate user's current risky live config with secrets configured
+    cm.update(
+        {
+            "trading": {
+                "mode": "live",
+                "live_confirmed": True,
+                "binance_api_key": "LIVE_BN_KEY_1234",
+                "binance_api_secret": "LIVE_BN_SEC_5678",
+                "top_n_market_cap": 100,
+                "committee_interval_minutes": 10,
+                "position_guard_allow_reverse": True,
+            },
+            "risk": {
+                "position_sizing_mode": "risk_based",
+                "risk_per_trade_pct": 10.0,
+                "daily_loss_limit_pct": 50.0,
+            },
+            "llm": {"gemini_api_key": "AIzaLiveKey9999", "deepseek_api_key": "sk-live-deepseek"},
+        }
+    )
+
+    cm.apply_system_profile("pro_steady_10x")
+    s = cm.settings
+    # All risky parameters cleanly fixed atomically
+    assert s.risk.position_sizing_mode == "fixed_margin"
+    assert s.risk.fixed_margin_pct == 10.0
+    assert s.risk.fixed_leverage == 10.0
+    assert s.risk.daily_loss_limit_pct == 12.0
+    assert s.risk.max_consecutive_losses == 3
+    assert s.trading.top_n_market_cap == 30
+    assert s.trading.committee_interval_minutes == 30
+    assert s.trading.ai_aggression == "balanced"
+    assert s.trading.indicator_execution_mode == "smart_tiered"
+    assert s.trading.position_guard_allow_reverse is False
+
+    # Live mode and ALL API keys strictly preserved!
+    assert s.trading.mode == "live"
+    assert s.trading.live_confirmed is True
+    assert s.trading.binance_api_key == "LIVE_BN_KEY_1234"
+    assert s.llm.gemini_api_key == "AIzaLiveKey9999"
+    assert s.llm.deepseek_api_key == "sk-live-deepseek"
+
+
+
 
 
 

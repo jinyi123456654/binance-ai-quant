@@ -1129,8 +1129,29 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Turnkey Full-System Pro Profiles (1-click syncs Risk + Trading + Indicator + Guard)
+  document.querySelectorAll(".system-profile-card").forEach((card) => {
+    card.addEventListener("click", async () => {
+      const profileId = card.dataset.profile;
+      card.disabled = true;
+      showToast("正在一键套用整套高胜率实盘方案（保留原有 API Key 与实盘模式）...");
+      try {
+        const res = await api("/api/actions/apply-system-profile", {
+          method: "POST",
+          body: JSON.stringify({ profile_id: profileId }),
+        });
+        showToast(res.message || "整套方案已一键生效！");
+        await refreshDashboard(true);
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        card.disabled = false;
+      }
+    });
+  });
+
   // Risk Preset switcher
-  document.querySelectorAll(".preset-card").forEach((card) => {
+  document.querySelectorAll(".preset-card[data-preset]").forEach((card) => {
     card.addEventListener("click", async () => {
       const preset = card.dataset.preset;
       try {

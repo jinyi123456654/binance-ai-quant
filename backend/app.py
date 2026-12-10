@@ -22,7 +22,7 @@ from backend.auth import (
     verify_password,
     verify_session_token,
 )
-from backend.config import BASE_DIR, CHARTS_DIR, LLM_PROFILES, RISK_PRESETS, config_manager
+from backend.config import BASE_DIR, CHARTS_DIR, LLM_PROFILES, RISK_PRESETS, SYSTEM_PROFILES, config_manager
 from backend.database import db
 from backend.live_state import live_hub
 from backend.trading.engine import engine
@@ -264,6 +264,23 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         return {"ok": True, "settings": config_manager.get_public_dict()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"配置更新失败: {exc}") from exc
+
+
+class SystemProfileRequest(BaseModel):
+    profile_id: str = "pro_steady_10x"
+
+
+@app.post("/api/actions/apply-system-profile")
+async def apply_system_profile(req: SystemProfileRequest) -> dict[str, Any]:
+    if req.profile_id not in SYSTEM_PROFILES:
+        raise HTTPException(status_code=400, detail=f"未知整套方案: {req.profile_id}")
+    meta = SYSTEM_PROFILES[req.profile_id]
+    config_manager.apply_system_profile(req.profile_id)
+    engine.sync_agent_models()
+    engine.reschedule_jobs()
+    msg = f"已一键套用「{meta['name']}」：{meta['summary']}"
+    await db.log_event("INFO", "CONFIG", msg)
+    return {"ok": True, "profile_id": req.profile_id, "message": msg, "settings": config_manager.get_public_dict()}
 
 
 @app.post("/api/actions/radar")

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_15" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_16" />
 </head>
 <body>
   <div class="app-shell">
@@ -353,11 +353,37 @@
 
         <!-- TAB 4: RISK & STRATEGY CENTER -->
         <section class="tab-panel" id="tab-risk">
+          <div class="panel" style="margin-bottom:16px;border-color:rgba(240,185,11,0.38);">
+            <div class="panel-header">
+              <div>
+                <h2>⚡ 职业交易员整套一键方案（自动同步风控 + 指标 + AI 节奏，零手动微调）</h2>
+                <p class="muted">点击任意一张卡片即可一键配好全套仓位、杠杆、币种范围、方案 C 分级与持仓哨兵，<strong>绝不覆盖你的实盘模式、API Key 与密码锁</strong>。</p>
+              </div>
+            </div>
+            <div class="preset-cards">
+              <button type="button" class="preset-card system-profile-card" data-profile="pro_steady_10x" id="profile-pro_steady_10x" style="border-color:rgba(240,185,11,0.55);">
+                <div class="preset-title accent-gold">🏆 高胜率稳健复利（强烈推荐）</div>
+                <div class="preset-specs mono">10% 本金 × 10x 逐仓 · 前30主流币 · 方案C智能分级 · 30m均衡AI</div>
+                <div class="preset-desc">专治连亏与山寨插针：关闭自动反手防双杀、12% 日熔断、连亏 3 笔自动停手冷静。</div>
+              </button>
+              <button type="button" class="preset-card system-profile-card" data-profile="pro_sniper_8x" id="profile-pro_sniper_8x">
+                <div class="preset-title">🎯 极高胜率双共振狙击</div>
+                <div class="preset-specs mono">10% 本金 × 8x 逐仓 · 前30主流币 · 方案B严格双共振 · 45m狙击</div>
+                <div class="preset-desc">宁缺毋滥：必须 ≥2 个战法同向共振才直接出手，10% 日熔断，最求稳。</div>
+              </button>
+              <button type="button" class="preset-card system-profile-card" data-profile="pro_growth_15x" id="profile-pro_growth_15x">
+                <div class="preset-title">🔥 进取波段加速</div>
+                <div class="preset-specs mono">10% 本金 × 15x 逐仓 · 前50币种 · 方案C智能分级 · 20m活跃波段</div>
+                <div class="preset-desc">适合稳健方案跑顺盈利后再提速，依然关闭自动反手与严守 15% 日熔断。</div>
+              </button>
+            </div>
+          </div>
+
           <div class="panel">
             <div class="panel-header">
               <div>
                 <h2>铁血风控红线（纯代码写死，AI 无法绕过）</h2>
-                <p class="muted">支持两种下单仓位模式：「以损定仓」按止损控亏，或「固定本金占比 × 固定杠杆」（例如每次投入 10% 本金 × 20 倍逐仓杠杆 + 防爆仓自动止损保护）。</p>
+                <p class="muted">支持两种下单仓位模式：「以损定仓」按止损控亏，或「固定本金占比 × 固定杠杆」（例如每次投入 10% 本金 × 10 倍逐仓杠杆 + 防爆仓自动止损保护）。</p>
               </div>
               <button class="btn btn-secondary hidden" id="btn-clear-halt">人工解除熔断/冷静期</button>
             </div>
@@ -714,6 +740,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_15"></script>
+  <script src="/static/app.js?v=20261209_16"></script>
 </body>
 </html>
