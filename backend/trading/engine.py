@@ -62,6 +62,7 @@ class TradingEngine:
         self._committee_lock = asyncio.Lock()
         self._guard_lock = asyncio.Lock()
         self._indicator_lock = asyncio.Lock()
+        self._order_exec_lock = asyncio.Lock()
         self._last_committee_ts: float = 0.0
         self._last_guard_ai_ts: float = 0.0
         self._last_indicator_ai_ts: float = 0.0
@@ -449,6 +450,8 @@ class TradingEngine:
         settings = self.cfg_mgr.settings
         if settings.trading.paused:
             return
+        if self._indicator_lock.locked() or self._committee_lock.locked():
+            return
         try:
             await self.run_committee_cycle(trigger_type="scheduled_1h")
         except Exception as exc:
@@ -709,8 +712,6 @@ class TradingEngine:
                     "summary": f"指标命中 {best['symbol']}（{best['signal']['strategy_cn']}，综合 {best['final_score']} 分），因已暂停自动开单未下单",
                 }
 
-            account_summary = await self.get_account_summary()
-            acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
             btc_guard = await self._compute_btc_guard_context()
             macro_blackout = (
                 self.news_svc.check_macro_blackout(window_minutes=settings.risk.macro_blackout_minutes)
@@ -718,146 +719,153 @@ class TradingEngine:
                 else None
             )
 
-            chosen_hit = best
-            chosen_decision: dict[str, Any] | None = None
-            chosen_audit = None
+            async with self._order_exec_lock:
+                account_summary = await self.get_account_summary()
+                acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+                open_positions = await self.db.get_open_positions(mode)
+                pending_orders = await self.db.get_pending_orders(mode)
 
-            for cand in passed[:3]:
-                s_obj = cand["signal"]
-                c_sym = cand["symbol"]
-                c_dec = {
-                    "action": s_obj["action"],
-                    "symbol": c_sym,
-                    "order_type": s_obj.get("order_type", "MARKET"),
-                    "selected_strategy": s_obj["strategy"],
-                    "market_regime": s_obj.get("market_regime", "RANGING"),
-                    "entry_price": s_obj["entry_price"],
-                    "stop_loss": s_obj["stop_loss"],
-                    "take_profit_1": s_obj["take_profit_1"],
-                    "take_profit_2": s_obj["take_profit_2"],
-                    "confidence": int(round(cand["final_score"])),
-                    "reasoning": (
-                        f"[经典指标直驱 · {s_obj['strategy_cn']}] {s_obj['reason']} | "
-                        f"币安合约情报: {cand['intel_summary']} (综合评分 {cand['final_score']}/100)"
-                    ),
-                }
-                sym_cd = await self.db.get_recent_symbol_loss(mode, c_sym, settings.risk.symbol_loss_cooldown_hours)
-                c_audit = self.risk.audit_decision(
-                    settings=settings,
-                    decision=c_dec,
-                    account_state=acc_row,
-                    equity=account_summary["equity"],
-                    available_balance=account_summary["available_balance"],
-                    open_positions=open_positions,
-                    pending_orders=pending_orders,
-                    current_price=float(s_obj["entry_price"]),
-                    atr_1h=float(cand["atr_1h"]),
-                    macro_blackout=macro_blackout,
-                    btc_guard_context=btc_guard,
-                    funding_rate_pct=cand["derivatives"].get("funding_rate_pct"),
-                    symbol_cooldown_info=sym_cd,
+                chosen_hit = best
+                chosen_decision: dict[str, Any] | None = None
+                chosen_audit = None
+
+                for cand in passed[:3]:
+                    s_obj = cand["signal"]
+                    c_sym = cand["symbol"]
+                    c_dec = {
+                        "action": s_obj["action"],
+                        "symbol": c_sym,
+                        "order_type": s_obj.get("order_type", "MARKET"),
+                        "selected_strategy": s_obj["strategy"],
+                        "market_regime": s_obj.get("market_regime", "RANGING"),
+                        "entry_price": s_obj["entry_price"],
+                        "stop_loss": s_obj["stop_loss"],
+                        "take_profit_1": s_obj["take_profit_1"],
+                        "take_profit_2": s_obj["take_profit_2"],
+                        "confidence": int(round(cand["final_score"])),
+                        "reasoning": (
+                            f"[经典指标直驱 · {s_obj['strategy_cn']}] {s_obj['reason']} | "
+                            f"币安合约情报: {cand['intel_summary']} (综合评分 {cand['final_score']}/100)"
+                        ),
+                    }
+                    sym_cd = await self.db.get_recent_symbol_loss(mode, c_sym, settings.risk.symbol_loss_cooldown_hours)
+                    c_audit = self.risk.audit_decision(
+                        settings=settings,
+                        decision=c_dec,
+                        account_state=acc_row,
+                        equity=account_summary["equity"],
+                        available_balance=account_summary["available_balance"],
+                        open_positions=open_positions,
+                        pending_orders=pending_orders,
+                        current_price=float(s_obj["entry_price"]),
+                        atr_1h=float(cand["atr_1h"]),
+                        macro_blackout=macro_blackout,
+                        btc_guard_context=btc_guard,
+                        funding_rate_pct=cand["derivatives"].get("funding_rate_pct"),
+                        symbol_cooldown_info=sym_cd,
+                    )
+                    if chosen_audit is None:
+                        chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
+                    if c_audit.approved:
+                        chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
+                        break
+
+                assert chosen_decision is not None and chosen_audit is not None
+                sym = chosen_hit["symbol"]
+                sig = chosen_hit["signal"]
+                deriv = chosen_hit["derivatives"]
+                action = chosen_decision["action"]
+
+                # Avoid spamming committee_sessions every 5 min with identical blocked signal during background scans
+                reject_key = (sym, sig["strategy"], sig["side"])
+                now_ts = time.time()
+                if not chosen_audit.approved and not force and (now_ts - self._last_indicator_reject.get(reject_key, 0.0)) < 1800:
+                    msg = f"指标信号 {sym}({sig['strategy_cn']}) 仍被风控拦截: {chosen_audit.rejection_reason}"
+                    live_hub.set_node("risk_executor", "blocked", msg[:95], log_level="WARN")
+                    return {
+                        "status": "risk_blocked_dedup",
+                        "scanned": len(pool),
+                        "signals_found": compact_found,
+                        "risk_passed": False,
+                        "executed": None,
+                        "summary": msg,
+                    }
+                if not chosen_audit.approved:
+                    self._last_indicator_reject[reject_key] = now_ts
+
+                exec_summary = f"指标直驱被铁血风控拦截: {chosen_audit.rejection_reason}" if not chosen_audit.approved else "准备执行指标直驱开单..."
+                session_id = await self.db.save_committee_session(
+                    {
+                        "mode": mode,
+                        "trigger_type": "indicator_direct",
+                        "candidate_symbols": [h["symbol"] for h in passed[:4]],
+                        "chosen_symbol": sym,
+                        "market_regime": chosen_decision["market_regime"],
+                        "selected_strategy": sig["strategy"],
+                        "action": action,
+                        "confidence": chosen_decision["confidence"],
+                        "chart_paths": {},
+                        "technical_reports": {
+                            sym: {
+                                "bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
+                                "tech_score": sig["confidence"],
+                                "chart_pattern": sig["strategy_cn"],
+                                "ideal_entry_zone": f"现价 {sig['entry_price']:g}（VWAP={sig.get('vwap', '-')} · 主动买盘={sig.get('taker_buy_pct', 50)}%）",
+                                "summary": sig["reason"],
+                            }
+                        },
+                        "derivatives_reports": {
+                            sym: {
+                                "flow_bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
+                                "crowding_risk": "LOW" if chosen_hit["intel_passed"] else "HIGH",
+                                "oi_interpretation": f"4H OI变化: {deriv.get('oi_change_4h_pct', '--')}% · 资金费率: {deriv.get('funding_rate_pct', '--')}%",
+                                "tokenomics_note": f"24H成交额 ${chosen_hit['radar_item'].get('quote_volume_24h', 0) / 1e6:.1f}M · 流通率 {chosen_hit['radar_item'].get('circulating_ratio', 1.0) * 100:.0f}%",
+                                "summary": chosen_hit["intel_summary"],
+                            }
+                        },
+                        "news_report": {
+                            "macro_regime": "BLACKOUT" if (macro_blackout and macro_blackout.get("active")) else "NORMAL",
+                            "sentiment_score": 0,
+                            "event_risk_warning": "宏观数据禁开窗生效" if (macro_blackout and macro_blackout.get("active")) else "无重大宏观禁开事件",
+                            "summary": f"经典指标直驱引擎（零 LLM Token 消耗，全程遵循铁血风控与 {btc_guard.get('summary', '')}）",
+                        },
+                        "challenger_report": {
+                            "overall_risk_level": "LOW" if chosen_audit.approved else "HIGH",
+                            "top_threats": [chosen_audit.rejection_reason] if not chosen_audit.approved else ["已通过币安流动性/费率/OI/主动买盘及 BTC 趋势校验"],
+                            "recommended_caution": "严格执行交易所硬止损 + TP1 移保本 + ATR 动态追踪止盈 + 持仓哨兵监控",
+                        },
+                        "chief_decision": chosen_decision,
+                        "risk_passed": chosen_audit.approved,
+                        "risk_audit": chosen_audit.to_dict(),
+                        "execution_summary": exec_summary,
+                        "latency_ms": int((time.perf_counter() - t0) * 1000),
+                        "models_used": {"technical_vision": "Quant-5-Indicator", "derivatives_flow": "Binance-Live-Intel", "chief_trader": "Auto-Direct-Engine"},
+                        "token_usage": {"total_tokens": 0},
+                    }
                 )
-                if chosen_audit is None:
-                    chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
-                if c_audit.approved:
-                    chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
-                    break
 
-            assert chosen_decision is not None and chosen_audit is not None
-            sym = chosen_hit["symbol"]
-            sig = chosen_hit["signal"]
-            deriv = chosen_hit["derivatives"]
-            action = chosen_decision["action"]
+                exec_res: dict[str, Any] | None = None
+                if chosen_audit.approved and chosen_audit.sized_order:
+                    if mode == "paper":
+                        exec_res = await self.paper_broker.execute_order(
+                            settings, chosen_audit.sized_order, float(sig["entry_price"]), decision_id=session_id
+                        )
+                    else:
+                        exec_res = await self.binance_broker.execute_order(
+                            settings, mode, chosen_audit.sized_order, decision_id=session_id
+                        )
+                    exec_summary = exec_res.get("summary", exec_summary)
+                    conn = await self.db._connect()
+                    try:
+                        await conn.execute(
+                            "UPDATE committee_sessions SET execution_summary = ? WHERE id = ?",
+                            (exec_summary, session_id),
+                        )
+                        await conn.commit()
+                    finally:
+                        await conn.close()
 
-            # Avoid spamming committee_sessions every 5 min with identical blocked signal during background scans
-            reject_key = (sym, sig["strategy"], sig["side"])
-            now_ts = time.time()
-            if not chosen_audit.approved and not force and (now_ts - self._last_indicator_reject.get(reject_key, 0.0)) < 1800:
-                msg = f"指标信号 {sym}({sig['strategy_cn']}) 仍被风控拦截: {chosen_audit.rejection_reason}"
-                live_hub.set_node("risk_executor", "blocked", msg[:95], log_level="WARN")
-                return {
-                    "status": "risk_blocked_dedup",
-                    "scanned": len(pool),
-                    "signals_found": compact_found,
-                    "risk_passed": False,
-                    "executed": None,
-                    "summary": msg,
-                }
-            if not chosen_audit.approved:
-                self._last_indicator_reject[reject_key] = now_ts
-
-            exec_summary = f"指标直驱被铁血风控拦截: {chosen_audit.rejection_reason}" if not chosen_audit.approved else "准备执行指标直驱开单..."
-            session_id = await self.db.save_committee_session(
-                {
-                    "mode": mode,
-                    "trigger_type": "indicator_direct",
-                    "candidate_symbols": [h["symbol"] for h in passed[:4]],
-                    "chosen_symbol": sym,
-                    "market_regime": chosen_decision["market_regime"],
-                    "selected_strategy": sig["strategy"],
-                    "action": action,
-                    "confidence": chosen_decision["confidence"],
-                    "chart_paths": {},
-                    "technical_reports": {
-                        sym: {
-                            "bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
-                            "tech_score": sig["confidence"],
-                            "chart_pattern": sig["strategy_cn"],
-                            "ideal_entry_zone": f"现价 {sig['entry_price']:g}（VWAP={sig.get('vwap', '-')} · 主动买盘={sig.get('taker_buy_pct', 50)}%）",
-                            "summary": sig["reason"],
-                        }
-                    },
-                    "derivatives_reports": {
-                        sym: {
-                            "flow_bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
-                            "crowding_risk": "LOW" if chosen_hit["intel_passed"] else "HIGH",
-                            "oi_interpretation": f"4H OI变化: {deriv.get('oi_change_4h_pct', '--')}% · 资金费率: {deriv.get('funding_rate_pct', '--')}%",
-                            "tokenomics_note": f"24H成交额 ${chosen_hit['radar_item'].get('quote_volume_24h', 0) / 1e6:.1f}M · 流通率 {chosen_hit['radar_item'].get('circulating_ratio', 1.0) * 100:.0f}%",
-                            "summary": chosen_hit["intel_summary"],
-                        }
-                    },
-                    "news_report": {
-                        "macro_regime": "BLACKOUT" if (macro_blackout and macro_blackout.get("active")) else "NORMAL",
-                        "sentiment_score": 0,
-                        "event_risk_warning": "宏观数据禁开窗生效" if (macro_blackout and macro_blackout.get("active")) else "无重大宏观禁开事件",
-                        "summary": f"经典指标直驱引擎（零 LLM Token 消耗，全程遵循铁血风控与 {btc_guard.get('summary', '')}）",
-                    },
-                    "challenger_report": {
-                        "overall_risk_level": "LOW" if chosen_audit.approved else "HIGH",
-                        "top_threats": [chosen_audit.rejection_reason] if not chosen_audit.approved else [f"已通过币安流动性/费率/OI/主动买盘及 BTC 趋势校验"],
-                        "recommended_caution": "严格执行交易所硬止损 + TP1 移保本 + ATR 动态追踪止盈 + 持仓哨兵监控",
-                    },
-                    "chief_decision": chosen_decision,
-                    "risk_passed": chosen_audit.approved,
-                    "risk_audit": chosen_audit.to_dict(),
-                    "execution_summary": exec_summary,
-                    "latency_ms": int((time.perf_counter() - t0) * 1000),
-                    "models_used": {"technical_vision": "Quant-5-Indicator", "derivatives_flow": "Binance-Live-Intel", "chief_trader": "Auto-Direct-Engine"},
-                    "token_usage": {"total_tokens": 0},
-                }
-            )
-
-            exec_res: dict[str, Any] | None = None
             if chosen_audit.approved and chosen_audit.sized_order:
-                if mode == "paper":
-                    exec_res = await self.paper_broker.execute_order(
-                        settings, chosen_audit.sized_order, float(sig["entry_price"]), decision_id=session_id
-                    )
-                else:
-                    exec_res = await self.binance_broker.execute_order(
-                        settings, mode, chosen_audit.sized_order, decision_id=session_id
-                    )
-                exec_summary = exec_res.get("summary", exec_summary)
-                conn = await self.db._connect()
-                try:
-                    await conn.execute(
-                        "UPDATE committee_sessions SET execution_summary = ? WHERE id = ?",
-                        (exec_summary, session_id),
-                    )
-                    await conn.commit()
-                finally:
-                    await conn.close()
-
                 if mode == "paper":
                     s_after = await self.paper_broker.get_account_summary(settings)
                     await self.db.add_equity_snapshot(
@@ -1256,7 +1264,6 @@ class TradingEngine:
                 model="Deterministic Guard",
                 log_level="INFO",
             )
-            acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
             btc_guard = await self._compute_btc_guard_context() if action in ("OPEN_LONG", "OPEN_SHORT") else None
             funding_pct = (
                 sym_bundle["derivatives"].get("funding_rate_pct")
@@ -1268,74 +1275,82 @@ class TradingEngine:
                 if chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT")
                 else None
             )
-            audit = self.risk.audit_decision(
-                settings=settings,
-                decision=decision,
-                account_state=acc_row,
-                equity=account_summary["equity"],
-                available_balance=account_summary["available_balance"],
-                open_positions=open_positions,
-                pending_orders=pending_orders,
-                current_price=current_price,
-                atr_1h=atr_1h,
-                macro_blackout=committee_out.get("macro_blackout"),
-                btc_guard_context=btc_guard,
-                funding_rate_pct=funding_pct,
-                symbol_cooldown_info=sym_cooldown,
-            )
+            async with self._order_exec_lock:
+                # Re-fetch fresh account, positions, and pending orders after the 15~25s LLM call to prevent race double-opens
+                account_summary = await self.get_account_summary()
+                acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+                open_positions = await self.db.get_open_positions(mode)
+                pending_orders = await self.db.get_pending_orders(mode)
+                audit = self.risk.audit_decision(
+                    settings=settings,
+                    decision=decision,
+                    account_state=acc_row,
+                    equity=account_summary["equity"],
+                    available_balance=account_summary["available_balance"],
+                    open_positions=open_positions,
+                    pending_orders=pending_orders,
+                    current_price=current_price,
+                    atr_1h=atr_1h,
+                    macro_blackout=committee_out.get("macro_blackout"),
+                    btc_guard_context=btc_guard,
+                    funding_rate_pct=funding_pct,
+                    symbol_cooldown_info=sym_cooldown,
+                )
 
-            exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"
-            session_id = await self.db.save_committee_session(
-                {
-                    "mode": mode,
-                    "trigger_type": "demo_dryrun" if demo_mode else trigger_type,
-                    "candidate_symbols": committee_out["candidate_symbols"],
-                    "chosen_symbol": chosen_symbol,
-                    "market_regime": decision.get("market_regime", "RANGING"),
-                    "selected_strategy": decision.get("selected_strategy", "DEFENSIVE_HOLD"),
-                    "action": action,
-                    "confidence": int(decision.get("confidence", 0) or 0),
-                    "chart_paths": committee_out["chart_paths"],
-                    "technical_reports": committee_out["technical_reports"],
-                    "derivatives_reports": committee_out["derivatives_reports"],
-                    "news_report": committee_out["news_report"],
-                    "challenger_report": committee_out["challenger_report"],
-                    "chief_decision": decision,
-                    "risk_passed": audit.approved,
-                    "risk_audit": audit.to_dict(),
-                    "execution_summary": exec_summary,
-                    "latency_ms": committee_out["latency_ms"],
-                    "models_used": committee_out["models_used"],
-                    "token_usage": committee_out["token_usage"],
-                }
-            )
+                exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"
+                session_id = await self.db.save_committee_session(
+                    {
+                        "mode": mode,
+                        "trigger_type": "demo_dryrun" if demo_mode else trigger_type,
+                        "candidate_symbols": committee_out["candidate_symbols"],
+                        "chosen_symbol": chosen_symbol,
+                        "market_regime": decision.get("market_regime", "RANGING"),
+                        "selected_strategy": decision.get("selected_strategy", "DEFENSIVE_HOLD"),
+                        "action": action,
+                        "confidence": int(decision.get("confidence", 0) or 0),
+                        "chart_paths": committee_out["chart_paths"],
+                        "technical_reports": committee_out["technical_reports"],
+                        "derivatives_reports": committee_out["derivatives_reports"],
+                        "news_report": committee_out["news_report"],
+                        "challenger_report": committee_out["challenger_report"],
+                        "chief_decision": decision,
+                        "risk_passed": audit.approved,
+                        "risk_audit": audit.to_dict(),
+                        "execution_summary": exec_summary,
+                        "latency_ms": committee_out["latency_ms"],
+                        "models_used": committee_out["models_used"],
+                        "token_usage": committee_out["token_usage"],
+                    }
+                )
 
-            exec_res: dict[str, Any] | None = None
+                exec_res: dict[str, Any] | None = None
+                if audit.approved and audit.sized_order:
+                    if mode == "paper":
+                        exec_res = await self.paper_broker.execute_order(
+                            settings, audit.sized_order, current_price, decision_id=session_id
+                        )
+                        if audit.sized_order.get("action") == "CLOSE_POSITION" and exec_res.get("position_id"):
+                            self.schedule_post_trade_review(int(exec_res["position_id"]), exec_res.get("lesson_id"))
+                    else:
+                        exec_res = await self.binance_broker.execute_order(
+                            settings, mode, audit.sized_order, decision_id=session_id
+                        )
+                        if audit.sized_order.get("action") == "CLOSE_POSITION":
+                            for pid, lid in zip(exec_res.get("position_ids", []), exec_res.get("lesson_ids", [])):
+                                self.schedule_post_trade_review(int(pid), int(lid))
+                    exec_summary = exec_res.get("summary", exec_summary)
+                    # Update session execution summary
+                    conn = await self.db._connect()
+                    try:
+                        await conn.execute(
+                            "UPDATE committee_sessions SET execution_summary = ? WHERE id = ?",
+                            (exec_summary, session_id),
+                        )
+                        await conn.commit()
+                    finally:
+                        await conn.close()
+
             if audit.approved and audit.sized_order:
-                if mode == "paper":
-                    exec_res = await self.paper_broker.execute_order(
-                        settings, audit.sized_order, current_price, decision_id=session_id
-                    )
-                    if audit.sized_order.get("action") == "CLOSE_POSITION" and exec_res.get("position_id"):
-                        self.schedule_post_trade_review(int(exec_res["position_id"]), exec_res.get("lesson_id"))
-                else:
-                    exec_res = await self.binance_broker.execute_order(
-                        settings, mode, audit.sized_order, decision_id=session_id
-                    )
-                    if audit.sized_order.get("action") == "CLOSE_POSITION":
-                        for pid, lid in zip(exec_res.get("position_ids", []), exec_res.get("lesson_ids", [])):
-                            self.schedule_post_trade_review(int(pid), int(lid))
-                exec_summary = exec_res.get("summary", exec_summary)
-                # Update session execution summary
-                conn = await self.db._connect()
-                try:
-                    await conn.execute(
-                        "UPDATE committee_sessions SET execution_summary = ? WHERE id = ?",
-                        (exec_summary, session_id),
-                    )
-                    await conn.commit()
-                finally:
-                    await conn.close()
 
                 # Refresh equity snapshot immediately after fill
                 if mode == "paper":
@@ -1454,6 +1469,10 @@ class TradingEngine:
 
     async def daily_summary_job(self) -> None:
         self.cleanup_old_charts(keep_latest=200)
+        try:
+            await self.db.prune_old_records()
+        except Exception as exc:
+            logger.debug("DB retention prune warning: %s", exc)
         settings = self.cfg_mgr.settings
         if not settings.notify.notify_daily_summary:
             return

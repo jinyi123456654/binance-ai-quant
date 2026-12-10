@@ -1366,6 +1366,101 @@ def test_turnkey_system_profiles_preserve_secrets_and_apply_atomically(tmp_path:
     assert s.llm.deepseek_api_key == "sk-live-deepseek"
 
 
+def test_security_and_reliability_hardening_6_fixes(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from backend.agents.position_guard import detect_position_anomaly
+    from backend.app import _LOGIN_FAILURES, app
+    from backend.auth import hash_password
+    from backend.config import config_manager
+    from backend.trading.binance_broker import BinanceFuturesBroker
+
+    # 1. BTCUSDT $100 Binance MIN_NOTIONAL check in RiskEngine (8x * 10% on $100 = $80 < $102 -> cleanly rejected!)
+    re = RiskEngine()
+    s = AppSettings()
+    s.risk.position_sizing_mode = "fixed_margin"
+    s.risk.fixed_margin_pct = 10.0
+    s.risk.fixed_leverage = 8.0
+    s.risk.min_rr_ratio = 1.5
+    acc = {"daily_start_equity": 100.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    btc_dec = {
+        "action": "OPEN_LONG",
+        "symbol": "BTCUSDT",
+        "order_type": "MARKET",
+        "entry_price": 95000.0,
+        "stop_loss": 93000.0,
+        "take_profit_1": 98500.0,
+        "take_profit_2": 101000.0,
+    }
+    audit_btc = re.audit_decision(s, btc_dec, acc, 100.0, 100.0, [], [], 95000.0, 600.0)
+    assert audit_btc.approved is False
+    assert "最小下单额" in audit_btc.rejection_reason
+
+    # Same $80 notional on SOLUSDT (min $20) passes cleanly!
+    sol_dec = dict(btc_dec, symbol="SOLUSDT", entry_price=150.0, stop_loss=146.0, take_profit_1=157.0, take_profit_2=162.0)
+    audit_sol = re.audit_decision(s, sol_dec, acc, 100.0, 100.0, [], [], 150.0, 2.0)
+    assert audit_sol.approved is True
+
+    # 2. PositionGuardian does NOT false-alarm on SL progress after TP1 breakeven SL move!
+    pos_be = {"side": "LONG", "entry_price": 100.0, "stop_loss": 100.12, "breakeven_moved": 1, "leverage": 10.0}
+    trig_be, alerts_be = detect_position_anomaly(
+        pos_be,
+        {"price": 100.5, "vol_ratio": 1.0, "ema20": 100.3, "rsi14": 55.0},
+        {"ema20": 100.0, "macd_hist": 0.1, "vol_ratio": 1.0},
+        {"recent_bar_change_pct": 0.05},
+    )
+    assert trig_be is False and alerts_be == []
+
+    # 3. Live daily-loss circuit breaker persists halted_reason + SQLite prune_old_records works
+    async def _run():
+        test_db = Database(tmp_path / "hard6.db")
+        await test_db.init()
+        await test_db.ensure_account("live", 100.0)
+        for i in range(6):
+            await test_db.log_event("INFO", "TEST", f"ev-{i}")
+        pruned = await test_db.prune_old_records(keep_radar=2, keep_events=3, keep_snapshots=2)
+        assert pruned["system_events"] == 3
+        assert len(await test_db.get_events(limit=10)) == 3
+
+        bn = BinanceFuturesBroker(test_db)
+        ls = AppSettings()
+        ls.trading.mode = "live"
+        ls.trading.live_confirmed = True
+        ls.trading.binance_api_key = "k"
+        ls.trading.binance_api_secret = "s"
+        ls.risk.daily_loss_limit_pct = 12.0
+
+        class FakeLossEx:
+            async def fetch_balance(self):
+                return {"USDT": {"total": 85.0, "free": 85.0, "used": 0.0}, "info": {"totalUnrealizedProfit": "0"}}
+
+            async def close(self):
+                return None
+
+        bn._create_exchange = lambda _s, _m: FakeLossEx()
+        summary = await bn.get_account_summary(ls, "live")
+        assert summary["halted_reason"] is not None
+        assert "熔断" in summary["halted_reason"]
+
+    asyncio.run(_run())
+
+    # 4. Brute-force login rate limiter locks out after 8 wrong attempts (HTTP 429)
+    orig_hash = config_manager.settings.security.dashboard_password_hash
+    try:
+        _LOGIN_FAILURES.clear()
+        config_manager.update({"security": {"dashboard_password_hash": hash_password("Secret#2026")}})
+        client = TestClient(app)
+        for _ in range(8):
+            r = client.post("/api/auth/login", json={"password": "wrong"})
+            assert r.status_code == 401
+        r_locked = client.post("/api/auth/login", json={"password": "wrong"})
+        assert r_locked.status_code == 429
+    finally:
+        _LOGIN_FAILURES.clear()
+        config_manager.update({"security": {"dashboard_password_hash": orig_hash}})
+
+
+
 
 
 

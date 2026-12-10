@@ -354,13 +354,19 @@ class RiskEngine:
             )
 
         actual_risk_usdt = round(min(margin_required, notional * effective_sl_frac), 2)
+        min_notional_req = 102.0 if symbol == "BTCUSDT" else (21.0 if symbol == "ETHUSDT" else 20.0)
         sizing_label = "固定本金×杠杆核算" if is_fixed_margin else "以损定仓与可用保证金"
         if not add_check(
             sizing_label,
-            notional >= 20.0 and margin_required >= 2.0 and margin_required <= available_balance,
-            f"名义仓位 ${notional:,.1f} | 杠杆 {leverage:.0f}x | 投入保证金 ${margin_required:,.2f} | 止损预计风险 ${actual_risk_usdt:,.2f}",
+            notional >= min_notional_req and margin_required >= 2.0 and margin_required <= available_balance,
+            f"名义仓位 ${notional:,.1f} (标的门槛 >=${min_notional_req:g}) | 杠杆 {leverage:.0f}x | 投入保证金 ${margin_required:,.2f} | 止损预计风险 ${actual_risk_usdt:,.2f}",
         ):
-            return RiskAuditResult(approved=False, checks=checks, rejection_reason="可用保证金不足或仓位过小")
+            rej = (
+                f"{symbol} 币安合约最小下单额要求 >= ${min_notional_req:g}，当前仓位仅 ${notional:,.1f}，自动跳过换币"
+                if notional < min_notional_req
+                else "可用保证金不足或仓位过小"
+            )
+            return RiskAuditResult(approved=False, checks=checks, rejection_reason=rej)
 
         quantity = notional / entry
 

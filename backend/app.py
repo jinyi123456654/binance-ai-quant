@@ -128,13 +128,36 @@ async def auth_status(request: Request) -> dict[str, Any]:
     return {"password_enabled": enabled, "authenticated": authed}
 
 
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_LOGIN_MAX_ATTEMPTS = 8
+_LOGIN_WINDOW_SEC = 300.0
+
+
+def _client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return fwd or (request.client.host if request.client else "unknown")
+
+
 @app.post("/api/auth/login")
-async def auth_login(req: LoginRequest, response: Response) -> dict[str, Any]:
+async def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+    import time as _time
+
     sec = config_manager.settings.security
     if not sec.dashboard_password_hash:
         return {"ok": True, "authenticated": True}
+    ip = _client_ip(request)
+    now = _time.time()
+    recent = [ts for ts in _LOGIN_FAILURES.get(ip, []) if (now - ts) < _LOGIN_WINDOW_SEC]
+    _LOGIN_FAILURES[ip] = recent
+    if len(recent) >= _LOGIN_MAX_ATTEMPTS:
+        wait_min = max(1, int((_LOGIN_WINDOW_SEC - (now - recent[0])) / 60) + 1)
+        raise HTTPException(status_code=429, detail=f"密码错误次数过多，为防暴力破解已临时锁定 {wait_min} 分钟")
     if not verify_password(req.password, sec.dashboard_password_hash):
-        raise HTTPException(status_code=401, detail="访问密码错误，请重新输入")
+        recent.append(now)
+        _LOGIN_FAILURES[ip] = recent
+        rem = max(0, _LOGIN_MAX_ATTEMPTS - len(recent))
+        raise HTTPException(status_code=401, detail=f"访问密码错误，请重新输入（剩余尝试次数 {rem}）")
+    _LOGIN_FAILURES.pop(ip, None)
     token = create_session_token(sec.auth_secret, sec.dashboard_password_hash)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,

@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_17" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_18" />
 </head>
 <body>
   <div class="app-shell">
@@ -536,13 +536,17 @@
                   </div>
                   <div class="field-row">
                     <div class="field">
-                      <label for="committee_interval_minutes">定时会诊周期 (分钟，推荐 20~30)</label>
-                      <input type="number" id="committee_interval_minutes" min="10" max="240" />
+                      <label for="radar_interval_minutes">雷达扫描周期 (分钟，5~60，默认 15)</label>
+                      <input type="number" id="radar_interval_minutes" min="5" max="60" />
                     </div>
                     <div class="field">
-                      <label for="limit_order_expiry_hours">限价单超时撤单 (小时)</label>
-                      <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
+                      <label for="committee_interval_minutes">AI 定时会诊周期 (分钟，推荐 30)</label>
+                      <input type="number" id="committee_interval_minutes" min="10" max="240" />
                     </div>
+                  </div>
+                  <div class="field">
+                    <label for="limit_order_expiry_hours">限价单超时撤单 (小时)</label>
+                    <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
                   </div>
                   <div class="field">
                     <label for="ai_aggression">AI 大总管出手频率 / 交易风格</label>
@@ -714,6 +718,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_17"></script>
+  <script src="/static/app.js?v=20261209_18"></script>
 </body>
 </html>

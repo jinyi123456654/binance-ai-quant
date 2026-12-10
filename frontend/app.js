@@ -896,6 +896,8 @@ function hydrateSettingsForms(s) {
   document.getElementById("trading_mode").value = t.mode;
   document.getElementById("top_n_market_cap").value = t.top_n_market_cap;
   document.getElementById("radar_top_k").value = t.radar_top_k;
+  const rInt = document.getElementById("radar_interval_minutes");
+  if (rInt) rInt.value = t.radar_interval_minutes ?? 15;
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
   const aggSel = document.getElementById("ai_aggression");
@@ -1259,6 +1261,7 @@ document.addEventListener("DOMContentLoaded", () => {
       mode: document.getElementById("trading_mode").value,
       top_n_market_cap: Number(document.getElementById("top_n_market_cap").value),
       radar_top_k: Number(document.getElementById("radar_top_k").value),
+      radar_interval_minutes: Number(document.getElementById("radar_interval_minutes")?.value || 15),
       committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
       ai_aggression: document.getElementById("ai_aggression")?.value || "active",

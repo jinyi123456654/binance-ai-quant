@@ -183,9 +183,33 @@ class Database:
     async def _connect(self) -> aiosqlite.Connection:
         if not self._initialized:
             await self.init()
-        conn = await aiosqlite.connect(self.db_path)
+        conn = await aiosqlite.connect(self.db_path, timeout=30.0)
+        await conn.execute("PRAGMA busy_timeout=30000;")
+        await conn.execute("PRAGMA synchronous=NORMAL;")
         conn.row_factory = aiosqlite.Row
         return conn
+
+    async def prune_old_records(
+        self, keep_radar: int = 400, keep_events: int = 2000, keep_snapshots: int = 4000
+    ) -> dict[str, int]:
+        """Bound 24/7 SQLite growth on small cloud disks while preserving all trade & lesson history."""
+        conn = await self._connect()
+        removed = {"radar_scans": 0, "system_events": 0, "equity_snapshots": 0}
+        try:
+            for table, keep in (
+                ("radar_scans", keep_radar),
+                ("system_events", keep_events),
+                ("equity_snapshots", keep_snapshots),
+            ):
+                cur = await conn.execute(
+                    f"DELETE FROM {table} WHERE id NOT IN (SELECT id FROM {table} ORDER BY id DESC LIMIT ?)",
+                    (keep,),
+                )
+                removed[table] = max(0, cur.rowcount or 0)
+            await conn.commit()
+            return removed
+        finally:
+            await conn.close()
 
     # ---- Account State ----
     async def ensure_account(self, mode: str, initial_balance: float) -> dict[str, Any]:

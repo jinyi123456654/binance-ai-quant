@@ -130,6 +130,15 @@ class BinanceFuturesBroker:
                 updates["daily_start_equity"] = round(equity, 2)
                 updates["daily_start_date"] = today
                 updates["halted_reason"] = None
+            daily_start = float(updates.get("daily_start_equity") or acc.get("daily_start_equity") or equity or 1.0)
+            daily_dd_pct = max(0.0, (daily_start - equity) / daily_start * 100.0) if (daily_start > 0 and equity > 0) else 0.0
+            if (
+                daily_dd_pct >= settings.risk.daily_loss_limit_pct
+                and not updates.get("halted_reason")
+                and not acc.get("halted_reason")
+                and updates.get("daily_start_date") != today
+            ):
+                updates["halted_reason"] = f"实盘触发单日亏损熔断 ({daily_dd_pct:.2f}% >= {settings.risk.daily_loss_limit_pct:.1f}%)"
             acc = await self.db.update_account(mode, **updates)
 
             daily_start = float(acc.get("daily_start_equity") or equity or 1.0)
@@ -202,6 +211,20 @@ class BinanceFuturesBroker:
             qty = float(exchange.amount_to_precision(ccxt_sym, raw_qty))
             if qty <= 0:
                 raise RuntimeError(f"计算后的下单数量 {qty} 小于币安最小下单精度（请检查账户余额是否过小）")
+
+            # Pre-check exchange minimum notional cost (e.g. BTCUSDT >= $100) before sending order
+            try:
+                mkt = exchange.market(ccxt_sym) if hasattr(exchange, "market") else {}
+                min_cost = float((mkt.get("limits") or {}).get("cost", {}).get("min") or 0.0)
+                est_cost = qty * float(sized_order["entry_price"])
+                if min_cost > 0 and est_cost < min_cost:
+                    raise RuntimeError(
+                        f"{sized_order['symbol']} 币安最小名义下单额要求 >= ${min_cost:g}，当前下单额仅 ${est_cost:.1f}，已跳过避免交易所拒单"
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
 
             sl_px = float(exchange.price_to_precision(ccxt_sym, sized_order["stop_loss"]))
             tp1_px = float(exchange.price_to_precision(ccxt_sym, sized_order["tp1_price"]))

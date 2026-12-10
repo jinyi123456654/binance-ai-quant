@@ -63,8 +63,10 @@ def detect_position_anomaly(
     roi_pct = move_pct * lev
 
     # 1. Rapid drawdown approaching stop-loss (>= 55% of SL distance consumed) or ROI <= -25%
+    # Skip SL-progress check once SL has already moved to/past breakeven (prevents tiny |entry - sl| false alarms!)
+    breakeven_done = bool(pos.get("breakeven_moved")) or (side == "LONG" and sl >= entry) or (side == "SHORT" and sl <= entry)
     sl_dist = abs(entry - sl)
-    if sl_dist > 0:
+    if not breakeven_done and sl_dist > 0:
         adverse = (entry - px) if side == "LONG" else (px - entry)
         sl_progress = adverse / sl_dist
         if sl_progress >= 0.55:
