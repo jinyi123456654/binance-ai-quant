@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_13" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_14" />
 </head>
 <body>
   <div class="app-shell">
@@ -559,8 +559,10 @@
                     <div class="field">
                       <label for="indicator_execution_mode">指标命中后的下单模式</label>
                       <select id="indicator_execution_mode">
-                        <option value="auto_direct">双引擎·指标 + 币安资金达标直接自动下单（推荐 · 0延迟）</option>
-                        <option value="ai_confirm">指标命中后交 5 智能体 AI 看图复核再下单</option>
+                        <option value="smart_tiered">方案C·智能分级（推荐：≥2战法共振直接秒单 · 单战法交AI看图复核）</option>
+                        <option value="auto_direct">方案A·活跃直驱（任意1个战法 + 币安资金达标直接自动下单）</option>
+                        <option value="strict_confluence">方案B·严格双共振（必须同方向 ≥2 个战法同时命中才自动下单）</option>
+                        <option value="ai_confirm">全量AI复核（无论命中几个战法，均交5智能体AI看图复核）</option>
                       </select>
                     </div>
                     <div class="field">
@@ -711,6 +713,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_13"></script>
+  <script src="/static/app.js?v=20261209_14"></script>
 </body>
 </html>

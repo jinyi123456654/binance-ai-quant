@@ -172,7 +172,7 @@ class TradingConfig(BaseModel):
     committee_interval_minutes: int = Field(default=30, ge=10, le=240)
     ai_aggression: Literal["conservative", "balanced", "active"] = "active"
     indicator_engine_enabled: bool = True
-    indicator_execution_mode: Literal["auto_direct", "ai_confirm"] = "auto_direct"
+    indicator_execution_mode: Literal["smart_tiered", "auto_direct", "strict_confluence", "ai_confirm"] = "smart_tiered"
     indicator_scan_interval_minutes: int = Field(default=5, ge=3, le=30)
     strat_boll_reversion: bool = True
     strat_macd_zero_cross: bool = True

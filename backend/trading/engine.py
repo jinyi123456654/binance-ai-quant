@@ -18,7 +18,11 @@ from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
 from backend.live_state import live_hub
 from backend.market.binance_data import BinanceMarketClient, market_client
-from backend.market.indicator_strategies import detect_indicator_signals, evaluate_binance_coin_intelligence
+from backend.market.indicator_strategies import (
+    detect_indicator_signals,
+    evaluate_binance_coin_intelligence,
+    summarize_symbol_confluence,
+)
 from backend.market.indicators import compute_atr
 from backend.market.news_macro import NewsMacroService, news_macro_service
 from backend.market.screener import Top30Screener
@@ -60,6 +64,7 @@ class TradingEngine:
         self._indicator_lock = asyncio.Lock()
         self._last_committee_ts: float = 0.0
         self._last_guard_ai_ts: float = 0.0
+        self._last_indicator_ai_ts: float = 0.0
         self._last_reverse_ts: dict[str, float] = {}
         self._last_indicator_reject: dict[tuple[str, str, str], float] = {}
         self._last_snapshot_ts: float = 0.0
@@ -531,9 +536,9 @@ class TradingEngine:
                             self.market.get_klines(sym, "1h", 60),
                         )
                         sigs = detect_indicator_signals(sym, df15, df1h, enabled=enabled_flags)
-                        if not sigs:
+                        top_sig = summarize_symbol_confluence(sigs)
+                        if not top_sig:
                             return None
-                        top_sig = sigs[0]
                         atr_series = compute_atr(df1h, 14)
                         atr_1h = float(atr_series.iloc[-1]) if len(atr_series) and atr_series.iloc[-1] > 0 else float(top_sig["entry_price"]) * 0.012
                         deriv = await self.market.get_derivatives_metrics(sym)
@@ -541,6 +546,7 @@ class TradingEngine:
                         return {
                             "symbol": sym,
                             "signal": top_sig,
+                            "confluence_count": int(top_sig.get("confluence_count", 1)),
                             "radar_item": item,
                             "derivatives": deriv,
                             "atr_1h": atr_1h,
@@ -555,12 +561,14 @@ class TradingEngine:
             raw_hits = await asyncio.gather(*(scan_symbol(c) for c in pool))
             detected = [h for h in raw_hits if h is not None]
             passed = [h for h in detected if h["intel_passed"]]
-            passed.sort(key=lambda h: h["final_score"], reverse=True)
+            # Prioritize multi-strategy confluence (>= 2) first, then highest Binance-verified score
+            passed.sort(key=lambda h: (h["confluence_count"] >= 2, h["confluence_count"], h["final_score"]), reverse=True)
 
             compact_found = [
                 {
                     "symbol": h["symbol"],
                     "strategy": h["signal"]["strategy_cn"],
+                    "confluence_count": h["confluence_count"],
                     "action": h["signal"]["action"],
                     "score": h["final_score"],
                     "intel_passed": h["intel_passed"],
@@ -581,7 +589,7 @@ class TradingEngine:
                     "radar",
                     "done",
                     msg[:95],
-                    detail="零 Token 消耗 · 下次 5m 自动复扫",
+                    detail=f"零 Token 消耗 · 下次 {settings.trading.indicator_scan_interval_minutes}m 自动复扫",
                     model="Quant-5-Strategy",
                     duration_ms=elapsed_ms,
                     log_level="INFO",
@@ -597,19 +605,44 @@ class TradingEngine:
                 }
 
             best = passed[0]
+            passed_multi = [h for h in passed if h["confluence_count"] >= 2]
+            exec_mode = settings.trading.indicator_execution_mode
             sig_names = " · ".join(f"{h['symbol'].replace('USDT','')}({h['signal']['tag']})" for h in passed[:3])
             live_hub.set_node(
                 "radar",
                 "done",
-                f"经典指标命中 {len(passed)} 个高胜率机会: {sig_names}"[:95],
+                f"经典指标命中 {len(passed)} 个机会（{len(passed_multi)}个双共振）: {sig_names}"[:95],
                 detail=f"首选 {best['symbol']} 评分 {best['final_score']} · {best['intel_summary'][:60]}",
                 model="Quant-5-Strategy",
                 duration_ms=elapsed_ms,
                 log_level="INFO",
             )
 
-            # Route A: Delegate to 5-Agent AI Committee with indicator hits prioritized
-            if settings.trading.indicator_execution_mode == "ai_confirm":
+            # Scheme B: Strict multi-strategy confluence only (>= 2 distinct strategies same direction)
+            if exec_mode == "strict_confluence":
+                if not passed_multi:
+                    msg = f"扫完 {len(pool)} 币，捕捉 {len(passed)} 个单战法信号({best['symbol']})，未达「严格双战法共振」门槛，继续观望"
+                    if force:
+                        await self.db.log_event("INFO", "INDICATOR", msg, {"signals": compact_found})
+                    return {
+                        "status": "no_confluence",
+                        "scanned": len(pool),
+                        "signals_found": compact_found,
+                        "executed": None,
+                        "summary": msg,
+                    }
+                passed = passed_multi
+                best = passed[0]
+
+            # Scheme C (Smart Tiered) & Full AI Confirm:
+            # - smart_tiered: >=2 confluence -> auto-direct immediately; 1-strategy -> hand off to 5-Agent AI Vision review!
+            # - ai_confirm: all hits -> hand off to 5-Agent AI Vision review.
+            should_delegate_ai = (exec_mode == "ai_confirm") or (exec_mode == "smart_tiered" and not passed_multi)
+            if exec_mode == "smart_tiered" and passed_multi:
+                passed = passed_multi
+                best = passed[0]
+
+            if should_delegate_ai:
                 if settings.trading.paused:
                     return {
                         "status": "paused",
@@ -618,7 +651,27 @@ class TradingEngine:
                         "executed": None,
                         "summary": f"已发现 {best['symbol']}（{best['signal']['strategy_cn']}），但当前系统已暂停自动开单",
                     }
-                priority_items = [h["radar_item"] for h in passed[: settings.trading.radar_top_k]]
+                now_ts = time.time()
+                if not force and ((now_ts - self._last_indicator_ai_ts) < 900 or (now_ts - self._last_committee_ts) < 600):
+                    msg = f"智能分级：单战法命中 {best['symbol']}（{best['signal']['strategy_cn']}），AI 复核 15 分钟冷却中，防高频消耗 Token"
+                    live_hub.emit("radar", msg, level="INFO")
+                    return {
+                        "status": "ai_confirm_cooldown",
+                        "scanned": len(pool),
+                        "signals_found": compact_found,
+                        "executed": None,
+                        "summary": msg,
+                    }
+
+                priority_items: list[dict[str, Any]] = []
+                for h in passed[: settings.trading.radar_top_k]:
+                    enriched_item = dict(h["radar_item"])
+                    sig_list = list(enriched_item.get("signals") or [])
+                    hint = f"★指标触发:{h['signal']['strategy_cn']}|主动买盘{h['signal'].get('taker_buy_pct', 50)}%"
+                    if hint not in sig_list:
+                        sig_list.insert(0, hint)
+                    enriched_item["signals"] = sig_list
+                    priority_items.append(enriched_item)
                 seen_s = {c["symbol"] for c in priority_items}
                 for c in scan_data.get("top_candidates") or []:
                     if c["symbol"] not in seen_s and len(priority_items) < settings.trading.radar_top_k:
@@ -626,23 +679,27 @@ class TradingEngine:
                         seen_s.add(c["symbol"])
                 boosted_scan = dict(scan_data)
                 boosted_scan["top_candidates"] = priority_items
+                trig = "indicator_tier2_ai" if exec_mode == "smart_tiered" else "indicator_wakeup"
+                tier_label = "智能分级·单战法" if exec_mode == "smart_tiered" else "指标策略"
                 await self.db.log_event(
                     "INFO",
                     "INDICATOR",
-                    f"指标策略命中 {best['symbol']} ({best['signal']['strategy_cn']})，移交 5 智能体 AI 投委会复核",
+                    f"{tier_label}命中 {best['symbol']} ({best['signal']['strategy_cn']})，移交 5 智能体 AI 看图复核防假突破",
                     {"signals": compact_found},
                 )
-                comm_res = await self.run_committee_cycle(trigger_type="indicator_wakeup", precomputed_scan=boosted_scan)
+                self._last_indicator_ai_ts = time.time()
+                comm_res = await self.run_committee_cycle(trigger_type=trig, precomputed_scan=boosted_scan)
                 return {
                     "status": "delegated_to_ai",
+                    "tier": "tier2_single_ai_review" if exec_mode == "smart_tiered" else "ai_confirm",
                     "scanned": len(pool),
                     "signals_found": compact_found,
                     "committee_result": comm_res,
                     "executed": comm_res.get("execution_result"),
-                    "summary": f"指标命中 {best['symbol']} ({best['signal']['strategy_cn']})，已移交 AI 投委会: {comm_res.get('execution_summary', '')}",
+                    "summary": f"{tier_label}命中 {best['symbol']} ({best['signal']['strategy_cn']})，已移交 AI 看图复核: {comm_res.get('execution_summary', '')}",
                 }
 
-            # Route B (Default): Auto-Direct execution through full RiskEngine + Binance Futures broker
+            # Direct Auto-Execution Tier (Scheme C Tier-1 >=2 Confluence, Scheme B Strict Confluence, or Scheme A Auto-Direct)
             if settings.trading.paused:
                 return {
                     "status": "paused",
@@ -863,7 +920,20 @@ class TradingEngine:
 
         ind_res: dict[str, Any] | None = None
         if settings.trading.indicator_engine_enabled:
-            ind_res = await self.run_indicator_strategy_scan(force=True, precomputed_scan=scan)
+            try:
+                ind_res = await self.run_indicator_strategy_scan(force=True, precomputed_scan=scan)
+            except LLMCallError as exc:
+                return {
+                    "status": "partial_llm_error",
+                    "stage": "indicator_ai_review_error",
+                    "universe_size": uni_size,
+                    "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                    "indicator": None,
+                    "committee": None,
+                    "session_id": None,
+                    "llm_error": str(exc),
+                    "summary": f"雷达({uni_size}币)已完成，单战法移交 AI 看图复核时模型调用失败：{exc}",
+                }
             st = ind_res.get("status")
             if st == "executed":
                 return {
@@ -886,7 +956,7 @@ class TradingEngine:
                     "indicator": ind_res,
                     "committee": comm_res,
                     "session_id": comm_res.get("session_id"),
-                    "summary": f"全流程完成：雷达({uni_size}币) → 指标命中并已完成 AI 复核会诊（{comm_res.get('execution_summary', '')}）",
+                    "summary": f"全流程完成：雷达({uni_size}币) → {ind_res.get('summary', '')}",
                 }
 
         # Step 3: Fall through seamlessly to 5-Agent AI Vision Committee using the fresh radar scan

@@ -885,7 +885,7 @@ function hydrateSettingsForms(s) {
   const aggSel = document.getElementById("ai_aggression");
   if (aggSel) aggSel.value = t.ai_aggression || "active";
   const indMode = document.getElementById("indicator_execution_mode");
-  if (indMode) indMode.value = t.indicator_execution_mode || "auto_direct";
+  if (indMode) indMode.value = t.indicator_execution_mode || "smart_tiered";
   const indInt = document.getElementById("indicator_scan_interval_minutes");
   if (indInt) indInt.value = String(t.indicator_scan_interval_minutes || 5);
   [
@@ -1240,7 +1240,7 @@ document.addEventListener("DOMContentLoaded", () => {
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
       ai_aggression: document.getElementById("ai_aggression")?.value || "active",
       indicator_engine_enabled: Boolean(document.getElementById("indicator_engine_enabled")?.checked),
-      indicator_execution_mode: document.getElementById("indicator_execution_mode")?.value || "auto_direct",
+      indicator_execution_mode: document.getElementById("indicator_execution_mode")?.value || "smart_tiered",
       indicator_scan_interval_minutes: Number(document.getElementById("indicator_scan_interval_minutes")?.value || 5),
       strat_boll_reversion: Boolean(document.getElementById("strat_boll_reversion")?.checked),
       strat_macd_zero_cross: Boolean(document.getElementById("strat_macd_zero_cross")?.checked),

@@ -401,6 +401,51 @@ def detect_indicator_signals(
     return signals
 
 
+def summarize_symbol_confluence(signals: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate multiple triggered strategies on the same symbol into a single confluence-scored signal.
+
+    Returns None when signals are empty or LONG/SHORT directions are equally deadlocked (conflicting).
+    """
+    if not signals:
+        return None
+
+    longs = [s for s in signals if s.get("side") == "LONG"]
+    shorts = [s for s in signals if s.get("side") == "SHORT"]
+    long_cnt = len({s["strategy"] for s in longs})
+    short_cnt = len({s["strategy"] for s in shorts})
+
+    # If LONG and SHORT tie in strategy count on the same candle, skip ambiguous whipsaw candle
+    if long_cnt > 0 and short_cnt > 0 and long_cnt == short_cnt:
+        return None
+
+    chosen_list = longs if long_cnt > short_cnt else shorts
+    chosen_list = sorted(chosen_list, key=lambda s: s["confidence"], reverse=True)
+    primary = dict(chosen_list[0])
+
+    # Preserve unique strategy names in priority order
+    seen: set[str] = set()
+    unique_sigs: list[dict[str, Any]] = []
+    for s in chosen_list:
+        if s["strategy"] not in seen:
+            seen.add(s["strategy"])
+            unique_sigs.append(s)
+
+    confluence_count = len(unique_sigs)
+    cn_names = [s["strategy_cn"] for s in unique_sigs]
+    primary["confluence_count"] = confluence_count
+    primary["confluence_strategies"] = cn_names
+    primary["confluence_badge"] = f"{confluence_count}战法共振" if confluence_count >= 2 else "单战法触发"
+
+    if confluence_count >= 2:
+        primary["confidence"] = min(97, int(primary["confidence"]) + 5 * (confluence_count - 1))
+        primary["strategy_cn"] = f"{confluence_count}战法共振({'+'.join(cn_names[:2])})"
+        primary["tag"] = f"★{confluence_count}战法共振:" + "+".join(s["tag"] for s in unique_sigs[:2])
+        extra_reasons = "；".join(s["reason"] for s in unique_sigs[1:3])
+        primary["reason"] = f"【{confluence_count}大战法同向共振】{primary['reason']}；同步共振：{extra_reasons}"
+
+    return primary
+
+
 def evaluate_binance_coin_intelligence(
     signal: dict[str, Any],
     radar_item: dict[str, Any],

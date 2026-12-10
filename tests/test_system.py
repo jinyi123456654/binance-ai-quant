@@ -1057,6 +1057,150 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
     asyncio.run(_run())
 
 
+def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+
+    from backend.config import ConfigManager
+    from backend.market.indicator_strategies import summarize_symbol_confluence
+    from backend.trading.engine import TradingEngine
+
+    # 1. Unit test confluence aggregator
+    sig_boll = {
+        "symbol": "SOLUSDT",
+        "strategy": "BOLL_EXTREME_REVERSION",
+        "strategy_cn": "BOLL 深度破下轨抄底",
+        "market_regime": "RANGING",
+        "action": "OPEN_LONG",
+        "side": "LONG",
+        "order_type": "MARKET",
+        "entry_price": 100.0,
+        "stop_loss": 97.5,
+        "take_profit_1": 104.2,
+        "take_profit_2": 108.0,
+        "confidence": 82,
+        "tag": "BOLL破下轨(-1.2%)",
+        "reason": "破下轨企稳",
+        "vwap": 101.0,
+        "taker_buy_pct": 60.0,
+    }
+    sig_rsi = dict(sig_boll, strategy="RSI_WICK_REVERSAL", strategy_cn="RSI超卖放量针反转", confidence=84, tag="RSI超卖+针", reason="放量探底针")
+    merged = summarize_symbol_confluence([sig_boll, sig_rsi])
+    assert merged is not None
+    assert merged["confluence_count"] == 2
+    assert merged["confidence"] >= 89
+    assert "2战法共振" in merged["strategy_cn"]
+
+    # Equal opposite directions cancel out (whipsaw filter)
+    sig_short = dict(sig_boll, action="OPEN_SHORT", side="SHORT", strategy="MACD_ZERO_CROSS", strategy_cn="MACD死叉")
+    assert summarize_symbol_confluence([sig_boll, sig_short]) is None
+
+    def make_df(closes: list[float], lows=None, highs=None, opens=None, vols=None, taker_ratio: float = 0.64) -> pd.DataFrame:
+        n = len(closes)
+        idx = pd.date_range("2026-12-01", periods=n, freq="15min", tz="UTC")
+        c = np.array(closes, dtype=float)
+        o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
+        h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
+        l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.998
+        v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
+        return pd.DataFrame(
+            {"Open": o, "High": h, "Low": l, "Close": c, "Volume": v, "quote_volume": v * c, "taker_buy_base": v * taker_ratio},
+            index=idx,
+        )
+
+    # Single-strategy DF (BOLL deep break with normal 1.0x volume -> ONLY BOLL triggers, NOT RSI_WICK which needs vol >= 1.45x)
+    closes_1 = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.5]
+    opens_1 = closes_1[:-1] + [94.3]
+    lows_1 = [p * 0.997 for p in closes_1[:-1]] + [93.4]
+    highs_1 = [p * 1.003 for p in closes_1[:-1]] + [94.8]
+    df_single_15m = make_df(closes_1, lows=lows_1, highs=highs_1, opens=opens_1, vols=[1000.0] * 50)
+    df_1h = make_df([100.0] * 48 + [98.5, 96.0])
+
+    # Dual-strategy DF (BOLL deep break + 2.2x high volume long lower pin -> BOTH BOLL + RSI_WICK trigger!)
+    lows_2 = [p * 0.997 for p in closes_1[:-1]] + [91.5]
+    highs_2 = [p * 1.003 for p in closes_1[:-1]] + [94.6]
+    vols_2 = [1000.0] * 49 + [2400.0]
+    df_dual_15m = make_df(closes_1, lows=lows_2, highs=highs_2, opens=opens_1, vols=vols_2)
+
+    async def _run():
+        cm = ConfigManager(tmp_path / "tier_settings.json")
+        cm.update(
+            {
+                "trading": {
+                    "mode": "paper",
+                    "initial_paper_balance": 1000.0,
+                    "indicator_engine_enabled": True,
+                    "indicator_execution_mode": "smart_tiered",
+                },
+                "risk": {
+                    "position_sizing_mode": "fixed_margin",
+                    "fixed_margin_pct": 10.0,
+                    "fixed_leverage": 20.0,
+                    "btc_trend_guard_enabled": False,
+                    "macro_blackout_enabled": False,
+                },
+            }
+        )
+        test_db = Database(tmp_path / "tier.db")
+        await test_db.init()
+        await test_db.ensure_account("paper", 1000.0)
+        await test_db.save_radar_scan(
+            universe_size=1,
+            btc_price=95000.0,
+            btc_change_24h=0.5,
+            top_candidates=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 280_000_000, "circulating_ratio": 0.9, "score": 89.0, "signals": []}],
+            all_scores=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 280_000_000, "circulating_ratio": 0.9, "score": 89.0, "signals": []}],
+        )
+
+        eng = TradingEngine(cfg_mgr=cm, database=test_db)
+        ai_calls: list[dict] = []
+
+        async def fake_deriv(sym: str):
+            return {"funding_rate_pct": -0.01, "oi_change_4h_pct": 3.0, "top_long_short_ratio": 1.1}
+
+        async def fake_committee(trigger_type: str = "manual", demo_mode: bool = False, precomputed_scan=None):
+            ai_calls.append({"trigger_type": trigger_type, "top": precomputed_scan["top_candidates"][0]})
+            return {"session_id": 99, "execution_summary": "AI复核通过并执行"}
+
+        eng.market.get_derivatives_metrics = fake_deriv
+        eng.run_committee_cycle = fake_committee
+
+        # Case A: smart_tiered + ONLY 1 strategy -> MUST hand off to 5-Agent AI review (Tier 2), NOT blind-direct!
+        async def fake_klines_single(sym: str, interval: str = "1h", limit: int = 60):
+            return df_single_15m if interval == "15m" else df_1h
+
+        eng.market.get_klines = fake_klines_single
+        res_t2 = await eng.run_indicator_strategy_scan(force=True)
+        assert res_t2["status"] == "delegated_to_ai"
+        assert res_t2["tier"] == "tier2_single_ai_review"
+        assert len(ai_calls) == 1
+        assert ai_calls[0]["trigger_type"] == "indicator_tier2_ai"
+        assert any("★指标触发:" in s for s in ai_calls[0]["top"]["signals"])
+
+        # Case B: strict_confluence + ONLY 1 strategy -> returns no_confluence, zero AI calls
+        cm.update({"trading": {"indicator_execution_mode": "strict_confluence"}})
+        res_strict = await eng.run_indicator_strategy_scan(force=True)
+        assert res_strict["status"] == "no_confluence"
+        assert len(ai_calls) == 1  # unchanged
+
+        # Case C: smart_tiered + 2 RESONATING strategies (BOLL + RSI_WICK) -> Tier 1 instant auto-direct execution (NO AI delay)!
+        cm.update({"trading": {"indicator_execution_mode": "smart_tiered"}})
+
+        async def fake_klines_dual(sym: str, interval: str = "1h", limit: int = 60):
+            return df_dual_15m if interval == "15m" else df_1h
+
+        eng.market.get_klines = fake_klines_dual
+        res_t1 = await eng.run_indicator_strategy_scan(force=True)
+        assert res_t1["status"] == "executed"
+        assert res_t1["risk_passed"] is True
+        assert "2战法共振" in res_t1["strategy"]
+        assert len(ai_calls) == 1  # still 1 — Tier 1 executed directly with 0 LLM tokens!
+        await eng.stop()
+
+    asyncio.run(_run())
+
+
+
 
 
 
