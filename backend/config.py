@@ -308,6 +308,7 @@ class NotifyConfig(BaseModel):
 
 class TradingConfig(BaseModel):
     mode: Literal["paper", "testnet", "live"] = "paper"
+    active_system_profile: str = ""
     live_confirmed: bool = False
     paused: bool = False
     initial_paper_balance: float = Field(default=10000.0, ge=100.0, le=10_000_000.0)
@@ -477,7 +478,9 @@ class ConfigManager:
         if profile_id not in SYSTEM_PROFILES:
             raise ValueError(f"未知整套方案: {profile_id}")
         prof = SYSTEM_PROFILES[profile_id]
-        return self.update({"risk": dict(prof["risk"]), "trading": dict(prof["trading"])})
+        trading_patch = dict(prof["trading"])
+        trading_patch["active_system_profile"] = profile_id
+        return self.update({"risk": dict(prof["risk"]), "trading": trading_patch})
 
 
 config_manager = ConfigManager()

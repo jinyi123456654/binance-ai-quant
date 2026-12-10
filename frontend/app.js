@@ -394,7 +394,17 @@ function renderTopbarAndSidebar(d) {
   document.getElementById("sidebar-datasource").textContent = d.data_source || "--";
   document.getElementById("sidebar-profile").textContent =
     s.llm.profile === "gemini_only" ? "纯 Gemini 多模态" : s.llm.profile === "gemini_deepseek_hybrid" ? "Gemini + DeepSeek" : s.llm.profile;
-  document.getElementById("sidebar-risk-preset").textContent = PRESET_LABELS[s.risk.preset] || `${s.risk.risk_per_trade_pct}% / ${s.risk.max_leverage}x`;
+  const sysProfLabels = {
+    pro_steady_10x: "稳健复利 10x",
+    pro_sniper_8x: "双共振狙击 8x",
+    pro_growth_15x: "进取加速 15x",
+  };
+  const activeSysProf = s.trading.active_system_profile || "";
+  document.getElementById("sidebar-risk-preset").textContent =
+    sysProfLabels[activeSysProf] ||
+    (s.risk.position_sizing_mode === "fixed_margin"
+      ? `固定 ${s.risk.fixed_margin_pct}% × ${s.risk.fixed_leverage}x`
+      : PRESET_LABELS[s.risk.preset] || `${s.risk.risk_per_trade_pct}% / ${s.risk.max_leverage}x`);
 }
 
 function renderOverview(d) {
@@ -853,7 +863,13 @@ function updateSizingModeUI() {
 function hydrateSettingsForms(s) {
   // Risk form
   const r = s.risk;
-  document.querySelectorAll(".preset-card").forEach((c) => c.classList.toggle("active", c.dataset.preset === r.preset && r.position_sizing_mode !== "fixed_margin"));
+  let activeProfile = s.trading?.active_system_profile || "";
+  if (!activeProfile && r.position_sizing_mode === "fixed_margin") {
+    if (Number(r.fixed_leverage) === 10 && s.trading?.indicator_execution_mode === "smart_tiered") activeProfile = "pro_steady_10x";
+    else if (Number(r.fixed_leverage) === 8 && s.trading?.indicator_execution_mode === "strict_confluence") activeProfile = "pro_sniper_8x";
+    else if (Number(r.fixed_leverage) === 15 && s.trading?.indicator_execution_mode === "smart_tiered") activeProfile = "pro_growth_15x";
+  }
+  document.querySelectorAll(".system-profile-card").forEach((c) => c.classList.toggle("active", c.dataset.profile === activeProfile));
   const modeSel = document.getElementById("position_sizing_mode");
   if (modeSel) modeSel.value = r.position_sizing_mode || "risk_based";
   ["fixed_margin_pct", "fixed_leverage", "risk_per_trade_pct", "max_leverage", "max_open_positions", "max_same_dir_risk_pct", "daily_loss_limit_pct", "max_consecutive_losses", "min_rr_ratio", "tp1_close_ratio", "symbol_loss_cooldown_hours"].forEach((k) => {
@@ -1150,20 +1166,6 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  // Risk Preset switcher
-  document.querySelectorAll(".preset-card[data-preset]").forEach((card) => {
-    card.addEventListener("click", async () => {
-      const preset = card.dataset.preset;
-      try {
-        await api("/api/settings", { method: "POST", body: JSON.stringify({ risk: { preset } }) });
-        showToast(`已一键切换风控档位：${PRESET_LABELS[preset]}`);
-        await refreshDashboard(true);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
   // Position Sizing Mode live UI switcher & formula preview listeners
   ["position_sizing_mode", "fixed_margin_pct", "fixed_leverage"].forEach((id) => {
     const el = document.getElementById(id);
@@ -1195,7 +1197,7 @@ document.addEventListener("DOMContentLoaded", () => {
       macro_blackout_enabled: document.getElementById("macro_blackout_enabled").checked,
     };
     try {
-      await api("/api/settings", { method: "POST", body: JSON.stringify({ risk }) });
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ risk, trading: { active_system_profile: "" } }) });
       showToast(
         risk.position_sizing_mode === "fixed_margin"
           ? `已启用固定投入模式：每次 ${risk.fixed_margin_pct}% 本金 × ${risk.fixed_leverage}x 逐仓`
