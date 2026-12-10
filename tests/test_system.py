@@ -865,6 +865,36 @@ def test_production_hardening_auth_naked_sl_live_cooldown_and_cleanup(tmp_path: 
     asyncio.run(_run())
 
 
+def test_risk_engine_rr_rounding_auto_calibration():
+    re = RiskEngine()
+    settings = AppSettings()
+    settings.risk.position_sizing_mode = "fixed_margin"
+    settings.risk.fixed_margin_pct = 10.0
+    settings.risk.fixed_leverage = 20.0
+    settings.risk.min_rr_ratio = 1.5
+    acc = {"daily_start_equity": 108.97, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+
+    # Reproduce exact #28 BTCUSDT case: Entry 50350, SL 48700, TP1 52100, TP2 53500 -> raw RR = 1.48:1 < 1.50:1
+    btc_dec = {
+        "action": "OPEN_LONG",
+        "symbol": "BTCUSDT",
+        "order_type": "LIMIT",
+        "selected_strategy": "TREND_PULLBACK",
+        "market_regime": "TRENDING_UP",
+        "entry_price": 50350.0,
+        "stop_loss": 48700.0,
+        "take_profit_1": 52100.0,
+        "take_profit_2": 53500.0,
+    }
+    audit = re.audit_decision(settings, btc_dec, acc, 108.97, 108.97, [], [], 50400.0, 350.0)
+    assert audit.approved is True
+    assert audit.sized_order is not None
+    assert audit.sized_order["rr_ratio"] >= 1.50
+    assert audit.sized_order["tp2_price"] > 53500.0
+    assert any("校准" in c["name"] for c in audit.checks)
+
+
+
 
 
 

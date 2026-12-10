@@ -169,7 +169,8 @@ class TradingConfig(BaseModel):
     top_n_market_cap: int = Field(default=50, ge=5, le=100)
     radar_top_k: int = Field(default=4, ge=1, le=8)
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
-    committee_interval_minutes: int = Field(default=60, ge=15, le=240)
+    committee_interval_minutes: int = Field(default=30, ge=10, le=240)
+    ai_aggression: Literal["conservative", "balanced", "active"] = "active"
     position_guard_enabled: bool = True
     position_guard_interval_minutes: int = Field(default=5, ge=1, le=30)
     position_guard_fast_trigger: bool = True

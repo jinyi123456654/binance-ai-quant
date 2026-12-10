@@ -882,6 +882,8 @@ function hydrateSettingsForms(s) {
   document.getElementById("radar_top_k").value = t.radar_top_k;
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
+  const aggSel = document.getElementById("ai_aggression");
+  if (aggSel) aggSel.value = t.ai_aggression || "active";
   const gInt = document.getElementById("position_guard_interval_minutes");
   if (gInt) gInt.value = String(t.position_guard_interval_minutes || 5);
   const gEn = document.getElementById("position_guard_enabled");
@@ -1216,6 +1218,7 @@ document.addEventListener("DOMContentLoaded", () => {
       radar_top_k: Number(document.getElementById("radar_top_k").value),
       committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
+      ai_aggression: document.getElementById("ai_aggression")?.value || "active",
       position_guard_enabled: Boolean(document.getElementById("position_guard_enabled")?.checked),
       position_guard_interval_minutes: Number(document.getElementById("position_guard_interval_minutes")?.value || 5),
       position_guard_fast_trigger: Boolean(document.getElementById("position_guard_fast_trigger")?.checked),

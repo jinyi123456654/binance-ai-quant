@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_10" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_11" />
 </head>
 <body>
   <div class="app-shell">
@@ -536,13 +536,21 @@
                   </div>
                   <div class="field-row">
                     <div class="field">
-                      <label for="committee_interval_minutes">定时会诊周期 (分钟)</label>
-                      <input type="number" id="committee_interval_minutes" min="15" max="240" />
+                      <label for="committee_interval_minutes">定时会诊周期 (分钟，推荐 20~30)</label>
+                      <input type="number" id="committee_interval_minutes" min="10" max="240" />
                     </div>
                     <div class="field">
                       <label for="limit_order_expiry_hours">限价单超时撤单 (小时)</label>
                       <input type="number" step="0.5" id="limit_order_expiry_hours" min="0.5" max="24" />
                     </div>
+                  </div>
+                  <div class="field">
+                    <label for="ai_aggression">AI 大总管出手频率 / 交易风格</label>
+                    <select id="ai_aggression">
+                      <option value="active">活跃高频波段（默认推荐 · 抓 15m/1H 顺势与突破，优先市价/近价成交，约 6~15 单/天）</option>
+                      <option value="balanced">均衡波段（常规 1H 波段节奏，约 3~6 单/天）</option>
+                      <option value="conservative">稳健狙击（只等极高确定性大机会，约 1~3 单/天）</option>
+                    </select>
                   </div>
                   <div class="section-divider">持仓高频 AI 哨兵（仅持有仓位时自动启动）</div>
                   <div class="field">
@@ -667,6 +675,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_10"></script>
+  <script src="/static/app.js?v=20261209_11"></script>
 </body>
 </html>

@@ -650,6 +650,9 @@ class TradingEngine:
     ) -> dict[str, Any]:
         """Run full pipeline: L1 Radar -> 5-Agent Vision Committee -> Hard Risk Audit -> Broker Execution -> Notify."""
         async with self._committee_lock:
+            if trigger_type in ("scheduled_1h", "alert_wakeup") and (time.time() - self._last_committee_ts) < 300:
+                logger.info("Skipping duplicate %s committee run (last run < 5m ago)", trigger_type)
+                return {"skipped": True, "reason": "刚刚完成一轮 AI 会诊，自动跳过重复触发"}
             settings = self.cfg_mgr.settings
             mode = settings.trading.mode
             if demo_mode and mode != "paper":
@@ -764,10 +767,15 @@ class TradingEngine:
                     exec_res = await self.paper_broker.execute_order(
                         settings, audit.sized_order, current_price, decision_id=session_id
                     )
+                    if audit.sized_order.get("action") == "CLOSE_POSITION" and exec_res.get("position_id"):
+                        self.schedule_post_trade_review(int(exec_res["position_id"]), exec_res.get("lesson_id"))
                 else:
                     exec_res = await self.binance_broker.execute_order(
                         settings, mode, audit.sized_order, decision_id=session_id
                     )
+                    if audit.sized_order.get("action") == "CLOSE_POSITION":
+                        for pid, lid in zip(exec_res.get("position_ids", []), exec_res.get("lesson_ids", [])):
+                            self.schedule_post_trade_review(int(pid), int(lid))
                 exec_summary = exec_res.get("summary", exec_summary)
                 # Update session execution summary
                 conn = await self.db._connect()

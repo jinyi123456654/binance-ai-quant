@@ -313,6 +313,12 @@ class TradingCommittee:
                     "current_price": b["tf_1h"]["price"],
                     "atr_1h": b["tf_1h"]["atr14"],
                     "atr_1h_pct": b["tf_1h"]["atr_pct"],
+                    "atr_15m": b["tf_15m"]["atr14"],
+                    "atr_15m_pct": b["tf_15m"]["atr_pct"],
+                    "rsi_15m": b["tf_15m"]["rsi14"],
+                    "ema_15m": b["tf_15m"]["ema_alignment"],
+                    "supports_15m": b["tf_15m"]["supports"],
+                    "resistances_15m": b["tf_15m"]["resistances"],
                     "supports_1h": b["tf_1h"]["supports"],
                     "resistances_1h": b["tf_1h"]["resistances"],
                     "supports_4h": b["tf_4h"]["supports"],
@@ -332,6 +338,7 @@ class TradingCommittee:
                 pending_orders=pending_orders,
                 recent_lessons=recent_lessons,
                 risk_rules=settings.risk.model_dump(),
+                ai_aggression=settings.trading.ai_aggression,
             )
             chief_res = await self.client.call_json(llm_cfg, chief_route, CHIEF_TRADER_SYSTEM, chief_prompt)
             _acc_usage("chief_trader", chief_res)

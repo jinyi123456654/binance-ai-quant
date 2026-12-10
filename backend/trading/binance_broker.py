@@ -166,7 +166,9 @@ class BinanceFuturesBroker:
             ccxt_sym = self._to_ccxt_symbol(sized_order["symbol"])
 
             if sized_order["action"] == "CLOSE_POSITION":
-                return await self._close_symbol_on_exchange(exchange, mode, sized_order["symbol"])
+                return await self._close_symbol_on_exchange(
+                    exchange, mode, sized_order["symbol"], reason="AI 大总管主动平仓", settings=settings
+                )
 
             side = sized_order["side"]
             ccxt_side = "buy" if side == "LONG" else "sell"

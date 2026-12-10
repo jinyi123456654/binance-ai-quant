@@ -21,6 +21,7 @@ STABLECOINS_AND_WRAPPED = {
     "USDL", "USR", "USDF", "USDG", "CUSD", "SUSD", "ZUSD", "XUSD", "EURS",
     "WBTC", "STETH", "WSTETH", "WETH", "WEETH", "CBETH", "RETH", "WBETH",
     "CBBTC", "JITOSOL", "BNSOL", "LEO", "FIGR_HELOC", "LBTC", "SOLVBTC",
+    "XAUT", "PAXG",
 }
 
 FALLBACK_TOP50: list[dict[str, Any]] = [
