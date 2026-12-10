@@ -50,6 +50,7 @@ class BinanceFuturesBroker:
                 "apiKey": api_key,
                 "secret": secret,
                 "enableRateLimit": True,
+                "aiohttp_trust_env": True,
                 "options": {"defaultType": "future", "adjustForTimeDifference": True},
             }
         )
