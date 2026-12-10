@@ -66,8 +66,50 @@ def compute_bollinger(series: pd.Series, period: int = 20, std_mult: float = 2.0
     return upper, mid, lower
 
 
+def compute_vwap(df: pd.DataFrame, window: int = 24) -> pd.Series:
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
+    vol = df["Volume"].replace(0, np.nan)
+    pv = (tp * vol).rolling(window, min_periods=1).sum()
+    vv = vol.rolling(window, min_periods=1).sum()
+    return (pv / vv).fillna(df["Close"])
+
+
+def compute_kdj(df: pd.DataFrame, n: int = 9) -> tuple[pd.Series, pd.Series, pd.Series]:
+    low_n = df["Low"].rolling(n, min_periods=1).min()
+    high_n = df["High"].rolling(n, min_periods=1).max()
+    rsv = ((df["Close"] - low_n) / (high_n - low_n).replace(0, np.nan) * 100.0).fillna(50.0)
+    k = rsv.ewm(alpha=1.0 / 3.0, adjust=False).mean()
+    d = k.ewm(alpha=1.0 / 3.0, adjust=False).mean()
+    j = 3.0 * k - 2.0 * d
+    return k, d, j
+
+
+def compute_supertrend(df: pd.DataFrame, period: int = 10, mult: float = 3.0) -> tuple[pd.Series, pd.Series]:
+    atr = compute_atr(df, period).bfill().fillna(df["Close"] * 0.01)
+    hl2 = (df["High"] + df["Low"]) / 2.0
+    upper_basic = (hl2 + mult * atr).to_numpy(dtype=float)
+    lower_basic = (hl2 - mult * atr).to_numpy(dtype=float)
+    close = df["Close"].to_numpy(dtype=float)
+    n = len(df)
+    upper = upper_basic.copy()
+    lower = lower_basic.copy()
+    direction = np.ones(n, dtype=int)  # 1 = BULL, -1 = BEAR
+    st = np.zeros(n, dtype=float)
+    for i in range(1, n):
+        upper[i] = upper_basic[i] if (upper_basic[i] < upper[i - 1] or close[i - 1] > upper[i - 1]) else upper[i - 1]
+        lower[i] = lower_basic[i] if (lower_basic[i] > lower[i - 1] or close[i - 1] < lower[i - 1]) else lower[i - 1]
+        if direction[i - 1] == 1:
+            direction[i] = -1 if close[i] < lower[i] else 1
+        else:
+            direction[i] = 1 if close[i] > upper[i] else -1
+        st[i] = lower[i] if direction[i] == 1 else upper[i]
+    if n > 0:
+        st[0] = lower[0]
+    return pd.Series(st, index=df.index), pd.Series(direction, index=df.index)
+
+
 def enrich_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Attach standard indicator columns onto a copy of OHLCV DataFrame."""
+    """Attach standard + crypto-pro indicator columns onto a copy of OHLCV DataFrame."""
     out = df.copy()
     close = out["Close"]
     out["ema9"] = compute_ema(close, 9)
@@ -79,8 +121,15 @@ def enrich_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     out["atr14"] = compute_atr(out, 14)
     out["adx14"] = compute_adx(out, 14)
     out["bb_upper"], out["bb_mid"], out["bb_lower"] = compute_bollinger(close, 20, 2.0)
+    out["vwap"] = compute_vwap(out, 24)
+    out["kdj_k"], out["kdj_d"], out["kdj_j"] = compute_kdj(out, 9)
+    out["supertrend"], out["supertrend_dir"] = compute_supertrend(out, 10, 3.0)
     out["vol_ma20"] = out["Volume"].rolling(20, min_periods=1).mean()
     out["vol_ratio"] = out["Volume"] / out["vol_ma20"].replace(0, np.nan)
+    if "taker_buy_base" in out.columns:
+        out["taker_buy_pct"] = (out["taker_buy_base"] / out["Volume"].replace(0, np.nan) * 100.0).clip(0.0, 100.0).fillna(50.0)
+    else:
+        out["taker_buy_pct"] = 50.0
     return out
 
 
@@ -226,15 +275,32 @@ def summarize_timeframe(df: pd.DataFrame, tf_label: str) -> dict[str, Any]:
     dist_sup_pct = round((price - ns) / price * 100.0, 2) if price > 0 else 0.0
     dist_res_pct = round((nr - price) / price * 100.0, 2) if price > 0 else 0.0
 
+    bb_upper_v = float(last["bb_upper"]) if pd.notna(last["bb_upper"]) else price * 1.02
+    bb_lower_v = float(last["bb_lower"]) if pd.notna(last["bb_lower"]) else price * 0.98
+    bb_mid_v = float(last["bb_mid"]) if pd.notna(last["bb_mid"]) else price
+    bb_pct_b = round((price - bb_lower_v) / max(bb_upper_v - bb_lower_v, 1e-9), 3)
+
+    macd_v = float(last["macd"])
+    prev_macd_v = float(prev["macd"])
+    near_zero = abs(macd_v) <= max(atr * 0.70, price * 0.0045)
     macd_cross = "无交叉"
-    if prev["macd"] <= prev["macd_signal"] and last["macd"] > last["macd_signal"]:
-        macd_cross = "刚金叉"
+    if prev_macd_v <= 0 and macd_v > 0:
+        macd_cross = "刚上穿0轴"
+    elif prev_macd_v >= 0 and macd_v < 0:
+        macd_cross = "刚下穿0轴"
+    elif prev["macd"] <= prev["macd_signal"] and last["macd"] > last["macd_signal"]:
+        macd_cross = "零轴附近金叉" if near_zero else "刚金叉"
     elif prev["macd"] >= prev["macd_signal"] and last["macd"] < last["macd_signal"]:
-        macd_cross = "刚死叉"
+        macd_cross = "零轴附近死叉" if near_zero else "刚死叉"
     elif last["macd_hist"] > 0:
         macd_cross = "多头动能区"
     else:
         macd_cross = "空头动能区"
+
+    st_dir_cur = int(last["supertrend_dir"]) if pd.notna(last["supertrend_dir"]) else 1
+    st_dir_prev = int(prev["supertrend_dir"]) if pd.notna(prev["supertrend_dir"]) else st_dir_cur
+    st_flip = "翻多" if (st_dir_prev == -1 and st_dir_cur == 1) else ("翻空" if (st_dir_prev == 1 and st_dir_cur == -1) else "")
+    taker3 = round(float(edf["taker_buy_pct"].tail(3).mean()), 1) if "taker_buy_pct" in edf.columns else 50.0
 
     return {
         "timeframe": tf_label,
@@ -248,10 +314,20 @@ def summarize_timeframe(df: pd.DataFrame, tf_label: str) -> dict[str, Any]:
         "atr14": _smart_round(atr),
         "atr_pct": round(atr_pct, 2),
         "macd_state": macd_cross,
+        "macd": round(macd_v, 6),
         "macd_hist": round(float(last["macd_hist"]), 6),
-        "bb_upper": _smart_round(float(last["bb_upper"])) if pd.notna(last["bb_upper"]) else _smart_round(price * 1.02),
-        "bb_lower": _smart_round(float(last["bb_lower"])) if pd.notna(last["bb_lower"]) else _smart_round(price * 0.98),
+        "bb_upper": _smart_round(bb_upper_v),
+        "bb_mid": _smart_round(bb_mid_v),
+        "bb_lower": _smart_round(bb_lower_v),
+        "bb_pct_b": bb_pct_b,
         "bb_width_pct": round(bb_width_pct, 2),
+        "vwap": _smart_round(float(last["vwap"]) if pd.notna(last["vwap"]) else price),
+        "kdj_k": round(float(last["kdj_k"]) if pd.notna(last["kdj_k"]) else 50.0, 1),
+        "kdj_d": round(float(last["kdj_d"]) if pd.notna(last["kdj_d"]) else 50.0, 1),
+        "kdj_j": round(float(last["kdj_j"]) if pd.notna(last["kdj_j"]) else 50.0, 1),
+        "supertrend_dir": "BULL" if st_dir_cur == 1 else "BEAR",
+        "supertrend_flip": st_flip,
+        "taker_buy_pct": taker3,
         "vol_ratio": round(float(last["vol_ratio"]) if pd.notna(last["vol_ratio"]) else 1.0, 2),
         "supports": sr["supports"],
         "resistances": sr["resistances"],

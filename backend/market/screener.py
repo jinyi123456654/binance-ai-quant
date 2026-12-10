@@ -231,6 +231,30 @@ class Top30Screener:
                     score += 14.0
                     signals.append(f"RSI超买({rsi:.0f})")
 
+                # 4B. Precision Indicator Triggers (BOLL deep break & MACD zero-line signals)
+                bb_pct_b = float(summary.get("bb_pct_b", 0.5))
+                if bb_pct_b <= -0.04:
+                    score += 18.0
+                    signals.append("BOLL深度破下轨")
+                elif bb_pct_b >= 1.04:
+                    score += 18.0
+                    signals.append("BOLL深度破上轨")
+                macd_st = str(summary.get("macd_state", ""))
+                if macd_st in ("刚上穿0轴", "刚下穿0轴", "零轴附近金叉", "零轴附近死叉"):
+                    score += 16.0
+                    signals.append(f"MACD{macd_st}")
+                st_flip = str(summary.get("supertrend_flip", ""))
+                if st_flip:
+                    score += 14.0
+                    signals.append(f"SuperTrend{st_flip}")
+                taker_pct = float(summary.get("taker_buy_pct", 50.0))
+                if taker_pct >= 62.0:
+                    score += 10.0
+                    signals.append(f"主动买盘{taker_pct:.0f}%")
+                elif taker_pct <= 38.0:
+                    score += 10.0
+                    signals.append(f"主动砸盘({taker_pct:.0f}%)")
+
                 # 5. Candlestick pattern bonus
                 if summary["patterns"]:
                     score += 14.0

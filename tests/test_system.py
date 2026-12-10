@@ -894,6 +894,151 @@ def test_risk_engine_rr_rounding_auto_calibration():
     assert any("校准" in c["name"] for c in audit.checks)
 
 
+def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+
+    from backend.config import ConfigManager
+    from backend.market.indicator_strategies import detect_indicator_signals, evaluate_binance_coin_intelligence
+    from backend.market.indicators import summarize_timeframe
+    from backend.trading.engine import TradingEngine
+
+    def make_df(closes: list[float], lows=None, highs=None, opens=None, vols=None, taker_ratio: float = 0.62) -> pd.DataFrame:
+        n = len(closes)
+        idx = pd.date_range("2026-12-01", periods=n, freq="15min", tz="UTC")
+        c = np.array(closes, dtype=float)
+        o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
+        h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.003
+        l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.997
+        v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
+        return pd.DataFrame(
+            {
+                "Open": o,
+                "High": h,
+                "Low": l,
+                "Close": c,
+                "Volume": v,
+                "quote_volume": v * c,
+                "taker_buy_base": v * taker_ratio,
+            },
+            index=idx,
+        )
+
+    # 1. BOLL Deep Lower-Band Reversion (LONG) with strong lower wick + strong taker buy ratio
+    boll_closes = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.6]
+    boll_opens = boll_closes[:-1] + [94.4]
+    boll_lows = [p * 0.997 for p in boll_closes[:-1]] + [92.8]
+    boll_highs = [p * 1.003 for p in boll_closes[:-1]] + [94.9]
+    df_boll_15m = make_df(boll_closes, lows=boll_lows, highs=boll_highs, opens=boll_opens, taker_ratio=0.64)
+    df_boll_1h = make_df([100.0] * 48 + [98.5, 96.0], taker_ratio=0.58)
+    sigs_boll = detect_indicator_signals("SOLUSDT", df_boll_15m, df_boll_1h)
+    assert any(s["strategy"] == "BOLL_EXTREME_REVERSION" and s["action"] == "OPEN_LONG" for s in sigs_boll)
+    b_sig = next(s for s in sigs_boll if s["strategy"] == "BOLL_EXTREME_REVERSION")
+    assert b_sig["taker_buy_pct"] >= 60.0
+    assert b_sig["vwap"] > 0
+    assert b_sig["stop_loss"] < b_sig["entry_price"] < b_sig["take_profit_1"] < b_sig["take_profit_2"]
+
+    # Check summarize_timeframe exposes VWAP, KDJ, SuperTrend, and Taker Buy Ratio
+    tf_sum = summarize_timeframe(df_boll_15m, "15m")
+    for k in ("vwap", "kdj_k", "kdj_d", "kdj_j", "supertrend_dir", "taker_buy_pct"):
+        assert k in tf_sum
+    assert tf_sum["taker_buy_pct"] >= 60.0
+
+    # 2. MACD Zero-Line Cross / Breakout (LONG) + SuperTrend Flip
+    # Gentle decline to pull MACD slightly negative, then crisp volume breakout above EMA20 crossing 0-line
+    wave = [100.0] * 25 + [99.8 - 0.12 * i for i in range(15)] + [98.2 + 0.16 * i for i in range(8)] + [99.8, 100.9]
+    vols = [1000.0] * 48 + [1800.0, 2600.0]
+    df_macd_15m = make_df(wave, vols=vols, taker_ratio=0.65)
+    df_macd_1h = make_df([99.5 + 0.03 * i for i in range(50)], taker_ratio=0.55)
+    sigs_wave = detect_indicator_signals("ETHUSDT", df_macd_15m, df_macd_1h)
+    assert len(sigs_wave) >= 1
+    assert any(
+        s["strategy"] in ("MACD_ZERO_CROSS", "MACD_ZERO_BREAKOUT", "SUPERTREND_KDJ") and s["action"] == "OPEN_LONG"
+        for s in sigs_wave
+    )
+
+    # 3. Binance Coin Intelligence Validator
+    ok_low_vol, _, msg_low = evaluate_binance_coin_intelligence(
+        b_sig, {"quote_volume_24h": 5_000_000, "circulating_ratio": 0.9}, {"funding_rate_pct": 0.01}
+    )
+    assert ok_low_vol is False and "成交额过低" in msg_low
+
+    ok_crowded, _, msg_crowd = evaluate_binance_coin_intelligence(
+        b_sig, {"quote_volume_24h": 200_000_000, "circulating_ratio": 0.9}, {"funding_rate_pct": 0.08}
+    )
+    assert ok_crowded is False and "拥挤" in msg_crowd
+
+    ok_good, score_good, msg_good = evaluate_binance_coin_intelligence(
+        b_sig,
+        {"quote_volume_24h": 250_000_000, "circulating_ratio": 0.92},
+        {"funding_rate_pct": -0.015, "oi_change_4h_pct": 4.2, "top_long_short_ratio": 1.1},
+    )
+    assert ok_good is True and score_good >= 80.0 and "负费率" in msg_good
+
+    # 4. Full End-to-End Auto-Direct Execution via TradingEngine
+    async def _run():
+        cm = ConfigManager(tmp_path / "ind_settings.json")
+        cm.update(
+            {
+                "trading": {
+                    "mode": "paper",
+                    "initial_paper_balance": 1000.0,
+                    "indicator_engine_enabled": True,
+                    "indicator_execution_mode": "auto_direct",
+                },
+                "risk": {
+                    "position_sizing_mode": "fixed_margin",
+                    "fixed_margin_pct": 10.0,
+                    "fixed_leverage": 20.0,
+                    "btc_trend_guard_enabled": False,
+                    "macro_blackout_enabled": False,
+                },
+            }
+        )
+        test_db = Database(tmp_path / "ind.db")
+        await test_db.init()
+        await test_db.ensure_account("paper", 1000.0)
+        await test_db.save_radar_scan(
+            universe_size=1,
+            btc_price=95000.0,
+            btc_change_24h=0.8,
+            top_candidates=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 260_000_000, "circulating_ratio": 0.9, "score": 88.0}],
+            all_scores=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 260_000_000, "circulating_ratio": 0.9, "score": 88.0}],
+        )
+
+        eng = TradingEngine(cfg_mgr=cm, database=test_db)
+
+        async def fake_get_klines(sym: str, interval: str = "1h", limit: int = 60):
+            return df_boll_15m if interval == "15m" else df_boll_1h
+
+        async def fake_get_deriv(sym: str):
+            return {"funding_rate_pct": -0.01, "oi_change_4h_pct": 3.5, "top_long_short_ratio": 1.05}
+
+        eng.market.get_klines = fake_get_klines
+        eng.market.get_derivatives_metrics = fake_get_deriv
+
+        res = await eng.run_indicator_strategy_scan(force=True)
+        assert res["status"] == "executed"
+        assert res["risk_passed"] is True
+        assert res["chosen_symbol"] == "SOLUSDT"
+        assert res["action"] == "OPEN_LONG"
+
+        positions = await test_db.get_open_positions("paper")
+        assert len(positions) == 1
+        assert positions[0]["symbol"] == "SOLUSDT"
+        assert positions[0]["strategy"] == "BOLL_EXTREME_REVERSION"
+        assert 95.0 <= float(positions[0]["margin_usdt"]) <= 105.0  # 10% of $1000
+
+        sessions = await test_db.get_committee_sessions(limit=5)
+        assert len(sessions) == 1
+        assert sessions[0]["trigger_type"] == "indicator_direct"
+        assert sessions[0]["token_usage"].get("total_tokens") == 0
+        await eng.stop()
+
+    asyncio.run(_run())
+
+
+
 
 
 

@@ -272,6 +272,16 @@ async def trigger_radar() -> dict[str, Any]:
     return {"ok": True, "scan": scan}
 
 
+@app.post("/api/actions/indicator-scan")
+async def trigger_indicator_scan() -> dict[str, Any]:
+    try:
+        result = await engine.run_indicator_strategy_scan(force=True)
+        return {"ok": True, "result": result}
+    except Exception as exc:
+        logger.exception("Manual indicator strategy scan failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"指标策略扫描失败: {exc}") from exc
+
+
 @app.post("/api/actions/committee")
 async def trigger_committee(req: CommitteeRunRequest) -> dict[str, Any]:
     if req.demo_mode and config_manager.settings.trading.mode != "paper":

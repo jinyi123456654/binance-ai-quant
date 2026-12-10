@@ -222,9 +222,9 @@ class BinanceMarketClient:
             )
             df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
             df = df.set_index("timestamp")
-            for col in ["Open", "High", "Low", "Close", "Volume", "quote_volume"]:
+            for col in ["Open", "High", "Low", "Close", "Volume", "quote_volume", "taker_buy_base"]:
                 df[col] = df[col].astype(float)
-            return df[["Open", "High", "Low", "Close", "Volume", "quote_volume"]]
+            return df[["Open", "High", "Low", "Close", "Volume", "quote_volume", "taker_buy_base"]]
 
         # Fallback: OKX candles
         okx_bar_map = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}

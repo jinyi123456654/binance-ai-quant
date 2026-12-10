@@ -18,6 +18,8 @@ from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
 from backend.live_state import live_hub
 from backend.market.binance_data import BinanceMarketClient, market_client
+from backend.market.indicator_strategies import detect_indicator_signals, evaluate_binance_coin_intelligence
+from backend.market.indicators import compute_atr
 from backend.market.news_macro import NewsMacroService, news_macro_service
 from backend.market.screener import Top30Screener
 from backend.notify.notifier import Notifier, notifier
@@ -29,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 class TradingEngine:
-    """Coordinates Top-30 screening, 5-agent AI committee, deterministic risk checks, brokers, and scheduler."""
+    """Coordinates Top-N screening, 5-agent AI committee, precision indicator engine, deterministic risk checks, brokers, and scheduler."""
 
     def __init__(
         self,
@@ -55,9 +57,11 @@ class TradingEngine:
         self.scheduler = AsyncIOScheduler(timezone="UTC")
         self._committee_lock = asyncio.Lock()
         self._guard_lock = asyncio.Lock()
+        self._indicator_lock = asyncio.Lock()
         self._last_committee_ts: float = 0.0
         self._last_guard_ai_ts: float = 0.0
         self._last_reverse_ts: dict[str, float] = {}
+        self._last_indicator_reject: dict[tuple[str, str, str], float] = {}
         self._last_snapshot_ts: float = 0.0
         self._started = False
 
@@ -86,6 +90,13 @@ class TradingEngine:
             max_instances=1,
         )
         self.scheduler.add_job(
+            self.scheduled_indicator_job,
+            "interval",
+            minutes=settings.trading.indicator_scan_interval_minutes,
+            id="indicator_scan",
+            max_instances=1,
+        )
+        self.scheduler.add_job(
             self.scheduled_radar_job,
             "interval",
             minutes=settings.trading.radar_interval_minutes,
@@ -105,15 +116,18 @@ class TradingEngine:
         self.sync_agent_models()
         self._refresh_schedule_times()
         self.cleanup_old_charts()
-        live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 自动巡航与持仓哨兵守护")
-        await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 自动监控状态")
+        live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 AI+指标双引擎巡航守护")
+        await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 AI 投委会 + 经典指标双引擎自动监控状态")
 
     def reschedule_jobs(self) -> None:
-        """Hot-reload APScheduler radar/committee intervals immediately when changed via Web UI."""
+        """Hot-reload APScheduler radar/committee/indicator intervals immediately when changed via Web UI."""
         if not self._started:
             return
         settings = self.cfg_mgr.settings
         try:
+            self.scheduler.reschedule_job(
+                "indicator_scan", trigger="interval", minutes=settings.trading.indicator_scan_interval_minutes
+            )
             self.scheduler.reschedule_job(
                 "radar_scan", trigger="interval", minutes=settings.trading.radar_interval_minutes
             )
@@ -435,6 +449,404 @@ class TradingEngine:
         except Exception as exc:
             logger.exception("Scheduled committee job error: %s", exc)
             await self.db.log_event("ERROR", "COMMITTEE", f"AI 投委会定时巡检异常: {exc}")
+
+    async def scheduled_indicator_job(self) -> None:
+        settings = self.cfg_mgr.settings
+        if settings.trading.paused or not settings.trading.indicator_engine_enabled:
+            return
+        if self._committee_lock.locked() or self._indicator_lock.locked():
+            return
+        try:
+            await self.run_indicator_strategy_scan(force=False)
+        except Exception as exc:
+            logger.warning("Scheduled indicator strategy scan warning: %s", exc)
+
+    async def run_indicator_strategy_scan(self, force: bool = False) -> dict[str, Any]:
+        """Dual-Engine Precision Indicator Scanner: BOLL / MACD zero-line / RSI wick / SuperTrend+KDJ + Binance derivatives."""
+        async with self._indicator_lock:
+            settings = self.cfg_mgr.settings
+            if not force and (settings.trading.paused or not settings.trading.indicator_engine_enabled):
+                return {"status": "disabled", "scanned": 0, "signals_found": [], "executed": None, "summary": "经典指标直驱引擎已关闭或系统已暂停"}
+
+            enabled_flags = {
+                "boll_reversion": settings.trading.strat_boll_reversion,
+                "macd_zero_cross": settings.trading.strat_macd_zero_cross,
+                "macd_zero_breakout": settings.trading.strat_macd_zero_breakout,
+                "rsi_wick_reversal": settings.trading.strat_rsi_wick_reversal,
+                "supertrend_kdj": settings.trading.strat_supertrend_kdj,
+            }
+            if not any(enabled_flags.values()):
+                return {"status": "no_strategies_enabled", "scanned": 0, "signals_found": [], "executed": None, "summary": "请在设置中至少勾选一个指标策略"}
+
+            t0 = time.perf_counter()
+            mode = settings.trading.mode
+            open_positions = await self.db.get_open_positions(mode)
+            pending_orders = await self.db.get_pending_orders(mode)
+            busy_syms = {p["symbol"] for p in open_positions} | {o["symbol"] for o in pending_orders}
+            blacklist = {s.upper() for s in settings.trading.symbol_blacklist}
+
+            # Reuse fresh radar scan (< 35 min) or run one if missing/stale
+            latest_radar = await self.db.get_latest_radar_scan()
+            radar_fresh = False
+            if latest_radar and latest_radar.get("all_scores"):
+                try:
+                    age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(latest_radar["timestamp"])).total_seconds()
+                    radar_fresh = age_sec < 2100
+                except Exception:
+                    radar_fresh = True
+            scan_data = latest_radar if radar_fresh else await self.run_radar_scan()
+            all_scores = scan_data.get("all_scores") or []
+
+            pool = [
+                c
+                for c in all_scores
+                if c.get("symbol") and c["symbol"] not in busy_syms and c["symbol"] not in blacklist
+            ][:15]
+            if not pool:
+                return {"status": "empty_pool", "scanned": 0, "signals_found": [], "executed": None, "summary": "当前无可扫描候选币种（可能均已持仓）"}
+
+            live_hub.set_node(
+                "radar",
+                "working",
+                f"经典指标直驱引擎正在扫描 {len(pool)} 个热点币种 15m+1H（BOLL/MACD零轴/RSI/SuperTrend+KDJ）...",
+                model="Quant-5-Strategy",
+                log_level="INFO",
+            )
+
+            sem = asyncio.Semaphore(6)
+
+            async def scan_symbol(item: dict[str, Any]) -> dict[str, Any] | None:
+                sym = item["symbol"]
+                async with sem:
+                    try:
+                        df15, df1h = await asyncio.gather(
+                            self.market.get_klines(sym, "15m", 60),
+                            self.market.get_klines(sym, "1h", 60),
+                        )
+                        sigs = detect_indicator_signals(sym, df15, df1h, enabled=enabled_flags)
+                        if not sigs:
+                            return None
+                        top_sig = sigs[0]
+                        atr_series = compute_atr(df1h, 14)
+                        atr_1h = float(atr_series.iloc[-1]) if len(atr_series) and atr_series.iloc[-1] > 0 else float(top_sig["entry_price"]) * 0.012
+                        deriv = await self.market.get_derivatives_metrics(sym)
+                        intel_ok, final_score, intel_note = evaluate_binance_coin_intelligence(top_sig, item, deriv)
+                        return {
+                            "symbol": sym,
+                            "signal": top_sig,
+                            "radar_item": item,
+                            "derivatives": deriv,
+                            "atr_1h": atr_1h,
+                            "intel_passed": intel_ok,
+                            "final_score": final_score,
+                            "intel_summary": intel_note,
+                        }
+                    except Exception as exc:
+                        logger.debug("Indicator scan skipped %s: %s", sym, exc)
+                        return None
+
+            raw_hits = await asyncio.gather(*(scan_symbol(c) for c in pool))
+            detected = [h for h in raw_hits if h is not None]
+            passed = [h for h in detected if h["intel_passed"]]
+            passed.sort(key=lambda h: h["final_score"], reverse=True)
+
+            compact_found = [
+                {
+                    "symbol": h["symbol"],
+                    "strategy": h["signal"]["strategy_cn"],
+                    "action": h["signal"]["action"],
+                    "score": h["final_score"],
+                    "intel_passed": h["intel_passed"],
+                    "intel_summary": h["intel_summary"],
+                    "tag": h["signal"]["tag"],
+                }
+                for h in detected
+            ]
+
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
+            if not passed:
+                msg = (
+                    f"扫完 {len(pool)} 币，捕捉 {len(detected)} 个指标形态但未通过币安资金面/流动性校验"
+                    if detected
+                    else f"扫完 {len(pool)} 币，暂未触发 BOLL/MACD零轴/RSI/SuperTrend 建仓信号"
+                )
+                live_hub.set_node(
+                    "radar",
+                    "done",
+                    msg[:95],
+                    detail="零 Token 消耗 · 下次 5m 自动复扫",
+                    model="Quant-5-Strategy",
+                    duration_ms=elapsed_ms,
+                    log_level="INFO",
+                )
+                if force:
+                    await self.db.log_event("INFO", "INDICATOR", msg, {"signals": compact_found})
+                return {
+                    "status": "no_signal",
+                    "scanned": len(pool),
+                    "signals_found": compact_found,
+                    "executed": None,
+                    "summary": msg,
+                }
+
+            best = passed[0]
+            sig_names = " · ".join(f"{h['symbol'].replace('USDT','')}({h['signal']['tag']})" for h in passed[:3])
+            live_hub.set_node(
+                "radar",
+                "done",
+                f"经典指标命中 {len(passed)} 个高胜率机会: {sig_names}"[:95],
+                detail=f"首选 {best['symbol']} 评分 {best['final_score']} · {best['intel_summary'][:60]}",
+                model="Quant-5-Strategy",
+                duration_ms=elapsed_ms,
+                log_level="INFO",
+            )
+
+            # Route A: Delegate to 5-Agent AI Committee with indicator hits prioritized
+            if settings.trading.indicator_execution_mode == "ai_confirm":
+                if settings.trading.paused:
+                    return {
+                        "status": "paused",
+                        "scanned": len(pool),
+                        "signals_found": compact_found,
+                        "executed": None,
+                        "summary": f"已发现 {best['symbol']}（{best['signal']['strategy_cn']}），但当前系统已暂停自动开单",
+                    }
+                priority_items = [h["radar_item"] for h in passed[: settings.trading.radar_top_k]]
+                seen_s = {c["symbol"] for c in priority_items}
+                for c in scan_data.get("top_candidates") or []:
+                    if c["symbol"] not in seen_s and len(priority_items) < settings.trading.radar_top_k:
+                        priority_items.append(c)
+                        seen_s.add(c["symbol"])
+                boosted_scan = dict(scan_data)
+                boosted_scan["top_candidates"] = priority_items
+                await self.db.log_event(
+                    "INFO",
+                    "INDICATOR",
+                    f"指标策略命中 {best['symbol']} ({best['signal']['strategy_cn']})，移交 5 智能体 AI 投委会复核",
+                    {"signals": compact_found},
+                )
+                comm_res = await self.run_committee_cycle(trigger_type="indicator_wakeup", precomputed_scan=boosted_scan)
+                return {
+                    "status": "delegated_to_ai",
+                    "scanned": len(pool),
+                    "signals_found": compact_found,
+                    "committee_result": comm_res,
+                    "executed": comm_res.get("execution_result"),
+                    "summary": f"指标命中 {best['symbol']} ({best['signal']['strategy_cn']})，已移交 AI 投委会: {comm_res.get('execution_summary', '')}",
+                }
+
+            # Route B (Default): Auto-Direct execution through full RiskEngine + Binance Futures broker
+            if settings.trading.paused:
+                return {
+                    "status": "paused",
+                    "scanned": len(pool),
+                    "signals_found": compact_found,
+                    "executed": None,
+                    "summary": f"指标命中 {best['symbol']}（{best['signal']['strategy_cn']}，综合 {best['final_score']} 分），因已暂停自动开单未下单",
+                }
+
+            account_summary = await self.get_account_summary()
+            acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+            btc_guard = await self._compute_btc_guard_context()
+            macro_blackout = (
+                self.news_svc.check_macro_blackout(window_minutes=settings.risk.macro_blackout_minutes)
+                if settings.risk.macro_blackout_enabled
+                else None
+            )
+
+            chosen_hit = best
+            chosen_decision: dict[str, Any] | None = None
+            chosen_audit = None
+
+            for cand in passed[:3]:
+                s_obj = cand["signal"]
+                c_sym = cand["symbol"]
+                c_dec = {
+                    "action": s_obj["action"],
+                    "symbol": c_sym,
+                    "order_type": s_obj.get("order_type", "MARKET"),
+                    "selected_strategy": s_obj["strategy"],
+                    "market_regime": s_obj.get("market_regime", "RANGING"),
+                    "entry_price": s_obj["entry_price"],
+                    "stop_loss": s_obj["stop_loss"],
+                    "take_profit_1": s_obj["take_profit_1"],
+                    "take_profit_2": s_obj["take_profit_2"],
+                    "confidence": int(round(cand["final_score"])),
+                    "reasoning": (
+                        f"[经典指标直驱 · {s_obj['strategy_cn']}] {s_obj['reason']} | "
+                        f"币安合约情报: {cand['intel_summary']} (综合评分 {cand['final_score']}/100)"
+                    ),
+                }
+                sym_cd = await self.db.get_recent_symbol_loss(mode, c_sym, settings.risk.symbol_loss_cooldown_hours)
+                c_audit = self.risk.audit_decision(
+                    settings=settings,
+                    decision=c_dec,
+                    account_state=acc_row,
+                    equity=account_summary["equity"],
+                    available_balance=account_summary["available_balance"],
+                    open_positions=open_positions,
+                    pending_orders=pending_orders,
+                    current_price=float(s_obj["entry_price"]),
+                    atr_1h=float(cand["atr_1h"]),
+                    macro_blackout=macro_blackout,
+                    btc_guard_context=btc_guard,
+                    funding_rate_pct=cand["derivatives"].get("funding_rate_pct"),
+                    symbol_cooldown_info=sym_cd,
+                )
+                if chosen_audit is None:
+                    chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
+                if c_audit.approved:
+                    chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
+                    break
+
+            assert chosen_decision is not None and chosen_audit is not None
+            sym = chosen_hit["symbol"]
+            sig = chosen_hit["signal"]
+            deriv = chosen_hit["derivatives"]
+            action = chosen_decision["action"]
+
+            # Avoid spamming committee_sessions every 5 min with identical blocked signal during background scans
+            reject_key = (sym, sig["strategy"], sig["side"])
+            now_ts = time.time()
+            if not chosen_audit.approved and not force and (now_ts - self._last_indicator_reject.get(reject_key, 0.0)) < 1800:
+                msg = f"指标信号 {sym}({sig['strategy_cn']}) 仍被风控拦截: {chosen_audit.rejection_reason}"
+                live_hub.set_node("risk_executor", "blocked", msg[:95], log_level="WARN")
+                return {
+                    "status": "risk_blocked_dedup",
+                    "scanned": len(pool),
+                    "signals_found": compact_found,
+                    "risk_passed": False,
+                    "executed": None,
+                    "summary": msg,
+                }
+            if not chosen_audit.approved:
+                self._last_indicator_reject[reject_key] = now_ts
+
+            exec_summary = f"指标直驱被铁血风控拦截: {chosen_audit.rejection_reason}" if not chosen_audit.approved else "准备执行指标直驱开单..."
+            session_id = await self.db.save_committee_session(
+                {
+                    "mode": mode,
+                    "trigger_type": "indicator_direct",
+                    "candidate_symbols": [h["symbol"] for h in passed[:4]],
+                    "chosen_symbol": sym,
+                    "market_regime": chosen_decision["market_regime"],
+                    "selected_strategy": sig["strategy"],
+                    "action": action,
+                    "confidence": chosen_decision["confidence"],
+                    "chart_paths": {},
+                    "technical_reports": {
+                        sym: {
+                            "bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
+                            "tech_score": sig["confidence"],
+                            "chart_pattern": sig["strategy_cn"],
+                            "ideal_entry_zone": f"现价 {sig['entry_price']:g}（VWAP={sig.get('vwap', '-')} · 主动买盘={sig.get('taker_buy_pct', 50)}%）",
+                            "summary": sig["reason"],
+                        }
+                    },
+                    "derivatives_reports": {
+                        sym: {
+                            "flow_bias": "BULLISH" if sig["side"] == "LONG" else "BEARISH",
+                            "crowding_risk": "LOW" if chosen_hit["intel_passed"] else "HIGH",
+                            "oi_interpretation": f"4H OI变化: {deriv.get('oi_change_4h_pct', '--')}% · 资金费率: {deriv.get('funding_rate_pct', '--')}%",
+                            "tokenomics_note": f"24H成交额 ${chosen_hit['radar_item'].get('quote_volume_24h', 0) / 1e6:.1f}M · 流通率 {chosen_hit['radar_item'].get('circulating_ratio', 1.0) * 100:.0f}%",
+                            "summary": chosen_hit["intel_summary"],
+                        }
+                    },
+                    "news_report": {
+                        "macro_regime": "BLACKOUT" if (macro_blackout and macro_blackout.get("active")) else "NORMAL",
+                        "sentiment_score": 0,
+                        "event_risk_warning": "宏观数据禁开窗生效" if (macro_blackout and macro_blackout.get("active")) else "无重大宏观禁开事件",
+                        "summary": f"经典指标直驱引擎（零 LLM Token 消耗，全程遵循铁血风控与 {btc_guard.get('summary', '')}）",
+                    },
+                    "challenger_report": {
+                        "overall_risk_level": "LOW" if chosen_audit.approved else "HIGH",
+                        "top_threats": [chosen_audit.rejection_reason] if not chosen_audit.approved else [f"已通过币安流动性/费率/OI/主动买盘及 BTC 趋势校验"],
+                        "recommended_caution": "严格执行交易所硬止损 + TP1 移保本 + ATR 动态追踪止盈 + 持仓哨兵监控",
+                    },
+                    "chief_decision": chosen_decision,
+                    "risk_passed": chosen_audit.approved,
+                    "risk_audit": chosen_audit.to_dict(),
+                    "execution_summary": exec_summary,
+                    "latency_ms": int((time.perf_counter() - t0) * 1000),
+                    "models_used": {"technical_vision": "Quant-5-Indicator", "derivatives_flow": "Binance-Live-Intel", "chief_trader": "Auto-Direct-Engine"},
+                    "token_usage": {"total_tokens": 0},
+                }
+            )
+
+            exec_res: dict[str, Any] | None = None
+            if chosen_audit.approved and chosen_audit.sized_order:
+                if mode == "paper":
+                    exec_res = await self.paper_broker.execute_order(
+                        settings, chosen_audit.sized_order, float(sig["entry_price"]), decision_id=session_id
+                    )
+                else:
+                    exec_res = await self.binance_broker.execute_order(
+                        settings, mode, chosen_audit.sized_order, decision_id=session_id
+                    )
+                exec_summary = exec_res.get("summary", exec_summary)
+                conn = await self.db._connect()
+                try:
+                    await conn.execute(
+                        "UPDATE committee_sessions SET execution_summary = ? WHERE id = ?",
+                        (exec_summary, session_id),
+                    )
+                    await conn.commit()
+                finally:
+                    await conn.close()
+
+                if mode == "paper":
+                    s_after = await self.paper_broker.get_account_summary(settings)
+                    await self.db.add_equity_snapshot(
+                        "paper",
+                        s_after["wallet_balance"],
+                        s_after["unrealized_pnl"],
+                        s_after["equity"],
+                        len(await self.db.get_open_positions("paper")),
+                    )
+
+                if settings.notify.notify_on_trade:
+                    so = chosen_audit.sized_order
+                    color = "green" if so.get("side") == "LONG" else "red"
+                    lines = [
+                        f"**引擎**: `经典指标直驱` | **战法**: `{sig['strategy_cn']}` | **模式**: `{mode.upper()}`",
+                        f"**执行结果**: {exec_summary}",
+                        f"**点位**: 入场 `{so.get('entry_price')}` | 止损 `{so.get('stop_loss')}` | TP1 `{so.get('tp1_price')}` | TP2 `{so.get('tp2_price')}`",
+                        f"**风控核算**: 杠杆 `{so.get('leverage', 1)}x` | 盈亏比 `{so.get('rr_ratio', 0)}:1` | 主动买盘 `{sig.get('taker_buy_pct', 50)}%`",
+                        f"**触发依据**: {sig['reason']}",
+                        f"**币安资金面**: {chosen_hit['intel_summary']}",
+                    ]
+                    await self.notify.send_alert(
+                        settings.notify,
+                        f"指标直驱开单 | {sym} {so.get('side', '')} ({sig['strategy_cn']})",
+                        lines,
+                        color=color,
+                    )
+
+            live_hub.set_node(
+                "risk_executor",
+                "done" if chosen_audit.approved else "blocked",
+                exec_summary[:95],
+                detail=f"指标直驱 · {sig['strategy_cn']} · 20s 实时盯盘守护中",
+                log_level="INFO" if chosen_audit.approved else "WARN",
+            )
+            await self.db.log_event(
+                "INFO" if chosen_audit.approved else "WARN",
+                "INDICATOR",
+                f"指标直驱 #{session_id} | {action} {sym} ({sig['strategy_cn']}) | 风控: {'通过' if chosen_audit.approved else '拦截'} | {exec_summary}",
+            )
+            return {
+                "status": "executed" if chosen_audit.approved else "risk_blocked",
+                "session_id": session_id,
+                "scanned": len(pool),
+                "signals_found": compact_found,
+                "chosen_symbol": sym,
+                "action": action,
+                "strategy": sig["strategy_cn"],
+                "risk_passed": chosen_audit.approved,
+                "execution_summary": exec_summary,
+                "executed": exec_res,
+                "summary": exec_summary,
+            }
 
     async def scheduled_position_guard_job(self) -> None:
         settings = self.cfg_mgr.settings

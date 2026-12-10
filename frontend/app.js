@@ -884,6 +884,21 @@ function hydrateSettingsForms(s) {
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
   const aggSel = document.getElementById("ai_aggression");
   if (aggSel) aggSel.value = t.ai_aggression || "active";
+  const indMode = document.getElementById("indicator_execution_mode");
+  if (indMode) indMode.value = t.indicator_execution_mode || "auto_direct";
+  const indInt = document.getElementById("indicator_scan_interval_minutes");
+  if (indInt) indInt.value = String(t.indicator_scan_interval_minutes || 5);
+  [
+    "indicator_engine_enabled",
+    "strat_boll_reversion",
+    "strat_macd_zero_cross",
+    "strat_macd_zero_breakout",
+    "strat_rsi_wick_reversal",
+    "strat_supertrend_kdj",
+  ].forEach((k) => {
+    const el = document.getElementById(k);
+    if (el) el.checked = t[k] !== undefined ? Boolean(t[k]) : true;
+  });
   const gInt = document.getElementById("position_guard_interval_minutes");
   if (gInt) gInt.value = String(t.position_guard_interval_minutes || 5);
   const gEn = document.getElementById("position_guard_enabled");
@@ -1031,6 +1046,24 @@ document.addEventListener("DOMContentLoaded", () => {
       const res = await api("/api/actions/radar", { method: "POST" });
       showToast(`雷达扫描完成：已评估 ${res.scan.universe_size} 个非稳定币种`);
       await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-run-indicator")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    showToast("正在执行 5 大经典指标（BOLL / MACD 零轴 / RSI 针 / SuperTrend+KDJ）+ 币安资金面全网扫描...");
+    try {
+      const res = await api("/api/actions/indicator-scan", { method: "POST" });
+      const r = res.result || {};
+      showToast(r.summary || "指标扫描完成");
+      if (r.session_id) STATE.selectedSessionId = r.session_id;
+      await refreshDashboard();
+      if (r.session_id) await loadSessions();
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -1219,6 +1252,14 @@ document.addEventListener("DOMContentLoaded", () => {
       committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
       ai_aggression: document.getElementById("ai_aggression")?.value || "active",
+      indicator_engine_enabled: Boolean(document.getElementById("indicator_engine_enabled")?.checked),
+      indicator_execution_mode: document.getElementById("indicator_execution_mode")?.value || "auto_direct",
+      indicator_scan_interval_minutes: Number(document.getElementById("indicator_scan_interval_minutes")?.value || 5),
+      strat_boll_reversion: Boolean(document.getElementById("strat_boll_reversion")?.checked),
+      strat_macd_zero_cross: Boolean(document.getElementById("strat_macd_zero_cross")?.checked),
+      strat_macd_zero_breakout: Boolean(document.getElementById("strat_macd_zero_breakout")?.checked),
+      strat_rsi_wick_reversal: Boolean(document.getElementById("strat_rsi_wick_reversal")?.checked),
+      strat_supertrend_kdj: Boolean(document.getElementById("strat_supertrend_kdj")?.checked),
       position_guard_enabled: Boolean(document.getElementById("position_guard_enabled")?.checked),
       position_guard_interval_minutes: Number(document.getElementById("position_guard_interval_minutes")?.value || 5),
       position_guard_fast_trigger: Boolean(document.getElementById("position_guard_fast_trigger")?.checked),

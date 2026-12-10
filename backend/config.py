@@ -171,6 +171,14 @@ class TradingConfig(BaseModel):
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
     committee_interval_minutes: int = Field(default=30, ge=10, le=240)
     ai_aggression: Literal["conservative", "balanced", "active"] = "active"
+    indicator_engine_enabled: bool = True
+    indicator_execution_mode: Literal["auto_direct", "ai_confirm"] = "auto_direct"
+    indicator_scan_interval_minutes: int = Field(default=5, ge=3, le=30)
+    strat_boll_reversion: bool = True
+    strat_macd_zero_cross: bool = True
+    strat_macd_zero_breakout: bool = True
+    strat_rsi_wick_reversal: bool = True
+    strat_supertrend_kdj: bool = True
     position_guard_enabled: bool = True
     position_guard_interval_minutes: int = Field(default=5, ge=1, le=30)
     position_guard_fast_trigger: bool = True
