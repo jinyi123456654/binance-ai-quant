@@ -1033,6 +1033,25 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
         assert len(sessions) == 1
         assert sessions[0]["trigger_type"] == "indicator_direct"
         assert sessions[0]["token_usage"].get("total_tokens") == 0
+
+        # 5. Unified 1-click run_full_cycle: Radar -> Indicator Direct executes immediately without duplicate LLM call
+        await eng.paper_broker.close_position(cm.settings, positions[0]["id"], float(b_sig["entry_price"]), reason="test_reset")
+
+        async def fake_run_radar():
+            return {
+                "universe_size": 1,
+                "btc_price": 95000.0,
+                "btc_change_24h": 0.8,
+                "top_candidates": [{"symbol": "ETHUSDT", "base": "ETH", "quote_volume_24h": 300_000_000, "circulating_ratio": 1.0, "score": 90.0}],
+                "all_scores": [{"symbol": "ETHUSDT", "base": "ETH", "quote_volume_24h": 300_000_000, "circulating_ratio": 1.0, "score": 90.0}],
+            }
+
+        eng.run_radar_scan = fake_run_radar
+        full_res = await eng.run_full_cycle()
+        assert full_res["status"] == "indicator_executed"
+        assert full_res["stage"] == "indicator_direct"
+        assert full_res["committee"] is None
+        assert "全流程完成" in full_res["summary"]
         await eng.stop()
 
     asyncio.run(_run())

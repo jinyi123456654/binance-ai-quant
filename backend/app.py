@@ -282,6 +282,16 @@ async def trigger_indicator_scan() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"指标策略扫描失败: {exc}") from exc
 
 
+@app.post("/api/actions/full-cycle")
+async def trigger_full_cycle() -> dict[str, Any]:
+    try:
+        result = await engine.run_full_cycle()
+        return {"ok": True, "result": result}
+    except Exception as exc:
+        logger.exception("Manual full cycle failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"全流程巡检失败: {exc}") from exc
+
+
 @app.post("/api/actions/committee")
 async def trigger_committee(req: CommitteeRunRequest) -> dict[str, Any]:
     if req.demo_mode and config_manager.settings.trading.mode != "paper":

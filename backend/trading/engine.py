@@ -461,7 +461,11 @@ class TradingEngine:
         except Exception as exc:
             logger.warning("Scheduled indicator strategy scan warning: %s", exc)
 
-    async def run_indicator_strategy_scan(self, force: bool = False) -> dict[str, Any]:
+    async def run_indicator_strategy_scan(
+        self,
+        force: bool = False,
+        precomputed_scan: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Dual-Engine Precision Indicator Scanner: BOLL / MACD zero-line / RSI wick / SuperTrend+KDJ + Binance derivatives."""
         async with self._indicator_lock:
             settings = self.cfg_mgr.settings
@@ -485,16 +489,19 @@ class TradingEngine:
             busy_syms = {p["symbol"] for p in open_positions} | {o["symbol"] for o in pending_orders}
             blacklist = {s.upper() for s in settings.trading.symbol_blacklist}
 
-            # Reuse fresh radar scan (< 35 min) or run one if missing/stale
-            latest_radar = await self.db.get_latest_radar_scan()
-            radar_fresh = False
-            if latest_radar and latest_radar.get("all_scores"):
-                try:
-                    age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(latest_radar["timestamp"])).total_seconds()
-                    radar_fresh = age_sec < 2100
-                except Exception:
-                    radar_fresh = True
-            scan_data = latest_radar if radar_fresh else await self.run_radar_scan()
+            # Reuse provided scan or fresh radar scan (< 35 min), else run a fresh radar scan
+            if precomputed_scan and precomputed_scan.get("all_scores"):
+                scan_data = precomputed_scan
+            else:
+                latest_radar = await self.db.get_latest_radar_scan()
+                radar_fresh = False
+                if latest_radar and latest_radar.get("all_scores"):
+                    try:
+                        age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(latest_radar["timestamp"])).total_seconds()
+                        radar_fresh = age_sec < 2100
+                    except Exception:
+                        radar_fresh = True
+                scan_data = latest_radar if radar_fresh else await self.run_radar_scan()
             all_scores = scan_data.get("all_scores") or []
 
             pool = [
@@ -846,6 +853,66 @@ class TradingEngine:
                 "execution_summary": exec_summary,
                 "executed": exec_res,
                 "summary": exec_summary,
+            }
+
+    async def run_full_cycle(self) -> dict[str, Any]:
+        """Unified 1-click pipeline: 1) Top-N Radar -> 2) 5-Strategy Indicator Engine -> 3) 5-Agent AI Committee."""
+        settings = self.cfg_mgr.settings
+        scan = await self.run_radar_scan()
+        uni_size = int(scan.get("universe_size") or 0)
+
+        ind_res: dict[str, Any] | None = None
+        if settings.trading.indicator_engine_enabled:
+            ind_res = await self.run_indicator_strategy_scan(force=True, precomputed_scan=scan)
+            st = ind_res.get("status")
+            if st == "executed":
+                return {
+                    "status": "indicator_executed",
+                    "stage": "indicator_direct",
+                    "universe_size": uni_size,
+                    "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                    "indicator": ind_res,
+                    "committee": None,
+                    "session_id": ind_res.get("session_id"),
+                    "summary": f"全流程完成：雷达({uni_size}币) → 指标直驱已直接出单（{ind_res.get('execution_summary', '')}），已跳过重复 AI 会诊",
+                }
+            if st == "delegated_to_ai":
+                comm_res = ind_res.get("committee_result") or {}
+                return {
+                    "status": "committee_completed",
+                    "stage": "indicator_ai_confirm",
+                    "universe_size": uni_size,
+                    "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                    "indicator": ind_res,
+                    "committee": comm_res,
+                    "session_id": comm_res.get("session_id"),
+                    "summary": f"全流程完成：雷达({uni_size}币) → 指标命中并已完成 AI 复核会诊（{comm_res.get('execution_summary', '')}）",
+                }
+
+        # Step 3: Fall through seamlessly to 5-Agent AI Vision Committee using the fresh radar scan
+        try:
+            comm_res = await self.run_committee_cycle(trigger_type="manual_full", precomputed_scan=scan)
+            return {
+                "status": "committee_completed",
+                "stage": "full_committee",
+                "universe_size": uni_size,
+                "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                "indicator": ind_res,
+                "committee": comm_res,
+                "session_id": comm_res.get("session_id"),
+                "summary": f"全流程完成：雷达({uni_size}币) → 5指标巡检 → AI 会诊 #{comm_res.get('session_id')}：{comm_res.get('execution_summary', '')}",
+            }
+        except LLMCallError as exc:
+            return {
+                "status": "partial_llm_error",
+                "stage": "radar_and_indicator_only",
+                "universe_size": uni_size,
+                "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                "indicator": ind_res,
+                "committee": None,
+                "session_id": ind_res.get("session_id") if ind_res else None,
+                "llm_error": str(exc),
+                "summary": f"雷达({uni_size}币)与指标扫描已完成，但 AI 投委会调用失败：{exc}",
             }
 
     async def scheduled_position_guard_job(self) -> None:

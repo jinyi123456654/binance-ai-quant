@@ -1001,7 +1001,7 @@ window.cancelOrder = async function (id) {
 };
 
 async function runCommittee(demoMode) {
-  const btns = ["btn-run-demo", "btn-run-committee", "btn-committee-demo", "btn-committee-live"]
+  const btns = ["btn-run-demo", "btn-run-full-cycle", "btn-committee-demo", "btn-committee-live"]
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   btns.forEach((b) => (b.disabled = true));
@@ -1024,6 +1024,26 @@ async function runCommittee(demoMode) {
   }
 }
 
+async function runFullCycle() {
+  const btns = ["btn-run-full-cycle", "btn-run-demo", "btn-committee-live"]
+    .map((id) => document.getElementById(id))
+    .filter(Boolean);
+  btns.forEach((b) => (b.disabled = true));
+  showToast("全流程巡检已启动：1.全网市值雷达 → 2.五大战法指标直驱 → 3.五智能体 AI 会诊...");
+  try {
+    const res = await api("/api/actions/full-cycle", { method: "POST" });
+    const r = res.result || {};
+    showToast(r.summary || "全流程巡检完成", Boolean(r.llm_error));
+    if (r.session_id) STATE.selectedSessionId = r.session_id;
+    await refreshDashboard();
+    if (r.session_id) await loadSessions();
+  } catch (err) {
+    showToast(err.message, true);
+  } finally {
+    btns.forEach((b) => (b.disabled = false));
+  }
+}
+
 /* ---- Event Listeners ---- */
 document.addEventListener("DOMContentLoaded", () => {
   document.querySelectorAll(".nav-item").forEach((b) => {
@@ -1037,39 +1057,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("modal-close").addEventListener("click", () => document.getElementById("chart-modal").classList.add("hidden"));
   document.getElementById("modal-backdrop").addEventListener("click", () => document.getElementById("chart-modal").classList.add("hidden"));
 
-  document.getElementById("btn-run-radar").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    const topN = STATE.dashboard?.settings?.trading?.top_n_market_cap || 50;
-    showToast(`正在扫描市值前 ${topN} 币种实时行情与支撑压力位...`);
-    try {
-      const res = await api("/api/actions/radar", { method: "POST" });
-      showToast(`雷达扫描完成：已评估 ${res.scan.universe_size} 个非稳定币种`);
-      await refreshDashboard();
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  document.getElementById("btn-run-indicator")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.disabled = true;
-    showToast("正在执行 5 大经典指标（BOLL / MACD 零轴 / RSI 针 / SuperTrend+KDJ）+ 币安资金面全网扫描...");
-    try {
-      const res = await api("/api/actions/indicator-scan", { method: "POST" });
-      const r = res.result || {};
-      showToast(r.summary || "指标扫描完成");
-      if (r.session_id) STATE.selectedSessionId = r.session_id;
-      await refreshDashboard();
-      if (r.session_id) await loadSessions();
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
-  });
+  document.getElementById("btn-run-full-cycle")?.addEventListener("click", () => runFullCycle());
 
   document.querySelectorAll(".topn-quick-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1089,10 +1077,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   });
 
-  document.getElementById("btn-run-demo").addEventListener("click", () => runCommittee(true));
-  document.getElementById("btn-run-committee").addEventListener("click", () => runCommittee(false));
-  document.getElementById("btn-committee-demo").addEventListener("click", () => runCommittee(true));
-  document.getElementById("btn-committee-live").addEventListener("click", () => runCommittee(false));
+  document.getElementById("btn-run-demo")?.addEventListener("click", () => runCommittee(true));
+  document.getElementById("btn-committee-demo")?.addEventListener("click", () => runCommittee(true));
+  document.getElementById("btn-committee-live")?.addEventListener("click", () => runCommittee(false));
 
   document.getElementById("btn-toggle-pause").addEventListener("click", async () => {
     const currentlyPaused = STATE.dashboard?.settings?.trading?.paused || false;
