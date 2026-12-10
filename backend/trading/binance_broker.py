@@ -18,6 +18,7 @@ import ccxt.async_support as ccxt
 
 from backend.config import AppSettings
 from backend.database import Database, utc_now_iso
+from backend.trading.risk_engine import BREAKEVEN_FEE_BUFFER, compute_chandelier_sl, compute_peak_price
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +304,7 @@ class BinanceFuturesBroker:
                     "status": "OPEN",
                     "entry_price": fill_px,
                     "mark_price": fill_px,
+                    "peak_price": fill_px,
                     "quantity": qty,
                     "remaining_qty": qty,
                     "notional_usdt": round(qty * fill_px, 2),
@@ -668,6 +670,7 @@ class BinanceFuturesBroker:
                             "status": "OPEN",
                             "entry_price": fill_px,
                             "mark_price": fill_px,
+                            "peak_price": fill_px,
                             "quantity": filled_qty,
                             "remaining_qty": filled_qty,
                             "notional_usdt": round(filled_qty * fill_px, 2),
@@ -772,10 +775,12 @@ class BinanceFuturesBroker:
                         reconciled_tag = "币安真实账单已核对"
 
                     net_after_funding = round(total_pnl - funding_paid, 2)
+                    peak_px = compute_peak_price(pos["side"], entry, pos.get("peak_price"), last_px)
                     await self.db.update_position(
                         pos["id"],
                         status="CLOSED",
                         mark_price=last_px,
+                        peak_price=peak_px,
                         remaining_qty=0.0,
                         realized_pnl=total_pnl,
                         fees_paid=fees_paid,
@@ -817,6 +822,7 @@ class BinanceFuturesBroker:
                 live_qty = abs(float(live.get("contracts") or pos["remaining_qty"]))
                 mark_px = float(live.get("markPrice") or pos["mark_price"])
                 unreal = float(live.get("unrealizedPnl") or 0.0)
+                peak_px = compute_peak_price(pos["side"], float(pos["entry_price"]), pos.get("peak_price"), mark_px)
 
                 # Missing Hard-SL Watchdog (Algo-aware!): verify exactly 1 active STOP_MARKET order protects this live position
                 try:
@@ -885,28 +891,40 @@ class BinanceFuturesBroker:
                     and live_qty < float(pos["quantity"]) * 0.85
                 ):
                     entry = float(pos["entry_price"])
-                    fee_pad = 0.0012
-                    be_raw = entry * (1.0 + fee_pad) if pos["side"] == "LONG" else entry * (1.0 - fee_pad)
+                    cur_sl = float(pos["stop_loss"])
+                    be_raw = entry * (1.0 + BREAKEVEN_FEE_BUFFER) if pos["side"] == "LONG" else entry * (1.0 - BREAKEVEN_FEE_BUFFER)
                     be_px = float(exchange.price_to_precision(ccxt_sym, be_raw))
+                    if pos["side"] == "LONG":
+                        if be_px <= entry:
+                            be_px = round(be_raw, 8)
+                        be_px = max(cur_sl, be_px)
+                    else:
+                        if be_px >= entry:
+                            be_px = max(1e-8, round(be_raw, 8))
+                        be_px = min(cur_sl, be_px)
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
                     try:
-                        await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
-                        new_sl = await exchange.create_order(
-                            ccxt_sym,
-                            "STOP_MARKET",
-                            close_side,
-                            live_qty,
-                            None,
-                            params={"stopPrice": be_px, "closePosition": True, "workingType": "MARK_PRICE"},
-                        )
+                        sl_id_str = str(pos.get("exchange_sl_id") or "")
+                        if (pos["side"] == "LONG" and be_px > cur_sl) or (pos["side"] == "SHORT" and be_px < cur_sl):
+                            await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
+                            new_sl = await exchange.create_order(
+                                ccxt_sym,
+                                "STOP_MARKET",
+                                close_side,
+                                live_qty,
+                                None,
+                                params={"stopPrice": be_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                            )
+                            sl_id_str = str(new_sl.get("id", ""))
                         await self.db.update_position(
                             pos["id"],
                             tp1_hit=1,
                             breakeven_moved=1,
                             stop_loss=be_px,
-                            exchange_sl_id=str(new_sl.get("id", "")),
+                            exchange_sl_id=sl_id_str,
                             remaining_qty=live_qty,
                             mark_price=mark_px,
+                            peak_price=peak_px,
                             unrealized_pnl=round(unreal, 4),
                         )
                         events.append(
@@ -919,53 +937,66 @@ class BinanceFuturesBroker:
                         continue
                     except Exception as exc:
                         logger.warning("Failed to replace SL to breakeven on exchange for %s: %s", sym, exc)
+                        await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px)
 
-                # Post-TP1 ATR Dynamic Trailing Stop (step exchange-side SL forward to lock big trend profits)
+                # Post-TP1 Chuck LeBeau Chandelier Exit Trailing Stop (anchored on peak_price)
                 if pos["tp1_hit"] and settings.risk.trailing_stop_after_tp1 and mark_px > 0:
                     cur_sl = float(pos["stop_loss"])
+                    init_sl = float(pos.get("initial_stop_loss") or cur_sl)
                     atr15 = float((atr_15m_map or {}).get(sym) or 0.0)
-                    trail_dist = max(atr15 * 1.5, mark_px * 0.012)
-                    cand_sl = (mark_px - trail_dist) if pos["side"] == "LONG" else (mark_px + trail_dist)
-                    should_step = (
-                        (pos["side"] == "LONG" and cand_sl >= cur_sl * 1.004 and cand_sl < mark_px * 0.996)
-                        or (pos["side"] == "SHORT" and cand_sl <= cur_sl * 0.996 and cand_sl > mark_px * 1.004)
+                    cand_sl = compute_chandelier_sl(
+                        pos["side"],
+                        float(pos["entry_price"]),
+                        init_sl,
+                        cur_sl,
+                        peak_px,
+                        mark_px,
+                        atr15,
                     )
-                    if should_step:
+                    if cand_sl is not None:
                         trail_px = float(exchange.price_to_precision(ccxt_sym, cand_sl))
-                        close_side = "sell" if pos["side"] == "LONG" else "buy"
-                        try:
-                            await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
-                            tr_sl = await exchange.create_order(
-                                ccxt_sym,
-                                "STOP_MARKET",
-                                close_side,
-                                live_qty,
-                                None,
-                                params={"stopPrice": trail_px, "closePosition": True, "workingType": "MARK_PRICE"},
-                            )
-                            await self.db.update_position(
-                                pos["id"],
-                                stop_loss=trail_px,
-                                exchange_sl_id=str(tr_sl.get("id", "")),
-                                remaining_qty=live_qty,
-                                mark_price=mark_px,
-                                unrealized_pnl=round(unreal, 4),
-                            )
-                            events.append(
-                                {
-                                    "type": "trailing_stop_moved",
-                                    "symbol": sym,
-                                    "message": f"[{mode.upper()}] {sym} TP1 后移动追踪止盈推进：币安硬止损已步进至 {trail_px:g} 锁住波段利润",
-                                }
-                            )
-                            continue
-                        except Exception as exc:
-                            logger.warning("Trailing stop update warning for %s: %s", sym, exc)
+                        valid_trail = (
+                            (pos["side"] == "LONG" and trail_px > cur_sl and trail_px < mark_px * 0.996)
+                            or (pos["side"] == "SHORT" and trail_px < cur_sl and trail_px > mark_px * 1.004)
+                        )
+                        if valid_trail:
+                            close_side = "sell" if pos["side"] == "LONG" else "buy"
+                            try:
+                                await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
+                                tr_sl = await exchange.create_order(
+                                    ccxt_sym,
+                                    "STOP_MARKET",
+                                    close_side,
+                                    live_qty,
+                                    None,
+                                    params={"stopPrice": trail_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                                )
+                                await self.db.update_position(
+                                    pos["id"],
+                                    stop_loss=trail_px,
+                                    exchange_sl_id=str(tr_sl.get("id", "")),
+                                    remaining_qty=live_qty,
+                                    mark_price=mark_px,
+                                    peak_price=peak_px,
+                                    unrealized_pnl=round(unreal, 4),
+                                )
+                                events.append(
+                                    {
+                                        "type": "trailing_stop_moved",
+                                        "symbol": sym,
+                                        "message": f"[{mode.upper()}] {sym} TP1 后 Chandelier 移动追踪止盈推进：币安硬止损已步进至 {trail_px:g}（极值 {peak_px:g}）锁住波段利润",
+                                    }
+                                )
+                                continue
+                            except Exception as exc:
+                                logger.warning("Trailing stop update warning for %s: %s", sym, exc)
+                                await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px)
 
                 await self.db.update_position(
                     pos["id"],
                     remaining_qty=live_qty,
                     mark_price=mark_px,
+                    peak_price=peak_px,
                     unrealized_pnl=round(unreal, 4),
                 )
 
@@ -977,6 +1008,34 @@ class BinanceFuturesBroker:
         finally:
             await exchange.close()
         return events
+
+    async def _reattach_fallback_sl(
+        self,
+        exchange: ccxt.binanceusdm,
+        ccxt_sym: str,
+        pos: dict[str, Any],
+        close_side: str,
+        qty: float,
+        desired_sl: float,
+        mark_px: float,
+    ) -> None:
+        """Best-effort guard ensuring a position never stays without an exchange SL after a failed SL replacement."""
+        try:
+            open_now = await self._fetch_all_open_orders(exchange, ccxt_sym)
+            if any(self._is_sl_order(o, close_side) for o in open_now):
+                return
+            fallback_sl = self._safe_sl_price(exchange, ccxt_sym, pos["side"], desired_sl, mark_px)
+            fb_order = await exchange.create_order(
+                ccxt_sym,
+                "STOP_MARKET",
+                close_side,
+                qty,
+                None,
+                params={"stopPrice": fallback_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+            )
+            await self.db.update_position(pos["id"], exchange_sl_id=str(fb_order.get("id", "")))
+        except Exception as exc:
+            logger.debug("Fallback SL reattach note for %s: %s", ccxt_sym, exc)
 
     async def _cancel_existing_sl_orders(
         self, exchange: ccxt.binanceusdm, ccxt_sym: str, close_side: str, tracked_sl_id: str | None = None
@@ -1117,10 +1176,12 @@ class BinanceFuturesBroker:
                     funding_paid = exact["funding_paid"]
                 net_after_funding = round(total_pnl - funding_paid, 2)
 
+                peak_px = compute_peak_price(row["side"], entry, row.get("peak_price"), exit_px)
                 await self.db.update_position(
                     row["id"],
                     status="CLOSED",
                     mark_price=exit_px,
+                    peak_price=peak_px,
                     remaining_qty=0.0,
                     realized_pnl=total_pnl,
                     fees_paid=fees_paid,

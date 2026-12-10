@@ -8,6 +8,79 @@ from typing import Any
 
 from backend.config import AppSettings
 
+BREAKEVEN_FEE_BUFFER = 0.0018
+
+INDICATOR_STRATEGIES = frozenset(
+    {
+        "BOLL_EXTREME_REVERSION",
+        "MACD_ZERO_CROSS",
+        "MACD_ZERO_BREAKOUT",
+        "MACD_ZERO_ENGINE",
+        "RSI_WICK_REVERSAL",
+        "RSI_EXTREME_WICK",
+        "SUPERTREND_KDJ",
+        "ALPHATREND_SSL_CONFLUENCE",
+        "SQUEEZE_VCP_BREAKOUT",
+        "HOLY_GRAIL_FIRST_PULLBACK",
+        "SFP_LIQUIDITY_SWEEP",
+    }
+)
+
+
+def compute_peak_price(
+    side: str,
+    entry_price: float,
+    prev_peak: float | None,
+    current_price: float,
+) -> float:
+    """Update favorable price extreme since entry (highest for LONG, lowest for SHORT)."""
+    base = float(prev_peak) if (prev_peak is not None and float(prev_peak) > 0) else float(entry_price)
+    if current_price <= 0:
+        return base
+    if str(side).upper() == "SHORT":
+        return min(base, float(current_price))
+    return max(base, float(current_price))
+
+
+def compute_chandelier_sl(
+    side: str,
+    entry_price: float,
+    initial_stop_loss: float,
+    current_sl: float,
+    peak_price: float,
+    mark_price: float,
+    atr15: float = 0.0,
+) -> float | None:
+    """Compute Chuck LeBeau Chandelier Exit SL anchored on peak_price with progressive tightening.
+
+    Returns the candidate stop-loss when it strictly ratchets beyond current_sl while remaining
+    safely away from mark_price; otherwise returns None.
+    """
+    if peak_price <= 0 or mark_price <= 0 or current_sl <= 0:
+        return None
+
+    side_u = str(side).upper()
+    init_risk = abs(entry_price - initial_stop_loss) if initial_stop_loss > 0 else 0.0
+    fav_move = (peak_price - entry_price) if side_u == "LONG" else (entry_price - peak_price)
+    progressive = init_risk > 0 and fav_move >= 2.8 * init_risk
+
+    atr_val = max(0.0, float(atr15 or 0.0))
+    if progressive:
+        trail_dist = max(atr_val * 1.4, peak_price * 0.008)
+    else:
+        trail_dist = max(atr_val * 2.2, peak_price * 0.011)
+
+    if side_u == "LONG":
+        cand_sl = peak_price - trail_dist
+        if cand_sl > current_sl * 1.003 and cand_sl < mark_price * 0.996:
+            return cand_sl
+        return None
+
+    cand_sl = peak_price + trail_dist
+    if cand_sl < current_sl * 0.997 and cand_sl > mark_price * 1.004:
+        return cand_sl
+    return None
+
 
 @dataclass
 class RiskAuditResult:
@@ -44,6 +117,7 @@ class RiskEngine:
         funding_rate_pct: float | None = None,
         symbol_cooldown_info: dict[str, Any] | None = None,
         now_utc: datetime | None = None,
+        regime_context: dict[str, Any] | None = None,
     ) -> RiskAuditResult:
         risk = settings.risk
         trading = settings.trading
@@ -155,7 +229,7 @@ class RiskEngine:
                 rejection_reason=f"已达最大同时持仓上限 ({total_slots}/{risk.max_open_positions})",
             )
 
-        # 3B. BTC Extreme Trend Gate & Funding Rate Crowding Guard
+        # 3B. BTC Extreme Trend Gate & Strong Bear Impulse Altcoin Slot Limit
         side = "LONG" if action == "OPEN_LONG" else "SHORT"
         if risk.btc_trend_guard_enabled and btc_guard_context and symbol != "BTCUSDT":
             bear_shock = bool(btc_guard_context.get("bear_shock", False))
@@ -167,6 +241,64 @@ class RiskEngine:
                     approved=False,
                     checks=checks,
                     rejection_reason=f"BTC 极端大盘异动禁逆势开 {side}: {btc_desc}",
+                )
+
+            if side == "LONG" and bool(btc_guard_context.get("strong_bear_impulse", False)):
+                alt_long_count = sum(
+                    1
+                    for p in open_positions
+                    if str(p.get("symbol", "")).upper() != "BTCUSDT" and str(p.get("side", "")).upper() == "LONG"
+                ) + sum(
+                    1
+                    for o in pending_orders
+                    if str(o.get("symbol", "")).upper() != "BTCUSDT" and str(o.get("side", "")).upper() == "LONG"
+                )
+                alt_short_count = sum(
+                    1
+                    for p in open_positions
+                    if str(p.get("symbol", "")).upper() != "BTCUSDT" and str(p.get("side", "")).upper() == "SHORT"
+                ) + sum(
+                    1
+                    for o in pending_orders
+                    if str(o.get("symbol", "")).upper() != "BTCUSDT" and str(o.get("side", "")).upper() == "SHORT"
+                )
+                net_alt_long = alt_long_count - alt_short_count
+                alt_slot_ok = (net_alt_long + 1) <= 1
+                if not add_check(
+                    "BTC 强空头山寨净多单限额",
+                    alt_slot_ok,
+                    f"BTC 强空头脉冲期间允许山寨净多仓 {net_alt_long + 1} <= 1 笔"
+                    if alt_slot_ok
+                    else f"BTC 处于强空头脉冲，当前山寨净多仓已达 {net_alt_long} 笔（多 {alt_long_count}/空 {alt_short_count}），上限 <= 1 笔",
+                ):
+                    return RiskAuditResult(
+                        approved=False,
+                        checks=checks,
+                        rejection_reason=f"BTC 强空头脉冲期间限制全账户山寨净多仓 <= 1 笔（当前已有 {net_alt_long} 笔）",
+                    )
+
+        # 3C. Market Regime Gate for Automated Indicator Entries
+        if regime_context:
+            regime_val = str(regime_context.get("regime") or regime_context.get("market_regime") or "").upper().strip()
+            selected_strat = str(decision.get("selected_strategy") or "").upper().strip()
+            if regime_val == "HIGH_VOL_CHAOS" and (
+                selected_strat in INDICATOR_STRATEGIES or bool(decision.get("indicator_direct"))
+            ):
+                add_check(
+                    "行情状态机直驱门控",
+                    False,
+                    f"当前 1H 行情处于 HIGH_VOL_CHAOS（极端高波混沌），暂停自动化指标策略 {selected_strat} 开仓",
+                )
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"HIGH_VOL_CHAOS 极端高波混沌状态禁止自动化指标策略 ({selected_strat}) 入场",
+                )
+            if regime_val:
+                add_check(
+                    "行情状态机直驱门控",
+                    True,
+                    f"行情状态 {regime_val} 允许执行 {selected_strat or 'STRATEGY'}",
                 )
 
         if risk.funding_guard_enabled and funding_rate_pct is not None:
@@ -234,15 +366,17 @@ class RiskEngine:
 
         effective_fixed_lev = float(risk.fixed_leverage)
         if is_fixed_margin:
-            # High-volatility auto-deleverage: keep 10% margin untouched, step 20x -> 10x on wild coins (1H ATR >= 3.2%)
-            if risk.volatility_auto_deleverage and effective_fixed_lev > 10.0 and atr_1h_pct >= 3.2:
-                orig_lev = effective_fixed_lev
-                effective_fixed_lev = 10.0
-                add_check(
-                    "妖币波动率智能降杠杆",
-                    True,
-                    f"1H ATR={atr_1h_pct:.2f}% >= 3.2%，保持 {risk.fixed_margin_pct:.0f}% 保证金不变，杠杆由 {orig_lev:.0f}x 自动降至 10x 抗插针",
-                )
+            # Continuous Carver volatility scaling: keep fixed margin untouched, smoothly reduce leverage when 1H ATR% > 1.9%
+            if risk.volatility_auto_deleverage and atr_1h_pct > 1.9:
+                scaled_lev = float(min(risk.fixed_leverage, max(3, round(risk.fixed_leverage * 1.9 / atr_1h_pct))))
+                if scaled_lev < effective_fixed_lev:
+                    orig_lev = effective_fixed_lev
+                    effective_fixed_lev = scaled_lev
+                    add_check(
+                        "波动率连续自适应降杠杆",
+                        True,
+                        f"1H ATR={atr_1h_pct:.2f}% > 1.9%，保持 {risk.fixed_margin_pct:.0f}% 保证金不变，杠杆由 {orig_lev:.0f}x 平滑降至 {effective_fixed_lev:.0f}x 抗插针",
+                    )
 
             # Keep stop-loss safely inside isolated liquidation distance (~100/lev * 0.78 -> 3.9% at 20x, 7.8% at 10x)
             max_safe_sl_pct = min(risk.max_sl_distance_pct, round((100.0 / max(effective_fixed_lev, 1.0)) * 0.78, 2))

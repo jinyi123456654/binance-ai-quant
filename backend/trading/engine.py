@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from datetime import datetime, timezone
@@ -69,6 +70,9 @@ class TradingEngine:
         self._last_reverse_ts: dict[str, float] = {}
         self._last_indicator_reject: dict[tuple[str, str, str], float] = {}
         self._last_snapshot_ts: float = 0.0
+        self._funding_rate_cache: dict[str, float] = {}
+        self._funding_rate_cache_ts: float = 0.0
+        self._last_decay_alert_ts: dict[str, float] = {}
         self._started = False
 
     async def start(self) -> None:
@@ -239,14 +243,41 @@ class TradingEngine:
         self._atr15_cache_ts = now_ts
         return out
 
+    async def _get_open_funding_rates(self, open_pos: list[dict[str, Any]]) -> dict[str, float]:
+        """Fetch live funding rates (decimal fraction) for open symbols, throttled every 10 minutes."""
+        open_syms = list({p["symbol"] for p in open_pos if p.get("symbol")})
+        if not open_syms:
+            return {}
+        now_ts = time.time()
+        if (now_ts - self._funding_rate_cache_ts) < 600 and all(s in self._funding_rate_cache for s in open_syms):
+            return {s: self._funding_rate_cache[s] for s in open_syms}
+
+        async def _fetch_fr(sym: str) -> tuple[str, float | None]:
+            try:
+                deriv = await self.market.get_derivatives_metrics(sym)
+                fr = deriv.get("funding_rate")
+                if fr is None and deriv.get("funding_rate_pct") is not None:
+                    fr = float(deriv["funding_rate_pct"]) / 100.0
+                return sym, (float(fr) if fr is not None else None)
+            except Exception:
+                return sym, None
+
+        updated = dict(self._funding_rate_cache)
+        for sym, fr_val in await asyncio.gather(*(_fetch_fr(s) for s in open_syms)):
+            if fr_val is not None:
+                updated[sym] = fr_val
+        self._funding_rate_cache = updated
+        self._funding_rate_cache_ts = now_ts
+        return {s: updated[s] for s in open_syms if s in updated}
+
     async def _compute_btc_guard_context(self) -> dict[str, Any]:
-        """Evaluate BTC 15m + 1H resonant extreme shock (never blocks normal chop)."""
+        """Evaluate BTC 15m + 1H resonant extreme shock and 1H strong bear impulse (never blocks normal chop)."""
         from backend.market.indicators import summarize_timeframe
 
         try:
             df15, df1h = await asyncio.gather(
-                self.market.get_klines("BTCUSDT", "15m", 35),
-                self.market.get_klines("BTCUSDT", "1h", 35),
+                self.market.get_klines("BTCUSDT", "15m", 60),
+                self.market.get_klines("BTCUSDT", "1h", 60),
             )
             s15 = summarize_timeframe(df15, "15m")
             s1h = summarize_timeframe(df1h, "1h")
@@ -261,8 +292,30 @@ class TradingEngine:
             above_both = s15["price"] > s15["ema20"] and s1h["price"] > s1h["ema20"]
             bear_shock = below_both and (chg_1h <= -1.2 or chg_15m <= -0.8)
             bull_shock = above_both and (chg_1h >= 1.2 or chg_15m >= 0.8)
+
+            vol_1h = float(s1h.get("vol_ratio") or 1.0)
+            taker_1h = float(s1h.get("taker_buy_pct") or 50.0)
+            cvd_1h = s1h.get("cvd_48")
+            cvd_div_1h = str(s1h.get("cvd_div") or "NONE").upper()
+            neg_flow = (
+                (taker_1h <= 46.5)
+                or (cvd_1h is not None and float(cvd_1h) < 0.0 and taker_1h <= 50.0)
+                or (cvd_div_1h == "BEAR")
+            )
+            strong_bear_impulse = (
+                s1h["price"] < s1h["ema20"]
+                and chg_1h <= -0.6
+                and vol_1h >= 1.35
+                and neg_flow
+            )
+
             if bear_shock:
                 summary = f"BTC 15m({chg_15m:+.2f}%)/1H({chg_1h:+.2f}%) 共振跌破均线急跌"
+            elif strong_bear_impulse:
+                summary = (
+                    f"BTC 1H 放量({vol_1h:.1f}x)跌破 EMA20 且负向资金流"
+                    f"(买盘{taker_1h:.0f}% / {chg_1h:+.2f}%)，限制山寨净多仓<=1"
+                )
             elif bull_shock:
                 summary = f"BTC 15m({chg_15m:+.2f}%)/1H({chg_1h:+.2f}%) 共振突破均线急拉"
             else:
@@ -270,12 +323,20 @@ class TradingEngine:
             return {
                 "bear_shock": bear_shock,
                 "bull_shock": bull_shock,
+                "strong_bear_impulse": strong_bear_impulse,
+                "btc_regime_1h": s1h.get("regime", "RANGING"),
                 "chg_15m_pct": chg_15m,
                 "chg_1h_pct": chg_1h,
                 "summary": summary,
             }
         except Exception:
-            return {"bear_shock": False, "bull_shock": False, "summary": "BTC 趋势数据跳过，允许交易"}
+            return {
+                "bear_shock": False,
+                "bull_shock": False,
+                "strong_bear_impulse": False,
+                "btc_regime_1h": "RANGING",
+                "summary": "BTC 趋势数据跳过，允许交易",
+            }
 
     async def tick_positions(self) -> list[dict[str, Any]]:
         """Update mark prices and enforce SL / TP1(+breakeven) / Post-TP1 Trailing Stop / TP2 / limit fills."""
@@ -290,7 +351,13 @@ class TradingEngine:
             if symbols:
                 prices = await self.market.get_mark_prices(symbols)
                 atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
-                events = await self.paper_broker.process_market_ticks(settings, prices, atr_15m_map=atr15_map)
+                funding_rates = await self._get_open_funding_rates(open_pos)
+                events = await self.paper_broker.process_market_ticks(
+                    settings,
+                    prices,
+                    funding_rates=funding_rates or None,
+                    atr_15m_map=atr15_map,
+                )
         else:
             try:
                 open_pos = await self.db.get_open_positions(mode)
@@ -469,12 +536,58 @@ class TradingEngine:
         except Exception as exc:
             logger.warning("Scheduled indicator strategy scan warning: %s", exc)
 
+    async def get_strategy_decay_status(
+        self,
+        mode: str | None = None,
+        window: int = 20,
+        min_trades: int = 15,
+        min_pf: float = 0.85,
+    ) -> dict[str, dict[str, Any]]:
+        """Evaluate rolling OOS Profit Factor per strategy; flags strategies with >=15 trades and PF < 0.85."""
+        target_mode = mode or self.cfg_mgr.settings.trading.mode
+        closed = await self.db.get_closed_positions(target_mode, limit=500)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for pos in closed:
+            strat = str(pos.get("strategy") or "").strip()
+            if not strat:
+                continue
+            bucket = grouped.setdefault(strat, [])
+            if len(bucket) < window:
+                bucket.append(pos)
+
+        status: dict[str, dict[str, Any]] = {}
+        for strat, trades in grouped.items():
+            n = len(trades)
+            pnls = [float(p.get("realized_pnl") or 0.0) - float(p.get("funding_paid") or 0.0) for p in trades]
+            gross_profit = sum(x for x in pnls if x > 0.0)
+            gross_loss = abs(sum(x for x in pnls if x < 0.0))
+            wins = sum(1 for x in pnls if x > 0.0)
+            if gross_loss > 1e-9:
+                pf = round(gross_profit / gross_loss, 3)
+            elif gross_profit > 0.0:
+                pf = 99.0
+            else:
+                pf = 1.0
+            degraded = n >= min_trades and pf < min_pf
+            status[strat] = {
+                "strategy": strat,
+                "trades": n,
+                "wins": wins,
+                "win_rate": round(wins / n * 100.0, 1) if n > 0 else 0.0,
+                "gross_profit": round(gross_profit, 2),
+                "gross_loss": round(gross_loss, 2),
+                "profit_factor": pf,
+                "degraded": degraded,
+                "action": "ai_review" if degraded else "normal",
+            }
+        return status
+
     async def run_indicator_strategy_scan(
         self,
         force: bool = False,
         precomputed_scan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Dual-Engine Precision Indicator Scanner: BOLL / MACD zero-line / RSI wick / SuperTrend+KDJ + Binance derivatives."""
+        """Dual-Engine Precision Indicator Scanner: 8 Regime-Gated Strategies (15m/1H/4H) + Binance derivatives."""
         async with self._indicator_lock:
             settings = self.cfg_mgr.settings
             if not force and (settings.trading.paused or not settings.trading.indicator_engine_enabled):
@@ -486,8 +599,12 @@ class TradingEngine:
                 "macd_zero_breakout": settings.trading.strat_macd_zero_breakout,
                 "rsi_wick_reversal": settings.trading.strat_rsi_wick_reversal,
                 "supertrend_kdj": settings.trading.strat_supertrend_kdj,
+                "squeeze_breakout": settings.trading.strat_squeeze_breakout,
+                "holy_grail_pullback": settings.trading.strat_holy_grail_pullback,
+                "sfp_sweep": settings.trading.strat_sfp_sweep,
+                "regime_filter_enabled": settings.trading.regime_filter_enabled,
             }
-            if not any(enabled_flags.values()):
+            if not any(v for k, v in enabled_flags.items() if k != "regime_filter_enabled"):
                 return {"status": "no_strategies_enabled", "scanned": 0, "signals_found": [], "executed": None, "summary": "请在设置中至少勾选一个指标策略"}
 
             t0 = time.perf_counter()
@@ -523,29 +640,54 @@ class TradingEngine:
             live_hub.set_node(
                 "radar",
                 "working",
-                f"经典指标直驱引擎正在扫描 {len(pool)} 个热点币种 15m+1H（BOLL/MACD零轴/RSI/SuperTrend+KDJ）...",
-                model="Quant-5-Strategy",
+                f"量化指标直驱引擎正在扫描 {len(pool)} 个热点币种 15m+1H+4H（8大战法+Regime滤网）...",
+                model="Quant-Pro-Strategies",
                 log_level="INFO",
             )
 
+            from backend.market.indicators import summarize_timeframe
+
             sem = asyncio.Semaphore(6)
+            detect_params = inspect.signature(detect_indicator_signals).parameters
+            intel_params = inspect.signature(evaluate_binance_coin_intelligence).parameters
 
             async def scan_symbol(item: dict[str, Any]) -> dict[str, Any] | None:
                 sym = item["symbol"]
                 async with sem:
                     try:
-                        df15, df1h = await asyncio.gather(
-                            self.market.get_klines(sym, "15m", 60),
-                            self.market.get_klines(sym, "1h", 60),
+                        async def _safe_get_4h() -> Any:
+                            try:
+                                return await self.market.get_klines(sym, "4h", 120)
+                            except Exception:
+                                return None
+
+                        df15, df1h, df4h = await asyncio.gather(
+                            self.market.get_klines(sym, "15m", 240),
+                            self.market.get_klines(sym, "1h", 240),
+                            _safe_get_4h(),
                         )
-                        sigs = detect_indicator_signals(sym, df15, df1h, enabled=enabled_flags)
+                        if "df_4h" in detect_params:
+                            sigs = detect_indicator_signals(sym, df15, df1h, df_4h=df4h, enabled=enabled_flags)
+                        else:
+                            sigs = detect_indicator_signals(sym, df15, df1h, enabled=enabled_flags)
                         top_sig = summarize_symbol_confluence(sigs)
                         if not top_sig:
                             return None
                         atr_series = compute_atr(df1h, 14)
                         atr_1h = float(atr_series.iloc[-1]) if len(atr_series) and atr_series.iloc[-1] > 0 else float(top_sig["entry_price"]) * 0.012
                         deriv = await self.market.get_derivatives_metrics(sym)
-                        intel_ok, final_score, intel_note = evaluate_binance_coin_intelligence(top_sig, item, deriv)
+                        if "df_1h" in intel_params:
+                            intel_ok, final_score, intel_note = evaluate_binance_coin_intelligence(top_sig, item, deriv, df_1h=df1h)
+                        else:
+                            intel_ok, final_score, intel_note = evaluate_binance_coin_intelligence(top_sig, item, deriv)
+
+                        h1_summary = summarize_timeframe(df1h, "1h")
+                        regime_ctx = {
+                            "regime": h1_summary.get("regime") or top_sig.get("market_regime", "RANGING"),
+                            "signal_regime": top_sig.get("market_regime", "RANGING"),
+                            "ker14": h1_summary.get("ker14"),
+                            "chop14": h1_summary.get("chop14"),
+                        }
                         return {
                             "symbol": sym,
                             "signal": top_sig,
@@ -553,6 +695,7 @@ class TradingEngine:
                             "radar_item": item,
                             "derivatives": deriv,
                             "atr_1h": atr_1h,
+                            "regime_context": regime_ctx,
                             "intel_passed": intel_ok,
                             "final_score": final_score,
                             "intel_summary": intel_note,
@@ -586,14 +729,14 @@ class TradingEngine:
                 msg = (
                     f"扫完 {len(pool)} 币，捕捉 {len(detected)} 个指标形态但未通过币安资金面/流动性校验"
                     if detected
-                    else f"扫完 {len(pool)} 币，暂未触发 BOLL/MACD零轴/RSI/SuperTrend 建仓信号"
+                    else f"扫完 {len(pool)} 币，暂未触发 8 大战法建仓信号"
                 )
                 live_hub.set_node(
                     "radar",
                     "done",
                     msg[:95],
                     detail=f"零 Token 消耗 · 下次 {settings.trading.indicator_scan_interval_minutes}m 自动复扫",
-                    model="Quant-5-Strategy",
+                    model="Quant-Pro-Strategies",
                     duration_ms=elapsed_ms,
                     log_level="INFO",
                 )
@@ -614,9 +757,9 @@ class TradingEngine:
             live_hub.set_node(
                 "radar",
                 "done",
-                f"经典指标命中 {len(passed)} 个机会（{len(passed_multi)}个双共振）: {sig_names}"[:95],
+                f"量化指标命中 {len(passed)} 个机会（{len(passed_multi)}个双共振）: {sig_names}"[:95],
                 detail=f"首选 {best['symbol']} 评分 {best['final_score']} · {best['intel_summary'][:60]}",
-                model="Quant-5-Strategy",
+                model="Quant-Pro-Strategies",
                 duration_ms=elapsed_ms,
                 log_level="INFO",
             )
@@ -645,6 +788,37 @@ class TradingEngine:
                 passed = passed_multi
                 best = passed[0]
 
+            # Rolling OOS Strategy Alpha Decay Guard: auto-downgrade auto_direct -> AI review if PF < 0.85 over >=15 trades
+            decay_downgraded = False
+            decay_info: dict[str, Any] | None = None
+            if not should_delegate_ai:
+                decay_status = await self.get_strategy_decay_status(mode=mode)
+                target_strat = best["signal"]["strategy"]
+                s_decay = decay_status.get(target_strat)
+                if s_decay and s_decay.get("degraded"):
+                    should_delegate_ai = True
+                    decay_downgraded = True
+                    decay_info = s_decay
+                    decay_msg = (
+                        f"策略衰减熔断：{target_strat} 近 {s_decay['trades']} 笔实盘 PF={s_decay['profit_factor']} "
+                        f"(< 0.85, 胜率 {s_decay['win_rate']}%)，已自动从直驱降级为 AI 投委会复核"
+                    )
+                    logger.warning(decay_msg)
+                    await self.db.log_event("WARN", "ALPHA_DECAY", decay_msg, s_decay)
+                    live_hub.emit("risk_executor", decay_msg, level="WARN")
+                    now_alert_ts = time.time()
+                    if (
+                        settings.notify.notify_on_risk_halt
+                        and (now_alert_ts - self._last_decay_alert_ts.get(target_strat, 0.0)) >= 3600
+                    ):
+                        self._last_decay_alert_ts[target_strat] = now_alert_ts
+                        await self.notify.send_alert(
+                            settings.notify,
+                            f"策略 Alpha 衰减降级告警 | {target_strat}",
+                            [decay_msg],
+                            color="orange",
+                        )
+
             if should_delegate_ai:
                 if settings.trading.paused:
                     return {
@@ -656,13 +830,15 @@ class TradingEngine:
                     }
                 now_ts = time.time()
                 if not force and ((now_ts - self._last_indicator_ai_ts) < 900 or (now_ts - self._last_committee_ts) < 600):
-                    msg = f"智能分级：单战法命中 {best['symbol']}（{best['signal']['strategy_cn']}），AI 复核 15 分钟冷却中，防高频消耗 Token"
+                    msg = f"智能分级：{'衰减降级' if decay_downgraded else '单战法'}命中 {best['symbol']}（{best['signal']['strategy_cn']}），AI 复核 15 分钟冷却中，防高频消耗 Token"
                     live_hub.emit("radar", msg, level="INFO")
                     return {
                         "status": "ai_confirm_cooldown",
                         "scanned": len(pool),
                         "signals_found": compact_found,
                         "executed": None,
+                        "alpha_decay_downgraded": decay_downgraded,
+                        "decay_status": decay_info,
                         "summary": msg,
                     }
 
@@ -682,19 +858,31 @@ class TradingEngine:
                         seen_s.add(c["symbol"])
                 boosted_scan = dict(scan_data)
                 boosted_scan["top_candidates"] = priority_items
-                trig = "indicator_tier2_ai" if exec_mode == "smart_tiered" else "indicator_wakeup"
-                tier_label = "智能分级·单战法" if exec_mode == "smart_tiered" else "指标策略"
+                if decay_downgraded:
+                    trig = "indicator_decay_ai"
+                    tier_key = "alpha_decay_ai_review"
+                    tier_label = "Alpha衰减降级"
+                elif exec_mode == "smart_tiered":
+                    trig = "indicator_tier2_ai"
+                    tier_key = "tier2_single_ai_review"
+                    tier_label = "智能分级·单战法"
+                else:
+                    trig = "indicator_wakeup"
+                    tier_key = "ai_confirm"
+                    tier_label = "指标策略"
                 await self.db.log_event(
                     "INFO",
                     "INDICATOR",
                     f"{tier_label}命中 {best['symbol']} ({best['signal']['strategy_cn']})，移交 5 智能体 AI 看图复核防假突破",
-                    {"signals": compact_found},
+                    {"signals": compact_found, "decay_status": decay_info} if decay_info else {"signals": compact_found},
                 )
                 self._last_indicator_ai_ts = time.time()
                 comm_res = await self.run_committee_cycle(trigger_type=trig, precomputed_scan=boosted_scan)
                 return {
                     "status": "delegated_to_ai",
-                    "tier": "tier2_single_ai_review" if exec_mode == "smart_tiered" else "ai_confirm",
+                    "tier": tier_key,
+                    "alpha_decay_downgraded": decay_downgraded,
+                    "decay_status": decay_info,
                     "scanned": len(pool),
                     "signals_found": compact_found,
                     "committee_result": comm_res,
@@ -729,6 +917,7 @@ class TradingEngine:
                 chosen_decision: dict[str, Any] | None = None
                 chosen_audit = None
 
+                audit_params = inspect.signature(self.risk.audit_decision).parameters
                 for cand in passed[:3]:
                     s_obj = cand["signal"]
                     c_sym = cand["symbol"]
@@ -749,21 +938,24 @@ class TradingEngine:
                         ),
                     }
                     sym_cd = await self.db.get_recent_symbol_loss(mode, c_sym, settings.risk.symbol_loss_cooldown_hours)
-                    c_audit = self.risk.audit_decision(
-                        settings=settings,
-                        decision=c_dec,
-                        account_state=acc_row,
-                        equity=account_summary["equity"],
-                        available_balance=account_summary["available_balance"],
-                        open_positions=open_positions,
-                        pending_orders=pending_orders,
-                        current_price=float(s_obj["entry_price"]),
-                        atr_1h=float(cand["atr_1h"]),
-                        macro_blackout=macro_blackout,
-                        btc_guard_context=btc_guard,
-                        funding_rate_pct=cand["derivatives"].get("funding_rate_pct"),
-                        symbol_cooldown_info=sym_cd,
-                    )
+                    audit_kwargs: dict[str, Any] = {
+                        "settings": settings,
+                        "decision": c_dec,
+                        "account_state": acc_row,
+                        "equity": account_summary["equity"],
+                        "available_balance": account_summary["available_balance"],
+                        "open_positions": open_positions,
+                        "pending_orders": pending_orders,
+                        "current_price": float(s_obj["entry_price"]),
+                        "atr_1h": float(cand["atr_1h"]),
+                        "macro_blackout": macro_blackout,
+                        "btc_guard_context": btc_guard,
+                        "funding_rate_pct": cand["derivatives"].get("funding_rate_pct"),
+                        "symbol_cooldown_info": sym_cd,
+                    }
+                    if "regime_context" in audit_params and settings.trading.regime_filter_enabled:
+                        audit_kwargs["regime_context"] = cand.get("regime_context")
+                    c_audit = self.risk.audit_decision(**audit_kwargs)
                     if chosen_audit is None:
                         chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
                     if c_audit.approved:

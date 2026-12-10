@@ -15,12 +15,16 @@ from backend.market.indicators import summarize_timeframe
 logger = logging.getLogger(__name__)
 
 REVIEW_COACH_SYSTEM = """你是顶级加密永续合约私募基金的【AI 战后深度复盘教练 (Post-Trade Review Coach)】。
-每当一笔交易平仓结束，你的职责是对照【当初开单理由 + 风险挑刺员当时的警告 + 实际入场/止损/止盈点位 + 持仓时长 + 最终盈亏 + 平仓后最新 15m/1H 走势】，做一次冷酷、客观、不甩锅的深度复盘，并提炼出一条**可直接指导下一笔交易的量化铁律**写进大总管的长期错题本！
+每当一笔交易平仓结束，你的职责是对照【当初开单理由 + 风险挑刺员当时的警告 + 实际入场/止损/止盈点位 + peak_price + 持仓时长 + 最终盈亏 + 平仓后最新 15m 走势（含 KER/CHOP/Regime/CVD）】，做一次冷酷、客观、不甩锅的深度复盘，并提炼出一条**可直接指导下一笔交易的量化铁律**写进大总管的长期错题本！
 
 复盘重点检查清单：
-1. 若亏损：是「入场太急追高/杀跌」、「止损过窄被插针洗掉（平仓后马上又朝原方向走）」、「逆 BTC 大盘方向做单」、「高杠杆 20x 选了波动过大的山寨币」，还是「违背了当时风险挑刺员的警告」？
-2. 若盈利：是「结构位置精准」、「TP1 移保本有效锁盈」，还是「过早平仓卖飞了大波段」？
-3. 给大总管的铁律必须**具体、可执行、带判断条件**（禁止写"注意控制风险/保持耐心"这类废话！要写类似"BTC 15m 跌破 EMA20 时禁止在山寨币反弹中段追多，必须等回踩 1H 支撑企稳"）。
+1. 若亏损：
+   - 是否违背了 `KER/CHOP` Regime 体制（如在 `CHOP > 60` 混沌震荡市追突破，或在 `Squeeze Release` / 单边 BandWalk 中逆势摸顶抄底）？
+   - 是否属于「止损过窄（`< 1.2 * ATR15`）或未破结构前过早移保本，被插针洗掉后原方向飞走」？
+   - 是否逆 **OI 四象限 / CVD 背离 / 主动买盘订单流** 做单（如价涨 OI 降的空头回补假涨追高），或逆 BTC 大盘脉冲强硬开山寨逆势单？
+   - 是否在高杠杆下选了波动过大的山寨币、或无视当时风险挑刺员的警告，还是拖成横盘磨费率僵尸单未触发时间止损？
+2. 若盈利：是「Regime 与结构位置精准」、「TP1 移保本+Chandelier 追踪有效锁盈」，还是「过早平仓卖飞了大波段」？
+3. 给大总管的铁律必须**具体、可执行、带量化判断条件**（禁止写"注意控制风险/保持耐心"这类废话！要写类似"1H CHOP>60 或 KER<0.22 时禁止追突破；15m 止损不得窄于 1.2x ATR15"）。
 
 严格只输出 JSON 对象：
 {
@@ -88,11 +92,11 @@ class PostTradeCoach:
         hold_mins = _calc_hold_minutes(pos.get("opened_at"), pos.get("closed_at"))
         outcome_cn = "盈利" if pnl > 0.2 else ("保本" if pnl >= -0.2 else "亏损")
 
-        # Best-effort fetch current 15m/1H market snapshot + BTC context
+        # Best-effort fetch current 15m market snapshot + BTC context
         post_market: dict[str, Any] = {}
         try:
-            df15 = await self.market.get_klines(sym, "15m", 35)
-            btc15 = await self.market.get_klines("BTCUSDT", "15m", 25)
+            df15 = await self.market.get_klines(sym, "15m", 60)
+            btc15 = await self.market.get_klines("BTCUSDT", "15m", 60)
             post_market = {
                 "symbol_15m": summarize_timeframe(df15, "15m"),
                 "btc_15m": summarize_timeframe(btc15, "15m"),
@@ -120,12 +124,14 @@ class PostTradeCoach:
                 "leverage": lev,
                 "entry_price": entry,
                 "exit_price": exit_px,
+                "peak_price": float(pos.get("peak_price") or entry),
                 "initial_stop_loss": float(pos.get("initial_stop_loss") or pos.get("stop_loss") or 0.0),
                 "final_stop_loss": float(pos.get("stop_loss") or 0.0),
                 "tp1_price": float(pos.get("tp1_price") or 0.0),
                 "tp2_price": float(pos.get("tp2_price") or 0.0),
                 "tp1_hit": bool(pos.get("tp1_hit")),
                 "breakeven_moved": bool(pos.get("breakeven_moved")),
+                "hold_minutes": round(hold_mins, 1),
                 "hold_duration": _format_duration(hold_mins),
                 "price_move_pct": move_pct,
                 "margin_roi_pct": roi_pct,

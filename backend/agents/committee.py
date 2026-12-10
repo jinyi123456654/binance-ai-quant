@@ -110,18 +110,35 @@ class TradingCommittee:
         async def prep_symbol(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             sym = item["symbol"]
             df_4h, df_1h, df_15m, deriv = await asyncio.gather(
-                self.market.get_klines(sym, "4h", 100),
-                self.market.get_klines(sym, "1h", 120),
-                self.market.get_klines(sym, "15m", 90),
+                self.market.get_klines(sym, "4h", 120),
+                self.market.get_klines(sym, "1h", 240),
+                self.market.get_klines(sym, "15m", 240),
                 self.market.get_derivatives_metrics(sym),
             )
             tf_4h = summarize_timeframe(df_4h, "4h")
             tf_1h = summarize_timeframe(df_1h, "1h")
             tf_15m = summarize_timeframe(df_15m, "15m")
 
+            deriv_enriched = dict(deriv)
+            deriv_enriched.setdefault("taker_buy_pct_15m", tf_15m.get("taker_buy_pct"))
+            deriv_enriched.setdefault("taker_buy_pct_1h", tf_1h.get("taker_buy_pct"))
+            deriv_enriched.setdefault("cvd_48_15m", tf_15m.get("cvd_48"))
+            deriv_enriched.setdefault("cvd_48_1h", tf_1h.get("cvd_48"))
+            deriv_enriched.setdefault("cvd_div_15m", tf_15m.get("cvd_div"))
+            deriv_enriched.setdefault("cvd_div_1h", tf_1h.get("cvd_div"))
+            deriv_enriched.setdefault("price_change_4h_pct", item.get("change_4h_pct"))
+
             chart_meta = {
                 "change_pct": item.get("change_24h_pct", 0.0),
-                "funding_rate_pct": deriv.get("funding_rate_pct"),
+                "funding_rate_pct": deriv_enriched.get("funding_rate_pct"),
+                "regime": tf_1h.get("regime"),
+                "ker14": tf_1h.get("ker14"),
+                "chop14": tf_1h.get("chop14"),
+                "squeeze_on": tf_1h.get("squeeze_on"),
+                "squeeze_release": tf_1h.get("squeeze_release"),
+                "bb_width_pctile": tf_1h.get("bb_width_pctile"),
+                "cvd_div": tf_15m.get("cvd_div") or tf_1h.get("cvd_div"),
+                "sfp_signal": tf_15m.get("sfp_signal") or tf_1h.get("sfp_signal"),
             }
             chart_info = await asyncio.to_thread(
                 render_dual_kline_chart,
@@ -136,7 +153,7 @@ class TradingCommittee:
                 "tf_4h": tf_4h,
                 "tf_1h": tf_1h,
                 "tf_15m": tf_15m,
-                "derivatives": deriv,
+                "derivatives": deriv_enriched,
                 "chart": chart_info,
             }
 
@@ -311,6 +328,26 @@ class TradingCommittee:
             precise_levels = {
                 sym: {
                     "current_price": b["tf_1h"]["price"],
+                    "regime": b["tf_1h"].get("regime"),
+                    "regime_15m": b["tf_15m"].get("regime"),
+                    "ker14": b["tf_1h"].get("ker14"),
+                    "chop14": b["tf_1h"].get("chop14"),
+                    "ker14_15m": b["tf_15m"].get("ker14"),
+                    "chop14_15m": b["tf_15m"].get("chop14"),
+                    "squeeze_on": bool(b["tf_15m"].get("squeeze_on") or b["tf_1h"].get("squeeze_on")),
+                    "squeeze_release": bool(b["tf_15m"].get("squeeze_release") or b["tf_1h"].get("squeeze_release")),
+                    "squeeze_on_15m": b["tf_15m"].get("squeeze_on"),
+                    "squeeze_release_15m": b["tf_15m"].get("squeeze_release"),
+                    "squeeze_on_1h": b["tf_1h"].get("squeeze_on"),
+                    "squeeze_release_1h": b["tf_1h"].get("squeeze_release"),
+                    "bb_width_pctile": b["tf_1h"].get("bb_width_pctile"),
+                    "bb_width_pctile_15m": b["tf_15m"].get("bb_width_pctile"),
+                    "cvd_div": b["tf_15m"].get("cvd_div"),
+                    "cvd_div_1h": b["tf_1h"].get("cvd_div"),
+                    "cvd_48_15m": b["tf_15m"].get("cvd_48"),
+                    "taker_buy_pct_15m": b["tf_15m"].get("taker_buy_pct"),
+                    "sfp_signal": b["tf_15m"].get("sfp_signal"),
+                    "sfp_signal_1h": b["tf_1h"].get("sfp_signal"),
                     "atr_1h": b["tf_1h"]["atr14"],
                     "atr_1h_pct": b["tf_1h"]["atr_pct"],
                     "atr_15m": b["tf_15m"]["atr14"],
@@ -324,6 +361,7 @@ class TradingCommittee:
                     "supports_4h": b["tf_4h"]["supports"],
                     "resistances_4h": b["tf_4h"]["resistances"],
                     "funding_rate_pct": b["derivatives"].get("funding_rate_pct"),
+                    "oi_change_4h_pct": b["derivatives"].get("oi_change_4h_pct"),
                 }
                 for sym, b in sym_bundles.items()
             }

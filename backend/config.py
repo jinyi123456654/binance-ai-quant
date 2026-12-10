@@ -151,6 +151,10 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
             "strat_macd_zero_breakout": True,
             "strat_rsi_wick_reversal": True,
             "strat_supertrend_kdj": True,
+            "strat_squeeze_breakout": True,
+            "strat_holy_grail_pullback": True,
+            "strat_sfp_sweep": True,
+            "regime_filter_enabled": True,
             "position_guard_enabled": True,
             "position_guard_interval_minutes": 5,
             "position_guard_fast_trigger": True,
@@ -198,6 +202,10 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
             "strat_macd_zero_breakout": True,
             "strat_rsi_wick_reversal": True,
             "strat_supertrend_kdj": True,
+            "strat_squeeze_breakout": True,
+            "strat_holy_grail_pullback": True,
+            "strat_sfp_sweep": True,
+            "regime_filter_enabled": True,
             "position_guard_enabled": True,
             "position_guard_interval_minutes": 10,
             "position_guard_fast_trigger": True,
@@ -245,6 +253,10 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
             "strat_macd_zero_breakout": True,
             "strat_rsi_wick_reversal": True,
             "strat_supertrend_kdj": True,
+            "strat_squeeze_breakout": True,
+            "strat_holy_grail_pullback": True,
+            "strat_sfp_sweep": True,
+            "regime_filter_enabled": True,
             "position_guard_enabled": True,
             "position_guard_interval_minutes": 5,
             "position_guard_fast_trigger": True,
@@ -325,6 +337,10 @@ class TradingConfig(BaseModel):
     strat_macd_zero_breakout: bool = True
     strat_rsi_wick_reversal: bool = True
     strat_supertrend_kdj: bool = True
+    strat_squeeze_breakout: bool = True
+    strat_holy_grail_pullback: bool = True
+    strat_sfp_sweep: bool = True
+    regime_filter_enabled: bool = True
     position_guard_enabled: bool = True
     position_guard_interval_minutes: int = Field(default=5, ge=1, le=30)
     position_guard_fast_trigger: bool = True

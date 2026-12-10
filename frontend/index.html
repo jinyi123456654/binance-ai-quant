@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_18" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261211_19" />
 </head>
 <body>
   <div class="app-shell">
@@ -130,6 +130,7 @@
             <div class="action-bar-info">
               <span class="live-beacon"><span class="beacon-dot"></span>LIVE</span>
               <span class="btc-ticker mono" id="btc-benchmark">BTC --</span>
+              <span class="regime-pill hidden mono" id="radar-regime-pill"></span>
               <span class="divider-dot">·</span>
               <span class="muted" id="radar-updated">尚未扫描市值雷达</span>
             </div>
@@ -365,18 +366,18 @@
             <div class="preset-cards">
               <button type="button" class="preset-card system-profile-card" data-profile="pro_steady_10x" id="profile-pro_steady_10x">
                 <div class="preset-title accent-gold">🏆 高胜率稳健复利（强烈推荐）</div>
-                <div class="preset-specs mono">10% 本金 × 10x 逐仓 · 前30主流币 · 方案C智能分级 · 30m均衡AI</div>
-                <div class="preset-desc">专治连亏与山寨插针：关闭自动反手防双杀、12% 日熔断、连亏 3 笔自动停手冷静。</div>
+                <div class="preset-specs mono">10% 本金 × 10x 逐仓 · 前30主流币 · 5态Regime+8战法 · 方案C智能分级 · 30m均衡AI</div>
+                <div class="preset-desc">专治连亏与山寨插针：5态行情体制隔离震荡与单边、关闭自动反手、12% 日熔断、连亏 3 笔停手冷静。</div>
               </button>
               <button type="button" class="preset-card system-profile-card" data-profile="pro_sniper_8x" id="profile-pro_sniper_8x">
                 <div class="preset-title">🎯 极高胜率双共振狙击</div>
-                <div class="preset-specs mono">10% 本金 × 8x 逐仓 · 前30主流币 · 方案B严格双共振 · 45m狙击</div>
-                <div class="preset-desc">宁缺毋滥：必须 ≥2 个战法同向共振才直接出手，10% 日熔断，最求稳。</div>
+                <div class="preset-specs mono">10% 本金 × 8x 逐仓 · 前30主流币 · 5态Regime+8战法 · 方案B严格双共振 · 45m狙击</div>
+                <div class="preset-desc">宁缺毋滥：仅在契合行情体制且 ≥2 个战法同向共振时出手，10% 日熔断，最求稳。</div>
               </button>
               <button type="button" class="preset-card system-profile-card" data-profile="pro_growth_15x" id="profile-pro_growth_15x">
                 <div class="preset-title">🔥 进取波段加速</div>
-                <div class="preset-specs mono">10% 本金 × 15x 逐仓 · 前50币种 · 方案C智能分级 · 20m活跃波段</div>
-                <div class="preset-desc">适合稳健方案跑顺盈利后再提速，依然关闭自动反手与严守 15% 日熔断。</div>
+                <div class="preset-specs mono">10% 本金 × 15x 逐仓 · 前50币种 · 5态Regime+8战法 · 方案C智能分级 · 20m活跃波段</div>
+                <div class="preset-desc">适合稳健方案跑顺盈利后再提速，启用 Regime 滤网防逆势接飞刀，严守 15% 日熔断。</div>
               </button>
             </div>
 
@@ -556,9 +557,9 @@
                       <option value="conservative">稳健狙击（只等极高确定性大机会，约 1~3 单/天）</option>
                     </select>
                   </div>
-                  <div class="section-divider">经典指标直驱引擎（双引擎并行 · 结合币安资金面自动下单）</div>
+                  <div class="section-divider">经典指标直驱引擎（双引擎并行 · 8 大战法 + 5 态 Regime 过滤 · 结合币安资金面自动下单）</div>
                   <div class="field checkbox-field">
-                    <label><input type="checkbox" id="indicator_engine_enabled" /> 开启经典指标直驱引擎（与 5 智能体 AI 投委会双轨并行，全天候捕捉高确定性技术形态）</label>
+                    <label><input type="checkbox" id="indicator_engine_enabled" /> 开启经典指标直驱引擎（与 5 智能体 AI 投委会双轨并行，全天候捕捉 8 大战法高确定性形态）</label>
                   </div>
                   <div class="field-row">
                     <div class="field">
@@ -581,6 +582,9 @@
                     </div>
                   </div>
                   <div class="field checkbox-field">
+                    <label><input type="checkbox" id="regime_filter_enabled" /> 启用 5 态行情体制过滤（KER/CHOP/ADX 隔离震荡与单边，防逆势接飞刀）</label>
+                  </div>
+                  <div class="field checkbox-field">
                     <label><input type="checkbox" id="strat_boll_reversion" /> 战法 1：BOLL 深度破下轨抄底 / 破上轨摸顶（结合 RSI 超买超卖与企稳 K 线）</label>
                   </div>
                   <div class="field checkbox-field">
@@ -594,6 +598,15 @@
                   </div>
                   <div class="field checkbox-field">
                     <label><input type="checkbox" id="strat_supertrend_kdj" /> 战法 5：SuperTrend 超级趋势翻转 + KDJ 极值 + VWAP 成本线 &amp; 币安主动买盘共振</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="strat_squeeze_breakout" /> 战法 6：布林挤压 + VCP 波动收缩爆发突破</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="strat_holy_grail_pullback" /> 战法 7：圣杯 ADX 强趋势首次回撤顺势</label>
+                  </div>
+                  <div class="field checkbox-field">
+                    <label><input type="checkbox" id="strat_sfp_sweep" /> 战法 8：Turtle Soup / SFP 流动性扫荡 + CVD 挤仓反转</label>
                   </div>
                   <div class="section-divider">持仓高频 AI 哨兵（仅持有仓位时自动启动）</div>
                   <div class="field">
@@ -718,6 +731,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_18"></script>
+  <script src="/static/app.js?v=20261211_19"></script>
 </body>
 </html>

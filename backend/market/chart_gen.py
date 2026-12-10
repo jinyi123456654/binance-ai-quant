@@ -15,7 +15,7 @@ import mplfinance as mpf
 import pandas as pd
 
 from backend.config import CHARTS_DIR
-from backend.market.indicators import detect_support_resistance, enrich_dataframe
+from backend.market.indicators import classify_market_regime, detect_support_resistance, enrich_dataframe
 
 
 def _build_dark_style():
@@ -100,15 +100,24 @@ def render_dual_kline_chart(
     chg = float(meta.get("change_pct", 0.0) or 0.0)
     fr = meta.get("funding_rate_pct")
     adx = float(e1["adx14"].iloc[-1])
+    ker = float(e1["ker14"].iloc[-1])
+    chop = float(e1["chop14"].iloc[-1])
+    regime = classify_market_regime(e1)
+    sqz_on = bool(e1["squeeze_on"].iloc[-1])
+    sqz_rel = bool(e1["squeeze_release"].iloc[-1])
+    sqz_lbl = "SQZ-REL" if sqz_rel else ("SQZ-ON" if sqz_on else "SQZ-OFF")
     fr_str = f"Funding {fr:+.4f}%" if fr is not None else "Funding N/A"
     chg_color = "#0ECB81" if chg >= 0 else "#F6465D"
+    regime_color = "#0ECB81" if regime == "TRENDING_UP" else ("#F6465D" if regime == "TRENDING_DOWN" else ("#F0B90B" if regime == "SQUEEZE_COIL" else "#94A3B8"))
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     price_str = f"${price:,.4f}" if price < 10 else (f"${price:,.3f}" if price < 1000 else f"${price:,.2f}")
 
-    fig.text(0.035, 0.945, f"{symbol} PERP  |  {price_str}", color="#F8FAFC", fontsize=14, fontweight="bold")
-    fig.text(0.31, 0.947, f"24H {chg:+.2f}%", color=chg_color, fontsize=11.5, fontweight="bold")
-    fig.text(0.42, 0.947, f"{fr_str}  |  1H ADX {adx:.1f}  |  EMA20(Gold)  EMA50(Cyan)  EMA200(Slate)", color="#94A3B8", fontsize=9.2)
-    fig.text(0.935, 0.947, now_str, color="#64748B", fontsize=9, ha="right")
+    fig.text(0.035, 0.948, f"{symbol} PERP  |  {price_str}", color="#F8FAFC", fontsize=13.5, fontweight="bold")
+    fig.text(0.285, 0.949, f"24H {chg:+.2f}%", color=chg_color, fontsize=11.0, fontweight="bold")
+    fig.text(0.385, 0.949, f"{fr_str}  |  ADX {adx:.1f}  |  KER {ker:.2f}  |  CHOP {chop:.1f}  |", color="#94A3B8", fontsize=9.0)
+    fig.text(0.705, 0.949, f"{regime} ({sqz_lbl})", color=regime_color, fontsize=9.0, fontweight="bold")
+    fig.text(0.935, 0.949, now_str, color="#64748B", fontsize=8.8, ha="right")
+    fig.text(0.035, 0.916, "EMA20(Gold)   EMA50(Cyan)   EMA200(Slate)   VWAP(Magenta Dashed)   BB(20,2 Dotted)", color="#64748B", fontsize=8.2)
 
     fig.savefig(file_path, facecolor="#0B0E11", dpi=135)
     plt.close(fig)
@@ -149,6 +158,7 @@ def _plot_panel(
         mpf.make_addplot(edf["ema20"], ax=ax_p, color="#F0B90B", width=1.25),
         mpf.make_addplot(edf["ema50"], ax=ax_p, color="#38BDF8", width=1.15),
         mpf.make_addplot(edf["ema200"], ax=ax_p, color="#94A3B8", width=1.0, linestyle="--"),
+        mpf.make_addplot(edf["vwap"], ax=ax_p, color="#E879F9", width=1.05, linestyle="--"),
         mpf.make_addplot(edf["bb_upper"], ax=ax_p, color="#64748B", width=0.7, linestyle=":"),
         mpf.make_addplot(edf["bb_lower"], ax=ax_p, color="#64748B", width=0.7, linestyle=":"),
     ]

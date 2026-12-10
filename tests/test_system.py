@@ -1460,6 +1460,735 @@ def test_security_and_reliability_hardening_6_fixes(tmp_path: Path):
         config_manager.update({"security": {"dashboard_password_hash": orig_hash}})
 
 
+def test_indicators_strict_no_lookahead():
+    import numpy as np
+    import pandas as pd
+
+    from backend.market.indicators import (
+        compute_adx_di,
+        compute_alphatrend,
+        compute_chop,
+        compute_cvd_metrics,
+        compute_force_index,
+        compute_hma,
+        compute_kama,
+        compute_keltner,
+        compute_ker,
+        compute_qqe_mod,
+        compute_squeeze_momentum,
+        compute_zlema,
+        detect_causal_smc,
+        enrich_dataframe,
+    )
+
+    n = 220
+    idx = pd.date_range("2026-10-01", periods=n, freq="15min", tz="UTC")
+    rng = np.random.default_rng(202612)
+    closes = np.empty(n, dtype=float)
+    closes[0] = 100.0
+    for i in range(1, n):
+        if i < 60:
+            drift = 0.0025
+            vol_scale = 0.004
+        elif i < 110:
+            drift = 0.0
+            vol_scale = 0.0015  # Squeeze coil
+        elif i < 150:
+            drift = -0.0030
+            vol_scale = 0.006
+        else:
+            drift = 0.0005 * np.sin(i * 0.4)
+            vol_scale = 0.005
+        closes[i] = max(20.0, closes[i - 1] * (1.0 + drift + rng.normal(0.0, vol_scale)))
+
+    opens = np.concatenate([[closes[0]], closes[:-1]])
+    highs = np.maximum(opens, closes) + np.abs(rng.normal(0.25, 0.15, n))
+    lows = np.minimum(opens, closes) - np.abs(rng.normal(0.25, 0.15, n))
+    # Inject deterministic SFP sweep and FVG gap inside the series to exercise non-trivial SMC branches
+    lows[165] = np.min(lows[142:162]) - 1.5
+    closes[165] = opens[165] + 0.4
+    opens[175] = closes[174]
+    closes[175] = opens[175] + 2.5
+    highs[175] = closes[175] + 0.1
+    lows[176] = highs[174] + 0.8
+    closes[176] = lows[176] + 0.4
+    highs[176] = closes[176] + 0.2
+
+    volumes = rng.uniform(800.0, 2800.0, n)
+    taker_ratio = np.clip(0.5 + 0.25 * np.sin(np.arange(n) * 0.2), 0.25, 0.80)
+    full_df = pd.DataFrame(
+        {
+            "Open": opens,
+            "High": highs,
+            "Low": lows,
+            "Close": closes,
+            "Volume": volumes,
+            "quote_volume": volumes * closes,
+            "taker_buy_base": volumes * taker_ratio,
+        },
+        index=idx,
+    )
+
+    full_edf = enrich_dataframe(full_df)
+    full_adx, full_pdi, full_mdi = compute_adx_di(full_df, 14)
+    full_ker = compute_ker(full_df["Close"], 14)
+    full_chop = compute_chop(full_df, 14)
+    full_kama = compute_kama(full_df["Close"], er_period=10, fast=2, slow=30)
+    full_hma = compute_hma(full_df["Close"], 55)
+    full_zlema = compute_zlema(full_df["Close"], 21)
+    full_kc_u, full_kc_m, full_kc_l = compute_keltner(full_df, 20, 1.5)
+    full_sqz = compute_squeeze_momentum(full_df)
+    full_at, full_at_dir = compute_alphatrend(full_df, 14, 1.0)
+    full_qqe_h, full_qqe_tl, full_qqe_th = compute_qqe_mod(full_df["Close"])
+    full_fi2 = compute_force_index(full_df, 2)
+    full_cvd = compute_cvd_metrics(full_df, 48)
+    full_smc = detect_causal_smc(full_df, 3, 20)
+
+    float_cols = [
+        "ema200",
+        "adx14",
+        "plus_di",
+        "minus_di",
+        "adx_slope",
+        "ker14",
+        "chop14",
+        "kama",
+        "hma60",
+        "zlema21",
+        "zlema55",
+        "kc_upper",
+        "kc_mid",
+        "kc_lower",
+        "sqz_mom",
+        "bb_width_pct",
+        "bb_width_pctile",
+        "alphatrend",
+        "qqe_hist",
+        "qqe_tl",
+        "qqe_thresh",
+        "force_index_2",
+        "force_index_13",
+        "force_index_norm_2",
+        "cvd_delta",
+        "cvd_48",
+        "cvd_pct",
+    ]
+    exact_cols = [
+        "squeeze_on",
+        "squeeze_release",
+        "alphatrend_dir",
+        "cvd_div",
+        "bull_sfp",
+        "bear_sfp",
+        "bull_fvg",
+        "bear_fvg",
+        "sfp_signal",
+        "regime",
+    ]
+
+    for t in (65, 110, 166, 177, 210):
+        sub = full_df.iloc[:t].copy()
+        sub_edf = enrich_dataframe(sub)
+        pos = t - 1
+
+        for col in float_cols:
+            v_sub = float(sub_edf[col].iloc[pos])
+            v_full = float(full_edf[col].iloc[pos])
+            if np.isnan(v_sub) and np.isnan(v_full):
+                continue
+            assert abs(v_sub - v_full) < 1e-10, f"Lookahead leak in {col} at t={t}: {v_sub} != {v_full}"
+
+        for col in exact_cols:
+            assert sub_edf[col].iloc[pos] == full_edf[col].iloc[pos], f"Lookahead leak in {col} at t={t}"
+
+        # Direct standalone function parity check at t - 1
+        assert abs(float(compute_ker(sub["Close"], 14).iloc[pos]) - float(full_ker.iloc[pos])) < 1e-10
+        assert abs(float(compute_chop(sub, 14).iloc[pos]) - float(full_chop.iloc[pos])) < 1e-10
+        assert abs(float(compute_kama(sub["Close"], 10, 2, 30).iloc[pos]) - float(full_kama.iloc[pos])) < 1e-10
+        assert abs(float(compute_hma(sub["Close"], 55).iloc[pos]) - float(full_hma.iloc[pos])) < 1e-10
+        assert abs(float(compute_zlema(sub["Close"], 21).iloc[pos]) - float(full_zlema.iloc[pos])) < 1e-10
+        s_adx, s_pdi, s_mdi = compute_adx_di(sub, 14)
+        assert abs(float(s_adx.iloc[pos]) - float(full_adx.iloc[pos])) < 1e-10
+        assert abs(float(s_pdi.iloc[pos]) - float(full_pdi.iloc[pos])) < 1e-10
+        assert abs(float(s_mdi.iloc[pos]) - float(full_mdi.iloc[pos])) < 1e-10
+        s_kcu, s_kcm, s_kcl = compute_keltner(sub, 20, 1.5)
+        assert abs(float(s_kcu.iloc[pos]) - float(full_kc_u.iloc[pos])) < 1e-10
+        assert abs(float(s_kcm.iloc[pos]) - float(full_kc_m.iloc[pos])) < 1e-10
+        assert abs(float(s_kcl.iloc[pos]) - float(full_kc_l.iloc[pos])) < 1e-10
+        s_sqz = compute_squeeze_momentum(sub)
+        assert bool(s_sqz["squeeze_on"].iloc[pos]) == bool(full_sqz["squeeze_on"].iloc[pos])
+        assert bool(s_sqz["squeeze_release"].iloc[pos]) == bool(full_sqz["squeeze_release"].iloc[pos])
+        assert abs(float(s_sqz["sqz_mom"].iloc[pos]) - float(full_sqz["sqz_mom"].iloc[pos])) < 1e-10
+        s_at, s_atd = compute_alphatrend(sub, 14, 1.0)
+        assert abs(float(s_at.iloc[pos]) - float(full_at.iloc[pos])) < 1e-10
+        assert int(s_atd.iloc[pos]) == int(full_at_dir.iloc[pos])
+        s_qh, s_qtl, s_qth = compute_qqe_mod(sub["Close"])
+        assert abs(float(s_qh.iloc[pos]) - float(full_qqe_h.iloc[pos])) < 1e-10
+        assert abs(float(s_qtl.iloc[pos]) - float(full_qqe_tl.iloc[pos])) < 1e-10
+        assert abs(float(s_qth.iloc[pos]) - float(full_qqe_th.iloc[pos])) < 1e-10
+        assert abs(float(compute_force_index(sub, 2).iloc[pos]) - float(full_fi2.iloc[pos])) < 1e-10
+        s_cvd = compute_cvd_metrics(sub, 48)
+        assert abs(float(s_cvd["cvd_48"].iloc[pos]) - float(full_cvd["cvd_48"].iloc[pos])) < 1e-10
+        assert s_cvd["cvd_div"].iloc[pos] == full_cvd["cvd_div"].iloc[pos]
+        s_smc = detect_causal_smc(sub, 3, 20)
+        for col in ("bull_sfp", "bear_sfp", "bull_fvg", "bear_fvg", "sfp_signal"):
+            assert s_smc[col].iloc[pos] == full_smc[col].iloc[pos]
+
+    # Future shock mutation test: mutating bars >= 150 must leave bars < 150 identical
+    shocked = full_df.copy()
+    shocked.iloc[150:, shocked.columns.get_loc("Close")] *= 5.0
+    shocked.iloc[150:, shocked.columns.get_loc("High")] *= 5.0
+    shocked.iloc[150:, shocked.columns.get_loc("Low")] *= 5.0
+    shocked_edf = enrich_dataframe(shocked)
+    for col in float_cols:
+        diff = np.nanmax(np.abs(shocked_edf[col].iloc[:150].to_numpy(dtype=float) - full_edf[col].iloc[:150].to_numpy(dtype=float)))
+        assert diff < 1e-10
+
+
+def test_regime_routing_7_strategies_and_oi_quadrants():
+    from datetime import datetime, timezone
+
+    import numpy as np
+    import pandas as pd
+
+    from backend.market.indicator_strategies import (
+        _count_pullbacks_since_cross,
+        detect_indicator_signals,
+        evaluate_binance_coin_intelligence,
+    )
+    from backend.market.indicators import classify_market_regime, enrich_dataframe
+
+    def build_ohlcv(
+        closes,
+        opens=None,
+        highs=None,
+        lows=None,
+        vols=None,
+        taker_ratios=None,
+        freq: str = "15min",
+    ) -> pd.DataFrame:
+        n = len(closes)
+        idx = pd.date_range("2026-12-01", periods=n, freq=freq, tz="UTC")
+        c = np.array(closes, dtype=float)
+        o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
+        h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
+        l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.998
+        v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
+        tr = np.array(taker_ratios, dtype=float) if taker_ratios is not None else np.full(n, 0.55)
+        return pd.DataFrame(
+            {
+                "Open": o,
+                "High": h,
+                "Low": l,
+                "Close": c,
+                "Volume": v,
+                "quote_volume": v * c,
+                "taker_buy_base": v * tr,
+            },
+            index=idx,
+        )
+
+    # 1. HIGH_VOL_CHAOS blocks breakout signals & RiskEngine indicator entry
+    c_sqz = [100.0 + (1.2 if i % 4 < 2 else -1.2) for i in range(90)] + [100.0 + (0.04 if i % 2 == 0 else -0.04) for i in range(28)] + [101.8, 103.8]
+    o_sqz = [100.0] * 118 + [100.1, 101.8]
+    h_sqz = [p + 0.8 for p in c_sqz[:90]] + [p + 0.12 for p in c_sqz[90:118]] + [102.0, 104.0]
+    l_sqz = [p - 0.8 for p in c_sqz[:90]] + [p - 0.12 for p in c_sqz[90:118]] + [100.05, 101.7]
+    v_sqz = [1000.0] * 118 + [2200.0, 3200.0]
+    tr_sqz = [0.52] * 118 + [0.64, 0.68]
+    df_sqz_15m = build_ohlcv(c_sqz, opens=o_sqz, highs=h_sqz, lows=l_sqz, vols=v_sqz, taker_ratios=tr_sqz)
+
+    chaos_c = [100.0 + (2.5 if i % 2 == 0 else -2.5) for i in range(60)]
+    df_chaos_1h = build_ohlcv(
+        chaos_c,
+        opens=[100.0] * 60,
+        highs=[p + 4.5 for p in chaos_c],
+        lows=[p - 4.5 for p in chaos_c],
+        freq="1h",
+    )
+    assert classify_market_regime(df_chaos_1h, df_sqz_15m) == "HIGH_VOL_CHAOS"
+    assert detect_indicator_signals("SOLUSDT", df_sqz_15m, df_chaos_1h) == []
+
+    re = RiskEngine()
+    acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    chaos_dec = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "selected_strategy": "SQUEEZE_VCP_BREAKOUT",
+        "market_regime": "HIGH_VOL_CHAOS",
+        "entry_price": 100.0,
+        "stop_loss": 97.5,
+        "take_profit_1": 104.5,
+        "take_profit_2": 109.0,
+    }
+    chaos_audit = re.audit_decision(
+        AppSettings(), chaos_dec, acc, 10000.0, 10000.0, [], [], 100.0, 4.5, regime_context={"regime": "HIGH_VOL_CHAOS"}
+    )
+    assert chaos_audit.approved is False
+    assert "HIGH_VOL_CHAOS" in chaos_audit.rejection_reason
+
+    # 2. Squeeze_Release triggers SQUEEZE_VCP_BREAKOUT and suppresses counter-trend BOLL short
+    df_sqz_1h = build_ohlcv(
+        [100.0] * 55 + [100.1, 100.2, 100.3, 100.4, 100.5],
+        highs=[100.4] * 55 + [100.5] * 5,
+        lows=[99.6] * 55 + [99.8] * 5,
+        freq="1h",
+    )
+    edf_sqz_15m = enrich_dataframe(df_sqz_15m)
+    assert bool(edf_sqz_15m["squeeze_release"].iloc[-1]) is True
+    sigs_sqz = detect_indicator_signals("SOLUSDT", df_sqz_15m, df_sqz_1h)
+    assert any(s["strategy"] == "SQUEEZE_VCP_BREAKOUT" and s["action"] == "OPEN_LONG" for s in sigs_sqz)
+    assert not any(s["strategy"] == "BOLL_EXTREME_REVERSION" and s["action"] == "OPEN_SHORT" for s in sigs_sqz)
+
+    # 3. HOLY_GRAIL_FIRST_PULLBACK allows pullback #1 and blocks pullback #3+
+    trend_1h_c = [90.0 + 0.38 * i for i in range(80)]
+    df_trend_1h = build_ohlcv(
+        trend_1h_c,
+        opens=[p - 0.3 for p in trend_1h_c],
+        highs=[p + 0.15 for p in trend_1h_c],
+        lows=[p - 0.35 for p in trend_1h_c],
+        vols=[1200.0] * 80,
+        taker_ratios=[0.60] * 80,
+        freq="1h",
+    )
+    assert classify_market_regime(df_trend_1h) == "TRENDING_UP"
+
+    # Pullback #1 construction: downtrend (EMA20<EMA50), cross upward, impulse, 1 pullback to EMA20, bounce bar
+    pb1_c = (
+        [105.0 - 0.25 * i for i in range(30)]  # 0..29: 105 -> 97.75
+        + [97.75 + 0.55 * i for i in range(30)]  # 30..59: 97.75 -> 113.70
+        + [113.5, 111.2, 109.8, 113.8]  # 60..63: pullback #1 then strong bounce
+    )
+    pb1_o = [pb1_c[0]] + pb1_c[:-1]
+    pb1_h = [max(o, c) + 0.15 for o, c in zip(pb1_o, pb1_c)]
+    pb1_l = [min(o, c) - 0.15 for o, c in zip(pb1_o, pb1_c)]
+    pb1_l[-2] = 107.8  # Explicitly dips into EMA20 zone on bar -2
+    pb1_h[-2] = 111.5
+    pb1_l[-1] = 109.6
+    pb1_h[-1] = 114.2
+    pb1_v = [1000.0] * 60 + [1050.0, 1200.0, 1300.0, 1900.0]
+    pb1_tr = [0.58] * 61 + [0.48, 0.55, 0.66]
+    df_pb1_15m = build_ohlcv(pb1_c, opens=pb1_o, highs=pb1_h, lows=pb1_l, vols=pb1_v, taker_ratios=pb1_tr)
+    edf_pb1 = enrich_dataframe(df_pb1_15m)
+    assert _count_pullbacks_since_cross(edf_pb1, "LONG") == 1
+    sigs_pb1 = detect_indicator_signals("SOLUSDT", df_pb1_15m, df_trend_1h)
+    hg_pb1 = [s for s in sigs_pb1 if s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" and s["action"] == "OPEN_LONG"]
+    assert len(hg_pb1) == 1
+    assert hg_pb1[0]["pullback_idx"] == 1
+
+    # Pullback #3+ construction: 3 distinct pullback episodes after the cross
+    pb3_c = (
+        [105.0 - 0.25 * i for i in range(30)]
+        + [97.75 + 0.55 * i for i in range(26)]  # 30..55: -> 111.5
+        + [108.5, 113.5, 114.8, 115.6]  # PB #1 -> rally well above EMA20*1.005
+        + [111.0, 116.5, 118.0, 119.2]  # PB #2 -> rally well above EMA20*1.005
+        + [114.0, 113.2, 118.5]  # PB #3 -> bounce
+    )
+    pb3_o = [pb3_c[0]] + pb3_c[:-1]
+    pb3_h = [max(o, c) + 0.15 for o, c in zip(pb3_o, pb3_c)]
+    pb3_l = [min(o, c) - 0.15 for o, c in zip(pb3_o, pb3_c)]
+    pb3_l[56] = 107.0  # PB #1 touch
+    pb3_l[60] = 109.5  # PB #2 touch
+    pb3_l[-2] = 111.5  # PB #3 touch
+    pb3_h[-2] = 114.5
+    pb3_v = [1000.0] * (len(pb3_c) - 1) + [2000.0]
+    pb3_tr = [0.60] * len(pb3_c)
+    df_pb3_15m = build_ohlcv(pb3_c, opens=pb3_o, highs=pb3_h, lows=pb3_l, vols=pb3_v, taker_ratios=pb3_tr)
+    edf_pb3 = enrich_dataframe(df_pb3_15m)
+    assert _count_pullbacks_since_cross(edf_pb3, "LONG") >= 3
+    sigs_pb3 = detect_indicator_signals("SOLUSDT", df_pb3_15m, df_trend_1h)
+    assert not any(s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" for s in sigs_pb3)
+
+    # 4. SFP_LIQUIDITY_SWEEP detects causal sweep + taker/CVD confirmation
+    sfp_c = [100.0 + (0.35 if i % 4 < 2 else -0.35) for i in range(58)] + [99.6, 100.1]
+    sfp_o = [sfp_c[0]] + sfp_c[:-1]
+    sfp_h = [max(o, c) + 0.25 for o, c in zip(sfp_o, sfp_c)]
+    sfp_l = [min(o, c) - 0.25 for o, c in zip(sfp_o, sfp_c)]
+    sfp_l[45] = 98.8  # Liquidity pool low inside [t-22..t-3]
+    sfp_l[-1] = 97.6  # Sweep below l_pool - 0.05*atr, close recovers above 98.8 with long lower wick
+    sfp_v = [1000.0] * 59 + [2400.0]
+    sfp_tr = [0.46] * 57 + [0.58, 0.62, 0.68]
+    df_sfp_15m = build_ohlcv(sfp_c, opens=sfp_o, highs=sfp_h, lows=sfp_l, vols=sfp_v, taker_ratios=sfp_tr)
+    df_ranging_1h = build_ohlcv(
+        [100.0 + (0.3 if i % 2 == 0 else -0.3) for i in range(60)],
+        highs=[100.6] * 60,
+        lows=[99.4] * 60,
+        freq="1h",
+    )
+    sigs_sfp = detect_indicator_signals("SOLUSDT", df_sfp_15m, df_ranging_1h)
+    assert any(s["strategy"] == "SFP_LIQUIDITY_SWEEP" and s["action"] == "OPEN_LONG" for s in sigs_sfp)
+
+    # Without buyer absorption (active sellers 35%), SFP LONG is blocked
+    df_sfp_dump = df_sfp_15m.copy()
+    df_sfp_dump["taker_buy_base"] = df_sfp_dump["Volume"] * 0.35
+    sigs_sfp_dump = detect_indicator_signals("SOLUSDT", df_sfp_dump, df_ranging_1h)
+    assert not any(s["strategy"] == "SFP_LIQUIDITY_SWEEP" for s in sigs_sfp_dump)
+
+    # 5. evaluate_binance_coin_intelligence OI 4-quadrant scoring + $20M volume + 15m pre-settlement window
+    base_trend_long = {
+        "strategy": "SQUEEZE_VCP_BREAKOUT",
+        "side": "LONG",
+        "confidence": 80,
+        "taker_buy_pct": 60.0,
+        "cvd_div": "NONE",
+    }
+    base_trend_short = dict(base_trend_long, side="SHORT", taker_buy_pct=40.0)
+    base_rev_long = dict(base_trend_long, strategy="SFP_LIQUIDITY_SWEEP", cvd_div="BULL")
+    base_rev_short = dict(base_trend_short, strategy="SFP_LIQUIDITY_SWEEP", cvd_div="BEAR")
+
+    radar_ok = {"quote_volume_24h": 180_000_000, "circulating_ratio": 0.9, "change_4h_pct": 2.4}
+    radar_dn = {"quote_volume_24h": 180_000_000, "circulating_ratio": 0.9, "change_4h_pct": -2.4}
+    normal_utc = datetime(2026, 12, 9, 5, 30, tzinfo=timezone.utc)
+    pre_settle_utc = datetime(2026, 12, 9, 7, 48, tzinfo=timezone.utc)
+
+    # $17M < $20M min volume rejected
+    ok_vol, _, _ = evaluate_binance_coin_intelligence(
+        base_trend_long, {"quote_volume_24h": 17_000_000, "circulating_ratio": 0.9}, {"funding_rate_pct": 0.01}, now_utc=normal_utc
+    )
+    assert ok_vol is False
+
+    # Pre-settlement 15m window blocks +0.045% (>= 0.04%), while normal window allows it
+    ok_pre, _, _ = evaluate_binance_coin_intelligence(
+        base_trend_long, radar_ok, {"funding_rate_pct": 0.045, "oi_change_4h_pct": 3.0}, now_utc=pre_settle_utc
+    )
+    assert ok_pre is False
+    ok_norm, _, _ = evaluate_binance_coin_intelligence(
+        base_trend_long, radar_ok, {"funding_rate_pct": 0.045, "oi_change_4h_pct": 3.0}, now_utc=normal_utc
+    )
+    assert ok_norm is True
+
+    # Q1: Price up + OI up -> boosts LONG trend
+    ok_q1, score_q1, msg_q1 = evaluate_binance_coin_intelligence(
+        base_trend_long, radar_ok, {"funding_rate_pct": -0.01, "oi_change_4h_pct": 4.0}, now_utc=normal_utc
+    )
+    assert ok_q1 is True and "Q1" in msg_q1 and score_q1 >= 90.0
+
+    # Q2: Price up + OI down -> penalizes LONG trend, rewards SHORT reversion
+    _, score_q2_long, msg_q2_long = evaluate_binance_coin_intelligence(
+        base_trend_long, radar_ok, {"funding_rate_pct": 0.01, "oi_change_4h_pct": -4.0}, now_utc=normal_utc
+    )
+    assert "Q2" in msg_q2_long and score_q2_long < score_q1
+    ok_q2_short, score_q2_short, msg_q2_short = evaluate_binance_coin_intelligence(
+        base_rev_short, radar_ok, {"funding_rate_pct": 0.01, "oi_change_4h_pct": -4.0}, now_utc=normal_utc
+    )
+    assert ok_q2_short is True and "Q2" in msg_q2_short and score_q2_short >= 88.0
+
+    # Q3: Price down + OI up -> boosts SHORT trend; extreme negative FR + BULL CVD triggers squeeze boost on LONG
+    ok_q3_short, score_q3_short, msg_q3_short = evaluate_binance_coin_intelligence(
+        base_trend_short, radar_dn, {"funding_rate_pct": 0.01, "oi_change_4h_pct": 3.5}, now_utc=normal_utc
+    )
+    assert ok_q3_short is True and "Q3" in msg_q3_short and score_q3_short >= 88.0
+    ok_q3_sqz, score_q3_sqz, msg_q3_sqz = evaluate_binance_coin_intelligence(
+        base_rev_long, radar_dn, {"funding_rate_pct": -0.03, "oi_change_4h_pct": 3.5}, now_utc=normal_utc
+    )
+    assert ok_q3_sqz is True and "Q3" in msg_q3_sqz and score_q3_sqz >= 95.0
+
+    # Q4: Price down + OI down -> penalizes SHORT trend, boosts LONG reversion
+    _, score_q4_short, msg_q4_short = evaluate_binance_coin_intelligence(
+        base_trend_short, radar_dn, {"funding_rate_pct": 0.0, "oi_change_4h_pct": -4.5}, now_utc=normal_utc
+    )
+    assert "Q4" in msg_q4_short and score_q4_short < 81.0
+    ok_q4_long, score_q4_long, msg_q4_long = evaluate_binance_coin_intelligence(
+        base_rev_long, radar_dn, {"funding_rate_pct": 0.0, "oi_change_4h_pct": -4.5}, now_utc=normal_utc
+    )
+    assert ok_q4_long is True and "Q4" in msg_q4_long and score_q4_long >= 90.0
+
+
+def test_chandelier_ratchet_carver_vol_scaling_time_stop_and_config_roundtrip(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+
+    from backend.agents.position_guard import detect_position_anomaly
+    from backend.app import app
+    from backend.config import config_manager
+    from backend.trading.risk_engine import compute_chandelier_sl
+
+    # 1. Chandelier peak_price monotonic ratchet (PaperBroker + compute_chandelier_sl)
+    async def _run():
+        db_c = Database(tmp_path / "chandelier.db")
+        await db_c.init()
+        await db_c.ensure_account("paper", 5000.0)
+        broker = PaperBroker(db_c)
+        s = AppSettings()
+
+        open_r = await broker.execute_order(
+            s,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "ETHUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "HOLY_GRAIL_FIRST_PULLBACK",
+                "regime": "TRENDING_UP",
+                "entry_price": 100.0,
+                "stop_loss": 98.0,
+                "tp1_price": 104.0,
+                "tp2_price": 120.0,
+                "quantity": 5.0,
+                "notional_usdt": 500.0,
+                "margin_usdt": 50.0,
+                "leverage": 10.0,
+                "risk_usdt": 10.0,
+                "rr_ratio": 5.0,
+            },
+            current_price=100.0,
+        )
+        pos0 = await db_c.get_position(open_r["position_id"])
+        assert pos0 is not None and pos0["peak_price"] == pytest.approx(pos0["entry_price"], rel=1e-4)
+
+        # Hit TP1 at 104.5 -> moves SL to breakeven (entry * 1.0018), peak_price = 104.5
+        await broker.process_market_ticks(s, {"ETHUSDT": 104.5})
+        pos1 = await db_c.get_position(open_r["position_id"])
+        assert pos1["tp1_hit"] == 1
+        assert pos1["peak_price"] == pytest.approx(104.5, rel=1e-4)
+        assert pos1["stop_loss"] > pos1["entry_price"] * 1.0015
+
+        # Advance to 110.0 (>= 2.8 * initial_risk -> progressive 1.4*ATR tightening)
+        evs_up = await broker.process_market_ticks(s, {"ETHUSDT": 110.0}, atr_15m_map={"ETHUSDT": 1.0})
+        assert any(e["type"] == "trailing_stop_moved" for e in evs_up)
+        pos2 = await db_c.get_position(open_r["position_id"])
+        assert pos2["peak_price"] == pytest.approx(110.0, rel=1e-4)
+        assert pos2["stop_loss"] == pytest.approx(108.6, rel=1e-3)
+
+        # Retrace to 109.0 -> peak_price stays 110.0 and stop_loss NEVER moves down
+        await broker.process_market_ticks(s, {"ETHUSDT": 109.0}, atr_15m_map={"ETHUSDT": 1.0})
+        pos3 = await db_c.get_position(open_r["position_id"])
+        assert pos3["peak_price"] == pytest.approx(110.0, rel=1e-4)
+        assert pos3["stop_loss"] == pytest.approx(pos2["stop_loss"], rel=1e-6)
+
+    asyncio.run(_run())
+
+    # Also verify SHORT Chandelier monotonic ratchet
+    short_sl = compute_chandelier_sl("SHORT", 100.0, 102.0, 99.8, 92.0, 93.0, atr15=1.0)
+    assert short_sl is not None and short_sl == pytest.approx(93.4, rel=1e-4)
+    assert compute_chandelier_sl("SHORT", 100.0, 102.0, short_sl, 92.0, 94.0, atr15=1.5) is None
+
+    # 2. Continuous Carver volatility scaling across ATR% spectrum
+    re = RiskEngine()
+    s_vol = AppSettings()
+    s_vol.risk.position_sizing_mode = "fixed_margin"
+    s_vol.risk.fixed_margin_pct = 10.0
+    s_vol.risk.fixed_leverage = 20.0
+    s_vol.risk.volatility_auto_deleverage = True
+    s_vol.risk.max_sl_distance_pct = 15.0
+    s_vol.risk.max_same_dir_risk_pct = 30.0
+    s_vol.risk.min_rr_ratio = 1.5
+    acc_v = {"daily_start_equity": 1000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    lev_results = []
+    for atr_val in (1.5, 2.5, 3.8, 5.0):
+        dec_v = {
+            "action": "OPEN_LONG",
+            "symbol": "SOLUSDT",
+            "order_type": "MARKET",
+            "selected_strategy": "HOLY_GRAIL_FIRST_PULLBACK",
+            "market_regime": "TRENDING_UP",
+            "entry_price": 100.0,
+            "stop_loss": 97.0,
+            "take_profit_1": 105.0,
+            "take_profit_2": 110.0,
+        }
+        aud_v = re.audit_decision(s_vol, dec_v, acc_v, 1000.0, 1000.0, [], [], 100.0, atr_val)
+        assert aud_v.approved is True and aud_v.sized_order is not None
+        lev_results.append(aud_v.sized_order["leverage"])
+    assert lev_results == [20.0, 15.0, 10.0, 8.0]
+
+    # 3. PositionGuardian Time-Stop test (>240m, not tp1_hit, |move| < 0.5%)
+    now_t = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    stale_pos = {
+        "symbol": "SOLUSDT",
+        "side": "LONG",
+        "entry_price": 100.0,
+        "stop_loss": 97.0,
+        "leverage": 10.0,
+        "tp1_hit": 0,
+        "opened_at": (now_t - timedelta(minutes=255)).isoformat(),
+    }
+    calm_5m = {"price": 100.2, "vol_ratio": 1.0, "ema20": 100.1, "rsi14": 52.0}
+    calm_15m = {"price": 100.2, "ema20": 100.1, "macd_hist": 0.05, "vol_ratio": 1.0, "supertrend_dir": "BULL", "supertrend_flip": ""}
+    calm_btc = {"recent_bar_change_pct": 0.05}
+    trig_ts, alerts_ts = detect_position_anomaly(stale_pos, calm_5m, calm_15m, calm_btc, now_utc=now_t)
+    assert trig_ts is True and any("时间止损" in a for a in alerts_ts)
+
+    fresh_pos = dict(stale_pos, opened_at=(now_t - timedelta(minutes=90)).isoformat())
+    trig_fresh, _ = detect_position_anomaly(fresh_pos, calm_5m, calm_15m, calm_btc, now_utc=now_t)
+    assert trig_fresh is False
+
+    # 4. New config & UI flags round-trip test
+    flag_keys = (
+        "regime_filter_enabled",
+        "strat_squeeze_breakout",
+        "strat_holy_grail_pullback",
+        "strat_sfp_sweep",
+    )
+    orig_flags = {k: getattr(config_manager.settings.trading, k) for k in flag_keys}
+    try:
+        with TestClient(app) as client:
+            r_get = client.get("/api/settings")
+            assert r_get.status_code == 200
+            tr_init = r_get.json()["settings"]["trading"]
+            for k in flag_keys:
+                assert k in tr_init
+
+            patch_flags = {
+                "regime_filter_enabled": False,
+                "strat_squeeze_breakout": False,
+                "strat_holy_grail_pullback": True,
+                "strat_sfp_sweep": False,
+            }
+            r_post = client.post("/api/settings", json={"trading": patch_flags})
+            assert r_post.status_code == 200
+            tr_after = client.get("/api/settings").json()["settings"]["trading"]
+            for k, val in patch_flags.items():
+                assert tr_after[k] is val
+    finally:
+        config_manager.update({"trading": orig_flags})
+
+    root_dir = Path(__file__).resolve().parent.parent
+    html_txt = (root_dir / "frontend" / "index.html").read_text(encoding="utf-8")
+    js_txt = (root_dir / "frontend" / "app.js").read_text(encoding="utf-8")
+    for el_id in (*flag_keys, "radar-regime-pill"):
+        assert el_id in html_txt
+        assert el_id in js_txt
+
+
+def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+
+    from backend.config import ConfigManager, SYSTEM_PROFILES
+    from backend.market.indicator_strategies import _count_pullbacks_since_cross, detect_indicator_signals
+    from backend.market.indicators import classify_market_regime, enrich_dataframe
+    from backend.trading.engine import TradingEngine
+
+    # 1. All 3 SYSTEM_PROFILES include the 4 new strategy & regime flags
+    for prof_name, prof in SYSTEM_PROFILES.items():
+        tr = prof["trading"]
+        for k in ("strat_squeeze_breakout", "strat_holy_grail_pullback", "strat_sfp_sweep", "regime_filter_enabled"):
+            assert k in tr, f"Missing {k} in profile {prof_name}"
+
+    def build_df(closes, opens=None, highs=None, lows=None, vols=None, taker_ratios=None, freq="15min"):
+        n = len(closes)
+        idx = pd.date_range("2026-12-01", periods=n, freq=freq, tz="UTC")
+        c = np.array(closes, dtype=float)
+        o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
+        h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
+        l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.998
+        v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
+        tr = np.array(taker_ratios, dtype=float) if taker_ratios is not None else np.full(n, 0.45)
+        return pd.DataFrame(
+            {"Open": o, "High": h, "Low": l, "Close": c, "Volume": v, "quote_volume": v * c, "taker_buy_base": v * tr},
+            index=idx,
+        )
+
+    # 2. Symmetric SHORT checks: SQUEEZE_VCP_BREAKOUT SHORT & HOLY_GRAIL_FIRST_PULLBACK SHORT & SFP SHORT
+    c_sqz_dn = [100.0 + (1.2 if i % 4 < 2 else -1.2) for i in range(90)] + [100.0 + (0.04 if i % 2 == 0 else -0.04) for i in range(28)] + [98.2, 96.2]
+    o_sqz_dn = [100.0] * 118 + [99.9, 98.2]
+    h_sqz_dn = [p + 0.8 for p in c_sqz_dn[:90]] + [p + 0.12 for p in c_sqz_dn[90:118]] + [99.95, 98.3]
+    l_sqz_dn = [p - 0.8 for p in c_sqz_dn[:90]] + [p - 0.12 for p in c_sqz_dn[90:118]] + [98.0, 96.0]
+    df_sqz_dn_15m = build_df(c_sqz_dn, opens=o_sqz_dn, highs=h_sqz_dn, lows=l_sqz_dn, vols=[1000.0] * 118 + [2200.0, 3200.0], taker_ratios=[0.48] * 118 + [0.36, 0.32])
+    df_sqz_dn_1h = build_df([100.0] * 55 + [99.9, 99.8, 99.7, 99.6, 99.5], highs=[100.4] * 55 + [100.2] * 5, lows=[99.6] * 55 + [99.4] * 5, freq="1h")
+    sigs_sqz_dn = detect_indicator_signals("SOLUSDT", df_sqz_dn_15m, df_sqz_dn_1h)
+    assert any(s["strategy"] == "SQUEEZE_VCP_BREAKOUT" and s["action"] == "OPEN_SHORT" for s in sigs_sqz_dn)
+
+    bear_1h_c = [120.0 - 0.38 * i for i in range(80)]
+    df_bear_1h = build_df(bear_1h_c, opens=[p + 0.3 for p in bear_1h_c], highs=[p + 0.35 for p in bear_1h_c], lows=[p - 0.15 for p in bear_1h_c], vols=[1200.0] * 80, taker_ratios=[0.40] * 80, freq="1h")
+    assert classify_market_regime(df_bear_1h) == "TRENDING_DOWN"
+    pb_dn_c = [95.0 + 0.25 * i for i in range(30)] + [102.25 - 0.55 * i for i in range(30)] + [86.5, 88.8, 90.2, 86.2]
+    pb_dn_o = [pb_dn_c[0]] + pb_dn_c[:-1]
+    pb_dn_h = [max(o, c) + 0.15 for o, c in zip(pb_dn_o, pb_dn_c)]
+    pb_dn_l = [min(o, c) - 0.15 for o, c in zip(pb_dn_o, pb_dn_c)]
+    pb_dn_h[-2] = 92.2
+    pb_dn_l[-2] = 88.5
+    pb_dn_h[-1] = 86.4
+    pb_dn_l[-1] = 85.8
+    df_pb_dn_15m = build_df(pb_dn_c, opens=pb_dn_o, highs=pb_dn_h, lows=pb_dn_l, vols=[1000.0] * 60 + [1050.0, 1200.0, 1300.0, 1900.0], taker_ratios=[0.42] * 61 + [0.52, 0.45, 0.34])
+    assert _count_pullbacks_since_cross(enrich_dataframe(df_pb_dn_15m), "SHORT") == 1
+    sigs_pb_dn = detect_indicator_signals("SOLUSDT", df_pb_dn_15m, df_bear_1h)
+    assert any(s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" and s["action"] == "OPEN_SHORT" for s in sigs_pb_dn)
+
+    # 3. Alpha Decay Guard + Engine kline limits (240 for 15m/1h, 120 for 4h)
+    async def _run():
+        cm = ConfigManager(tmp_path / "decay_settings.json")
+        cm.update({"trading": {"mode": "paper", "indicator_engine_enabled": True, "indicator_execution_mode": "auto_direct"}, "risk": {"btc_trend_guard_enabled": False, "macro_blackout_enabled": False}})
+        tdb = Database(tmp_path / "decay.db")
+        await tdb.init()
+        await tdb.ensure_account("paper", 5000.0)
+        for i in range(16):
+            pid = await tdb.create_position(
+                {
+                    "mode": "paper",
+                    "symbol": "SOLUSDT",
+                    "side": "LONG",
+                    "strategy": "BOLL_EXTREME_REVERSION",
+                    "regime": "RANGING",
+                    "status": "CLOSED",
+                    "entry_price": 100.0,
+                    "mark_price": 99.0 if i < 13 else 101.0,
+                    "peak_price": 100.5,
+                    "quantity": 1.0,
+                    "remaining_qty": 0.0,
+                    "notional_usdt": 100.0,
+                    "margin_usdt": 10.0,
+                    "leverage": 10.0,
+                    "stop_loss": 98.0,
+                    "initial_stop_loss": 98.0,
+                    "tp1_price": 103.0,
+                    "tp2_price": 106.0,
+                    "realized_pnl": -10.0 if i < 13 else 12.0,
+                    "funding_paid": 0.0,
+                    "opened_at": "2026-12-01T00:00:00+00:00",
+                    "closed_at": f"2026-12-02T{i:02d}:00:00+00:00",
+                }
+            )
+            assert pid > 0
+
+        eng = TradingEngine(cfg_mgr=cm, database=tdb)
+        decay = await eng.get_strategy_decay_status("paper")
+        assert decay["BOLL_EXTREME_REVERSION"]["degraded"] is True
+        assert decay["BOLL_EXTREME_REVERSION"]["action"] == "ai_review"
+
+        # Verify engine fetches 240/240/120 klines and downgrades degraded strategy to AI review
+        await tdb.save_radar_scan(
+            universe_size=1,
+            btc_price=95000.0,
+            btc_change_24h=0.5,
+            top_candidates=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 280_000_000, "circulating_ratio": 0.9, "score": 88.0}],
+            all_scores=[{"symbol": "SOLUSDT", "base": "SOL", "quote_volume_24h": 280_000_000, "circulating_ratio": 0.9, "score": 88.0}],
+        )
+        boll_c = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.6]
+        df_b15 = build_df(boll_c, opens=boll_c[:-1] + [94.4], highs=[p * 1.003 for p in boll_c[:-1]] + [94.9], lows=[p * 0.997 for p in boll_c[:-1]] + [92.8], taker_ratios=[0.64] * 50)
+        df_b1h = build_df([100.0] * 48 + [98.5, 96.0], taker_ratios=[0.58] * 50, freq="1h")
+        df_b4h = build_df([100.0] * 40, taker_ratios=[0.52] * 40, freq="4h")
+        fetched_limits: list[tuple[str, int]] = []
+
+        async def fake_klines(sym: str, interval: str = "1h", limit: int = 60):
+            fetched_limits.append((interval, limit))
+            return df_b15 if interval == "15m" else (df_b1h if interval == "1h" else df_b4h)
+
+        async def fake_deriv(sym: str):
+            return {"funding_rate_pct": -0.015, "oi_change_4h_pct": 4.2, "top_long_short_ratio": 1.05}
+
+        async def fake_comm(trigger_type="manual", demo_mode=False, precomputed_scan=None):
+            return {"session_id": 77, "execution_summary": f"reviewed:{trigger_type}"}
+
+        eng.market.get_klines = fake_klines
+        eng.market.get_derivatives_metrics = fake_deriv
+        eng.run_committee_cycle = fake_comm
+
+        res = await eng.run_indicator_strategy_scan(force=True)
+        assert ("15m", 240) in fetched_limits
+        assert ("1h", 240) in fetched_limits
+        assert ("4h", 120) in fetched_limits
+        assert res["status"] == "delegated_to_ai"
+        assert res["alpha_decay_downgraded"] is True
+        await eng.stop()
+
+    asyncio.run(_run())
+
+
+
+
 
 
 

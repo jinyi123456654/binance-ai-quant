@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS positions (
     status TEXT NOT NULL,
     entry_price REAL NOT NULL,
     mark_price REAL NOT NULL,
+    peak_price REAL,
     quantity REAL NOT NULL,
     remaining_qty REAL NOT NULL,
     notional_usdt REAL NOT NULL,
@@ -177,6 +178,13 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         async with aiosqlite.connect(self.db_path) as db:
             await db.executescript(SCHEMA_SQL)
+            cur = await db.execute("PRAGMA table_info(positions)")
+            cols = {row[1] for row in await cur.fetchall()}
+            if "peak_price" not in cols:
+                await db.execute("ALTER TABLE positions ADD COLUMN peak_price REAL")
+                await db.execute(
+                    "UPDATE positions SET peak_price = COALESCE(mark_price, entry_price) WHERE peak_price IS NULL"
+                )
             await db.commit()
         self._initialized = True
 
@@ -290,13 +298,16 @@ class Database:
 
     # ---- Positions ----
     async def create_position(self, data: dict[str, Any]) -> int:
-        cols = ", ".join(data.keys())
-        placeholders = ", ".join("?" for _ in data)
+        payload = dict(data)
+        if payload.get("peak_price") is None and "entry_price" in payload:
+            payload["peak_price"] = payload["entry_price"]
+        cols = ", ".join(payload.keys())
+        placeholders = ", ".join("?" for _ in payload)
         conn = await self._connect()
         try:
             cur = await conn.execute(
                 f"INSERT INTO positions ({cols}) VALUES ({placeholders})",
-                list(data.values()),
+                list(payload.values()),
             )
             await conn.commit()
             return int(cur.lastrowid)

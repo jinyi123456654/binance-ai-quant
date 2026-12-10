@@ -178,7 +178,7 @@ class Top30Screener:
         async def score_coin(coin: dict[str, Any]) -> dict[str, Any]:
             sym = coin["symbol"]
             async with sem:
-                df_1h = await self.market.get_klines(sym, interval="1h", limit=80)
+                df_1h = await self.market.get_klines(sym, interval="1h", limit=160)
                 t = tickers.get(sym, {})
                 price = float(t.get("price") or (df_1h["Close"].iloc[-1] if not df_1h.empty else 0.0))
                 chg = float(t.get("change_pct") or 0.0)
@@ -188,7 +188,22 @@ class Top30Screener:
                     chg = round((price - p24) / p24 * 100.0, 2) if p24 > 0 else 0.0
                     qvol = float(df_1h["quote_volume"].tail(24).sum())
 
+                change_4h_pct = 0.0
+                if len(df_1h) >= 5:
+                    p4 = float(df_1h["Close"].iloc[-5])
+                    if p4 > 0:
+                        change_4h_pct = round((price - p4) / p4 * 100.0, 2)
+
                 summary = summarize_timeframe(df_1h, "1h")
+                regime = str(summary.get("regime", "RANGING"))
+                ker = float(summary.get("ker14", 0.25))
+                chop = float(summary.get("chop14", 50.0))
+                bw_pctile = float(summary.get("bb_width_pctile", 50.0))
+                sqz_on = bool(summary.get("squeeze_on", False))
+                sqz_rel = bool(summary.get("squeeze_release", False))
+                sfp_sig = str(summary.get("sfp_signal", "NONE"))
+                cvd_div = str(summary.get("cvd_div", "NONE"))
+
                 score = 30.0
                 signals: list[str] = []
 
@@ -213,14 +228,27 @@ class Top30Screener:
                     score += 10.0
                     signals.append(f"温和放量{vr:.1f}x")
 
-                # 3. Trend strength / breakout / squeeze
+                # 3. Trend strength / breakout / adaptive squeeze & efficiency
                 adx = summary["adx14"]
                 if adx >= 28:
                     score += 12.0
                     signals.append(f"强趋势ADX={adx:.0f}")
-                if summary["bb_width_pct"] > 0 and summary["bb_width_pct"] < 3.5:
+                if sqz_rel:
+                    score += 14.0
+                    signals.append("布林挤压释放爆发")
+                elif sqz_on and bw_pctile <= 20.0:
+                    score += 12.0
+                    signals.append(f"布林挤压蓄势(分位{bw_pctile:.0f}%)")
+                elif bw_pctile <= 20.0:
+                    score += 7.0
+                    signals.append(f"低波收口(分位{bw_pctile:.0f}%)")
+
+                if ker >= 0.35 and chop < 45.0:
                     score += 10.0
-                    signals.append("布林极度收口变盘")
+                    signals.append(f"高效率趋势(KER={ker:.2f}/CHOP={chop:.0f})")
+                elif chop > 61.8 and ker < 0.20:
+                    score -= 8.0
+                    signals.append(f"高噪音横盘(CHOP={chop:.0f})")
 
                 # 4. RSI extreme or momentum inflection
                 rsi = summary["rsi14"]
@@ -255,6 +283,20 @@ class Top30Screener:
                     score += 10.0
                     signals.append(f"主动砸盘({taker_pct:.0f}%)")
 
+                # 4C. Causal SFP liquidity sweep & CVD absorption divergence
+                if sfp_sig == "BULL_SFP":
+                    score += 14.0
+                    signals.append("看涨SFP扫荡")
+                elif sfp_sig == "BEAR_SFP":
+                    score += 14.0
+                    signals.append("看跌SFP扫荡")
+                if cvd_div == "BULL":
+                    score += 10.0
+                    signals.append("看涨CVD背离")
+                elif cvd_div == "BEAR":
+                    score += 10.0
+                    signals.append("看跌CVD背离")
+
                 # 5. Candlestick pattern bonus
                 if summary["patterns"]:
                     score += 14.0
@@ -272,8 +314,13 @@ class Top30Screener:
                     score += min(14.0, mentions * 7.0)
                     signals.append(f"新闻热点({mentions}条)")
 
+                # 8. Penalize extreme chaotic volatility (HIGH_VOL_CHAOS) so noisy coins don't crowd top_candidates
+                if regime == "HIGH_VOL_CHAOS":
+                    score -= 18.0
+                    signals.append("极端混沌降权(HIGH_VOL_CHAOS)")
+
                 turnover = (qvol / coin["market_cap"] * 100.0) if coin["market_cap"] > 0 else 0.0
-                final_score = round(min(100.0, score), 1)
+                final_score = round(min(100.0, max(0.0, score)), 1)
 
                 return {
                     "symbol": sym,
@@ -282,6 +329,7 @@ class Top30Screener:
                     "rank": coin["rank"],
                     "price": price,
                     "change_24h_pct": round(chg, 2),
+                    "change_4h_pct": change_4h_pct,
                     "quote_volume_24h": round(qvol, 2),
                     "market_cap": coin["market_cap"],
                     "fdv": coin["fdv"],
@@ -289,6 +337,14 @@ class Top30Screener:
                     "turnover_24h_pct": round(turnover, 2),
                     "rsi14": rsi,
                     "adx14": adx,
+                    "ker14": ker,
+                    "chop14": chop,
+                    "bb_width_pctile": bw_pctile,
+                    "squeeze_on": sqz_on,
+                    "squeeze_release": sqz_rel,
+                    "sfp_signal": sfp_sig,
+                    "cvd_div": cvd_div,
+                    "regime": regime,
                     "vol_ratio": vr,
                     "ema_alignment": summary["ema_alignment"],
                     "nearest_support": summary["nearest_support"],

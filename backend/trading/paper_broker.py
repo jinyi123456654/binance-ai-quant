@@ -8,8 +8,13 @@ from typing import Any
 
 from backend.config import AppSettings
 from backend.database import Database, utc_now_iso
+from backend.trading.risk_engine import BREAKEVEN_FEE_BUFFER, compute_chandelier_sl, compute_peak_price
 
 logger = logging.getLogger(__name__)
+
+
+def _round_px(val: float) -> float:
+    return round(val, 6) if abs(val) >= 0.01 else round(val, 8)
 
 
 class PaperBroker:
@@ -157,6 +162,7 @@ class PaperBroker:
                 "status": "OPEN",
                 "entry_price": round(fill_price, 6),
                 "mark_price": round(fill_price, 6),
+                "peak_price": _round_px(fill_price),
                 "quantity": qty,
                 "remaining_qty": qty,
                 "notional_usdt": round(notional, 2),
@@ -266,6 +272,8 @@ class PaperBroker:
             sl = float(pos["stop_loss"])
             tp1 = float(pos["tp1_price"])
             tp2 = float(pos["tp2_price"])
+            peak_price = compute_peak_price(side, entry, pos.get("peak_price"), px)
+            peak_rounded = _round_px(peak_price)
 
             # Optional 8h funding fee settlement
             if apply_funding and funding_rates and sym in funding_rates:
@@ -312,8 +320,13 @@ class PaperBroker:
                 new_sl = sl
                 be_moved = 0
                 if settings.risk.auto_breakeven_after_tp1:
-                    fee_pad = 0.0012
-                    new_sl = round(entry * (1.0 + fee_pad) if side == "LONG" else entry * (1.0 - fee_pad), 6)
+                    be_raw = entry * (1.0 + BREAKEVEN_FEE_BUFFER) if side == "LONG" else entry * (1.0 - BREAKEVEN_FEE_BUFFER)
+                    be_sl = _round_px(be_raw)
+                    if side == "LONG" and be_sl <= entry:
+                        be_sl = entry + 1e-8
+                    elif side == "SHORT" and be_sl >= entry:
+                        be_sl = max(1e-8, entry - 1e-8)
+                    new_sl = max(sl, be_sl) if side == "LONG" else min(sl, be_sl)
                     be_moved = 1
 
                 new_margin = round(float(pos["margin_usdt"]) * (1.0 - ratio), 2)
@@ -329,6 +342,7 @@ class PaperBroker:
                     breakeven_moved=be_moved,
                     stop_loss=new_sl,
                     mark_price=round(px, 6),
+                    peak_price=peak_rounded,
                     realized_pnl=round(float(pos["realized_pnl"]) + net_partial, 4),
                     unrealized_pnl=round(unreal, 4),
                     fees_paid=round(float(pos["fees_paid"]) + close_fee, 4),
@@ -337,36 +351,43 @@ class PaperBroker:
                 events.append({"type": "tp1_partial", "symbol": sym, "message": msg})
                 continue
 
-            # Post-TP1 ATR Dynamic Trailing Stop (step SL forward to lock big wave profits)
+            # Post-TP1 Chuck LeBeau Chandelier Exit Trailing Stop (anchored on peak_price)
             if pos["tp1_hit"] and settings.risk.trailing_stop_after_tp1 and px > 0:
                 atr15 = float((atr_15m_map or {}).get(sym) or 0.0)
-                trail_dist = max(atr15 * 1.5, px * 0.012)
-                cand_sl = (px - trail_dist) if side == "LONG" else (px + trail_dist)
-                should_step = (
-                    (side == "LONG" and cand_sl >= sl * 1.004 and cand_sl < px * 0.996)
-                    or (side == "SHORT" and cand_sl <= sl * 0.996 and cand_sl > px * 1.004)
-                )
-                if should_step:
-                    new_trail_sl = round(cand_sl, 6)
-                    unreal = (px - entry) * rem_qty if side == "LONG" else (entry - px) * rem_qty
-                    await self.db.update_position(
-                        pos["id"],
-                        stop_loss=new_trail_sl,
-                        mark_price=round(px, 6),
-                        unrealized_pnl=round(unreal, 4),
+                init_sl = float(pos.get("initial_stop_loss") or sl)
+                cand_sl = compute_chandelier_sl(side, entry, init_sl, sl, peak_price, px, atr15)
+                if cand_sl is not None:
+                    new_trail_sl = _round_px(cand_sl)
+                    valid_trail = (
+                        (side == "LONG" and new_trail_sl > sl and new_trail_sl < px * 0.996)
+                        or (side == "SHORT" and new_trail_sl < sl and new_trail_sl > px * 1.004)
                     )
-                    events.append(
-                        {
-                            "type": "trailing_stop_moved",
-                            "symbol": sym,
-                            "message": f"{sym} TP1 后移动追踪止盈推进：硬止损已步进至 {new_trail_sl:g} 锁住波段利润",
-                        }
-                    )
-                    continue
+                    if valid_trail:
+                        unreal = (px - entry) * rem_qty if side == "LONG" else (entry - px) * rem_qty
+                        await self.db.update_position(
+                            pos["id"],
+                            stop_loss=new_trail_sl,
+                            mark_price=round(px, 6),
+                            peak_price=peak_rounded,
+                            unrealized_pnl=round(unreal, 4),
+                        )
+                        events.append(
+                            {
+                                "type": "trailing_stop_moved",
+                                "symbol": sym,
+                                "message": f"{sym} TP1 后 Chandelier 移动追踪止盈推进：硬止损已步进至 {new_trail_sl:g}（极值 {peak_rounded:g}）锁住波段利润",
+                            }
+                        )
+                        continue
 
             # Regular mark-to-market update
             unreal = (px - entry) * rem_qty if side == "LONG" else (entry - px) * rem_qty
-            await self.db.update_position(pos["id"], mark_price=round(px, 6), unrealized_pnl=round(unreal, 4))
+            await self.db.update_position(
+                pos["id"],
+                mark_price=round(px, 6),
+                peak_price=peak_rounded,
+                unrealized_pnl=round(unreal, 4),
+            )
 
         return events
 
@@ -389,10 +410,12 @@ class PaperBroker:
         acc = await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
         new_wallet = round(float(acc["wallet_balance"]) + net_close, 4)
 
+        peak_px = compute_peak_price(side, entry, pos.get("peak_price"), exit_price)
         await self.db.update_position(
             position_id,
             status="CLOSED",
             mark_price=round(exit_price, 6),
+            peak_price=_round_px(peak_px),
             remaining_qty=0.0,
             realized_pnl=total_realized,
             unrealized_pnl=0.0,

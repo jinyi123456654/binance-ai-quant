@@ -71,6 +71,19 @@ const PRESET_LABELS = {
   custom: "自定义风控",
 };
 
+const REGIME_META = {
+  HIGH_VOL_CHAOS: { label: "高波混沌", cls: "regime-chaos" },
+  SQUEEZE_COIL: { label: "挤压蓄势", cls: "regime-squeeze" },
+  TRENDING_UP: { label: "上升趋势", cls: "regime-up" },
+  TRENDING_DOWN: { label: "下降趋势", cls: "regime-down" },
+  RANGING: { label: "箱体震荡", cls: "regime-range" },
+};
+
+function getRegimeMeta(regime) {
+  const key = String(regime || "").trim().toUpperCase();
+  return REGIME_META[key] || { label: String(regime || "--"), cls: "regime-neutral" };
+}
+
 function fmtUSD(v) {
   const n = Number(v || 0);
   const sign = n < 0 ? "-" : "";
@@ -460,10 +473,29 @@ function renderOverview(d) {
 
   // Latest Radar
   const radar = d.latest_radar;
+  const regimeEl = document.getElementById("radar-regime-pill");
   if (radar) {
     renderTickerTape(radar.all_scores || []);
     const btcEl = document.getElementById("btc-benchmark");
     btcEl.innerHTML = `BTC ${fmtPrice(radar.btc_price)} <span class="${radar.btc_change_24h >= 0 ? "bull" : "bear"}">${radar.btc_change_24h >= 0 ? "+" : ""}${Number(radar.btc_change_24h).toFixed(2)}%</span>`;
+    if (regimeEl) {
+      const top0 = Array.isArray(radar.top_candidates) ? radar.top_candidates[0] : null;
+      const reg = top0?.regime;
+      if (reg) {
+        const meta = getRegimeMeta(reg);
+        const symPrefix = top0.base ? `${top0.base} ` : "";
+        regimeEl.className = `regime-pill mono ${meta.cls}`;
+        regimeEl.textContent = `Regime · ${symPrefix}${meta.label} (${reg})`;
+        const extras = [];
+        if (top0.ker14 !== undefined && top0.ker14 !== null) extras.push(`KER ${top0.ker14}`);
+        if (top0.chop14 !== undefined && top0.chop14 !== null) extras.push(`CHOP ${top0.chop14}`);
+        regimeEl.title = extras.length ? `${reg} · ${extras.join(" / ")}` : String(reg);
+      } else {
+        regimeEl.className = "regime-pill hidden mono";
+        regimeEl.textContent = "";
+        regimeEl.removeAttribute("title");
+      }
+    }
     document.getElementById("radar-updated").textContent = `上次雷达扫描: ${fmtTime(radar.timestamp)} (${radar.universe_size} 币种)`;
     document.getElementById("radar-count").textContent = `已扫 ${radar.universe_size} 币，展示前 20`;
 
@@ -472,9 +504,12 @@ function renderOverview(d) {
       .slice(0, 20)
       .map((c) => {
         const scoreCls = c.score >= 75 ? "score-high" : c.score >= 55 ? "score-mid" : "";
+        const rowRegimeHtml = c.regime
+          ? `<div class="radar-regime-row"><span class="regime-pill regime-pill-sm mono ${getRegimeMeta(c.regime).cls}" title="${esc(c.regime)}">${esc(getRegimeMeta(c.regime).label)}</span></div>`
+          : "";
         return `
         <tr>
-          <td><strong class="mono">#${c.rank} ${esc(c.base)}</strong></td>
+          <td><strong class="mono">#${c.rank} ${esc(c.base)}</strong>${rowRegimeHtml}</td>
           <td class="mono">${fmtPrice(c.price)}</td>
           <td class="mono ${c.change_24h_pct >= 0 ? "bull" : "bear"}">${c.change_24h_pct >= 0 ? "+" : ""}${c.change_24h_pct.toFixed(2)}%</td>
           <td class="mono">${c.rsi14} / ${c.adx14}</td>
@@ -484,6 +519,10 @@ function renderOverview(d) {
         </tr>`;
       })
       .join("");
+  } else if (regimeEl) {
+    regimeEl.className = "regime-pill hidden mono";
+    regimeEl.textContent = "";
+    regimeEl.removeAttribute("title");
   }
 
   // Events
@@ -908,11 +947,15 @@ function hydrateSettingsForms(s) {
   if (indInt) indInt.value = String(t.indicator_scan_interval_minutes || 5);
   [
     "indicator_engine_enabled",
+    "regime_filter_enabled",
     "strat_boll_reversion",
     "strat_macd_zero_cross",
     "strat_macd_zero_breakout",
     "strat_rsi_wick_reversal",
     "strat_supertrend_kdj",
+    "strat_squeeze_breakout",
+    "strat_holy_grail_pullback",
+    "strat_sfp_sweep",
   ].forEach((k) => {
     const el = document.getElementById(k);
     if (el) el.checked = t[k] !== undefined ? Boolean(t[k]) : true;
@@ -1047,7 +1090,7 @@ async function runFullCycle() {
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   btns.forEach((b) => (b.disabled = true));
-  showToast("全流程巡检已启动：1.全网市值雷达 → 2.五大战法指标直驱 → 3.五智能体 AI 会诊...");
+  showToast("全流程巡检已启动：1.全网市值雷达 → 2.八大战法指标直驱 → 3.五智能体 AI 会诊...");
   try {
     const res = await api("/api/actions/full-cycle", { method: "POST" });
     const r = res.result || {};
@@ -1266,6 +1309,7 @@ document.addEventListener("DOMContentLoaded", () => {
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
       ai_aggression: document.getElementById("ai_aggression")?.value || "active",
       indicator_engine_enabled: Boolean(document.getElementById("indicator_engine_enabled")?.checked),
+      regime_filter_enabled: Boolean(document.getElementById("regime_filter_enabled")?.checked),
       indicator_execution_mode: document.getElementById("indicator_execution_mode")?.value || "smart_tiered",
       indicator_scan_interval_minutes: Number(document.getElementById("indicator_scan_interval_minutes")?.value || 5),
       strat_boll_reversion: Boolean(document.getElementById("strat_boll_reversion")?.checked),
@@ -1273,6 +1317,9 @@ document.addEventListener("DOMContentLoaded", () => {
       strat_macd_zero_breakout: Boolean(document.getElementById("strat_macd_zero_breakout")?.checked),
       strat_rsi_wick_reversal: Boolean(document.getElementById("strat_rsi_wick_reversal")?.checked),
       strat_supertrend_kdj: Boolean(document.getElementById("strat_supertrend_kdj")?.checked),
+      strat_squeeze_breakout: Boolean(document.getElementById("strat_squeeze_breakout")?.checked),
+      strat_holy_grail_pullback: Boolean(document.getElementById("strat_holy_grail_pullback")?.checked),
+      strat_sfp_sweep: Boolean(document.getElementById("strat_sfp_sweep")?.checked),
       position_guard_enabled: Boolean(document.getElementById("position_guard_enabled")?.checked),
       position_guard_interval_minutes: Number(document.getElementById("position_guard_interval_minutes")?.value || 5),
       position_guard_fast_trigger: Boolean(document.getElementById("position_guard_fast_trigger")?.checked),
