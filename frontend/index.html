@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261209_14" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261209_15" />
 </head>
 <body>
   <div class="app-shell">
@@ -252,6 +252,7 @@
                 <span class="badge-inline ok" id="guard-status-badge">持仓 AI 哨兵: 每 5 分钟 + 1 分钟急变唤醒</span>
               </div>
               <div class="panel-actions" style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn btn-secondary btn-sm" id="btn-cleanup-orphans">清理币安残留挂单</button>
                 <button class="btn btn-primary btn-sm" id="btn-guard-positions">立即 AI 体检持仓</button>
                 <button class="btn btn-secondary btn-sm" id="btn-reset-paper">重置模拟资金</button>
               </div>
@@ -713,6 +714,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261209_14"></script>
+  <script src="/static/app.js?v=20261209_15"></script>
 </body>
 </html>

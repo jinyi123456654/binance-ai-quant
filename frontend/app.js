@@ -1267,6 +1267,21 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  document.getElementById("btn-cleanup-orphans")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    showToast("正在扫描并彻底清理币安已平仓币种的残留止盈/止损条件单...");
+    try {
+      const res = await api("/api/actions/cleanup-orphan-orders", { method: "POST" });
+      showToast(res.result?.summary || "残留挂单巡检完成");
+      await refreshDashboard();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById("btn-guard-positions")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;

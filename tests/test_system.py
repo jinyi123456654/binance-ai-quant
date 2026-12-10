@@ -1200,6 +1200,126 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
     asyncio.run(_run())
 
 
+def test_binance_algo_orphan_order_cleanup_and_high_winrate_filters(tmp_path: Path):
+    import numpy as np
+    import pandas as pd
+
+    from backend.market.indicator_strategies import detect_indicator_signals
+    from backend.trading.binance_broker import BinanceFuturesBroker
+
+    # Part 1: Verify Binance Algo order cancellation (trigger=True), Watchdog Algo SL dedup, and Global Orphan Sweeper
+    async def _run():
+        test_db = Database(tmp_path / "algo_orphan.db")
+        await test_db.init()
+        bn = BinanceFuturesBroker(test_db)
+        settings = AppSettings()
+        settings.trading.mode = "live"
+        settings.trading.live_confirmed = True
+        settings.trading.binance_api_key = "k"
+        settings.trading.binance_api_secret = "s"
+
+        cancelled_algo_syms: list[str] = []
+        cancelled_reg_orders: list[tuple[str, str]] = []
+        cancelled_single_algo: list[tuple[str, str]] = []
+        created_orders: list[str] = []
+
+        class FakeAlgoExchange:
+            async def load_markets(self):
+                return {}
+
+            async def close(self):
+                return None
+
+            async def fetch_positions(self, symbols=None):
+                # Only BTCUSDT is open; DOGEUSDT & XRPUSDT have ZERO position!
+                return [{"contracts": 0.01, "side": "long", "markPrice": 95000.0, "unrealizedPnl": 5.0, "info": {"symbol": "BTCUSDT"}}]
+
+            async def fetch_open_orders(self, sym, params=None):
+                # Regular orders returns empty; Algo orders (trigger=True) returns TWO duplicate STOP_MARKET SLs on BTCUSDT!
+                if params and params.get("trigger"):
+                    return [
+                        {"id": "algo_sl_old", "side": "sell", "type": "stop_market", "timestamp": 1000, "info": {"algoId": "algo_sl_old", "orderType": "STOP_MARKET"}},
+                        {"id": "algo_sl_new", "side": "sell", "type": "stop_market", "timestamp": 2000, "info": {"algoId": "algo_sl_new", "orderType": "STOP_MARKET"}},
+                    ]
+                return []
+
+            async def cancel_order(self, oid, sym, params=None):
+                if params and params.get("trigger"):
+                    cancelled_single_algo.append((oid, sym))
+                    return {"id": oid}
+                raise RuntimeError("not a regular order")
+
+            async def create_order(self, sym, otype, *args, **kwargs):
+                created_orders.append(f"{sym}:{otype}")
+                return {"id": "unexpected"}
+
+            async def fapiPrivateGetOpenAlgoOrders(self, params):
+                # DOGEUSDT has 2 hanging TP/SL Algo orders despite 0 position; BTCUSDT has active position (MUST NOT touch!)
+                return [
+                    {"symbol": "DOGEUSDT", "algoId": 101, "orderType": "TAKE_PROFIT_MARKET"},
+                    {"symbol": "DOGEUSDT", "algoId": 102, "orderType": "STOP_MARKET"},
+                    {"symbol": "BTCUSDT", "algoId": 201, "orderType": "STOP_MARKET"},
+                ]
+
+            async def fapiPrivateDeleteAlgoOpenOrders(self, params):
+                cancelled_algo_syms.append(params["symbol"])
+                return {"code": 200}
+
+            async def fapiPrivateGetOpenOrders(self, params):
+                # XRPUSDT has a hanging reduceOnly exit + a user manual entry LIMIT (non-reduceOnly, MUST NOT touch!)
+                return [
+                    {"symbol": "XRPUSDT", "orderId": "reg_exit_1", "reduceOnly": True, "type": "LIMIT"},
+                    {"symbol": "ADAUSDT", "orderId": "manual_buy_1", "reduceOnly": False, "closePosition": False, "type": "LIMIT"},
+                ]
+
+            async def fapiPrivateDeleteOrder(self, params):
+                cancelled_reg_orders.append((params["symbol"], str(params["orderId"])))
+                return {"orderId": params["orderId"]}
+
+        bn._create_exchange = lambda s, m: FakeAlgoExchange()
+        res = await bn.cleanup_orphan_orders(settings, "live")
+        assert cancelled_algo_syms == ["DOGEUSDT"]  # Cleaned closed DOGEUSDT Algo orders, kept open BTCUSDT!
+        assert cancelled_reg_orders == [("XRPUSDT", "reg_exit_1")]  # Cleaned reduceOnly exit, preserved manual ADAUSDT limit!
+        assert cancelled_single_algo == [("algo_sl_old", "BTC/USDT:USDT")]  # Deduplicated old duplicate SL on BTCUSDT!
+        assert created_orders == []  # Never created spurious SL orders!
+        assert res["cleaned_count"] == 4  # 2 DOGE algo + 1 XRP reduceOnly + 1 BTC duplicate SL
+
+    asyncio.run(_run())
+
+    # Part 2: Verify High-Win-Rate Anti-Falling-Knife (1H strong bear) & CVD active-seller filters
+    idx = pd.date_range("2026-12-01", periods=50, freq="15min", tz="UTC")
+    boll_c = np.array([100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.6])
+    df_15m_dump_cvd = pd.DataFrame(
+        {
+            "Open": np.concatenate([[boll_c[0]], boll_c[:-1]]),
+            "High": boll_c * 1.003,
+            "Low": np.concatenate([boll_c[:-1] * 0.997, [92.8]]),
+            "Close": boll_c,
+            "Volume": np.full(50, 1000.0),
+            "quote_volume": boll_c * 1000.0,
+            "taker_buy_base": np.full(50, 320.0),  # Only 32% taker buy -> heavy active selling!
+        },
+        index=idx,
+    )
+    df_1h_flat = pd.DataFrame(
+        {"Open": np.full(50, 100.0), "High": np.full(50, 100.5), "Low": np.full(50, 99.5), "Close": np.full(50, 100.0), "Volume": np.full(50, 1000.0)},
+        index=idx,
+    )
+    # Active sellers dumping (32% buy ratio) -> LONG signal MUST be dropped!
+    assert detect_indicator_signals("SOLUSDT", df_15m_dump_cvd, df_1h_flat) == []
+
+    # Strong 1H waterfall bear trend (ADX >= 24, price < ema20 < ema50) -> counter-trend LONG MUST be blocked!
+    df_15m_good_cvd = df_15m_dump_cvd.copy()
+    df_15m_good_cvd["taker_buy_base"] = 620.0
+    h1_crash = np.linspace(130.0, 94.0, 50)
+    df_1h_crash = pd.DataFrame(
+        {"Open": h1_crash + 0.5, "High": h1_crash + 0.8, "Low": h1_crash - 0.8, "Close": h1_crash, "Volume": np.full(50, 2000.0)},
+        index=idx,
+    )
+    assert detect_indicator_signals("SOLUSDT", df_15m_good_cvd, df_1h_crash) == []
+
+
+
 
 
 

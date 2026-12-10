@@ -10,6 +10,7 @@ Features:
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -26,6 +27,7 @@ class BinanceFuturesBroker:
 
     def __init__(self, database: Database) -> None:
         self.db = database
+        self._last_orphan_sweep_ts: float = 0.0
 
     def _create_exchange(self, settings: AppSettings, mode: str) -> ccxt.binanceusdm:
         if mode == "testnet":
@@ -260,8 +262,9 @@ class BinanceFuturesBroker:
                 logger.error("CRITICAL: Hard SL attach failed on %s (%s); closing naked position immediately!", ccxt_sym, sl_exc)
                 try:
                     close_side = "sell" if side == "LONG" else "buy"
-                    await exchange.cancel_all_orders(ccxt_sym)
+                    await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                     await exchange.create_order(ccxt_sym, "market", close_side, qty, params={"reduceOnly": True})
+                    await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                 except Exception as close_exc:
                     logger.error("Emergency close after SL attach failure also errored: %s", close_exc)
                 raise RuntimeError(f"币安端硬止损挂单失败，为防 20x 裸奔已自动紧急市价平仓撤离: {sl_exc}") from sl_exc
@@ -302,6 +305,135 @@ class BinanceFuturesBroker:
             }
         finally:
             await exchange.close()
+
+    async def _cancel_all_symbol_orders(self, exchange: ccxt.binanceusdm, ccxt_sym: str) -> None:
+        """Cancel BOTH regular open orders AND Binance Algo conditional (STOP_MARKET / TAKE_PROFIT_MARKET) orders."""
+        try:
+            await exchange.cancel_all_orders(ccxt_sym)
+        except Exception as exc:
+            logger.debug("cancel_all_orders(regular) note for %s: %s", ccxt_sym, exc)
+        try:
+            await exchange.cancel_all_orders(ccxt_sym, params={"trigger": True})
+        except Exception as exc:
+            logger.debug("cancel_all_orders(trigger/algo) note for %s: %s", ccxt_sym, exc)
+
+    async def _cancel_conditional_order(self, exchange: ccxt.binanceusdm, order_id: str, ccxt_sym: str) -> bool:
+        """Cancel a conditional STOP_MARKET / TAKE_PROFIT_MARKET order (Binance Algo API first, legacy fallback)."""
+        if not order_id:
+            return False
+        try:
+            await exchange.cancel_order(order_id, ccxt_sym, params={"trigger": True})
+            return True
+        except Exception as algo_exc:
+            logger.debug("cancel_order(trigger=True) fallback for %s #%s: %s", ccxt_sym, order_id, algo_exc)
+            try:
+                await exchange.cancel_order(order_id, ccxt_sym)
+                return True
+            except Exception as reg_exc:
+                logger.warning("Cancel conditional order failed for %s #%s: %s", ccxt_sym, order_id, reg_exc)
+                return False
+
+    async def _fetch_all_open_orders(self, exchange: ccxt.binanceusdm, ccxt_sym: str) -> list[dict[str, Any]]:
+        """Fetch BOTH regular open orders AND Binance Algo conditional orders for a symbol."""
+        merged: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for params in ({}, {"trigger": True}):
+            try:
+                rows = await exchange.fetch_open_orders(ccxt_sym, params=params) if params else await exchange.fetch_open_orders(ccxt_sym)
+                for o in rows or []:
+                    oid = str(o.get("id") or o.get("info", {}).get("algoId") or o.get("info", {}).get("orderId") or "")
+                    if oid and oid in seen_ids:
+                        continue
+                    if oid:
+                        seen_ids.add(oid)
+                    merged.append(o)
+            except Exception as exc:
+                logger.debug("fetch_open_orders(%s, %s) note: %s", ccxt_sym, params, exc)
+        return merged
+
+    @staticmethod
+    def _is_sl_order(order: dict[str, Any], close_side: str) -> bool:
+        side_str = str(order.get("side") or order.get("info", {}).get("side") or "").lower()
+        otype = str(
+            order.get("type")
+            or order.get("info", {}).get("orderType")
+            or order.get("info", {}).get("type")
+            or ""
+        ).lower()
+        return side_str == close_side and "stop" in otype and "profit" not in otype
+
+    async def _sweep_orphan_orders_on_exchange(
+        self,
+        exchange: ccxt.binanceusdm,
+        mode: str,
+        live_map: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Find and cancel all hanging conditional/reduceOnly orders on symbols that currently have ZERO open position."""
+        if live_map is None:
+            ex_positions = await exchange.fetch_positions()
+            live_map = {}
+            for ep in ex_positions:
+                if abs(float(ep.get("contracts") or 0.0)) > 0:
+                    raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
+                    if raw_sym:
+                        live_map[raw_sym] = ep
+
+        active_syms = set(live_map.keys())
+        cleaned_syms: dict[str, int] = {}
+
+        # 1. Sweep ALL Binance Algo conditional open orders (STOP_MARKET / TAKE_PROFIT_MARKET) on closed symbols
+        try:
+            raw_algo = await exchange.fapiPrivateGetOpenAlgoOrders({})
+            algo_list = raw_algo if isinstance(raw_algo, list) else (raw_algo.get("orders") or raw_algo.get("rows") or [] if isinstance(raw_algo, dict) else [])
+            orphan_algo_syms: dict[str, int] = {}
+            for ao in algo_list:
+                sym = str(ao.get("symbol") or "").upper()
+                if sym and sym not in active_syms:
+                    orphan_algo_syms[sym] = orphan_algo_syms.get(sym, 0) + 1
+            for sym, cnt in orphan_algo_syms.items():
+                try:
+                    await exchange.fapiPrivateDeleteAlgoOpenOrders({"symbol": sym})
+                    cleaned_syms[sym] = cleaned_syms.get(sym, 0) + cnt
+                except Exception as exc:
+                    logger.warning("Failed to delete orphan Algo orders for %s: %s", sym, exc)
+        except Exception as exc:
+            logger.debug("Account-wide fapiPrivateGetOpenAlgoOrders sweep skipped: %s", exc)
+
+        # 2. Sweep regular reduceOnly / closePosition / conditional exit orders on closed symbols
+        # (never cancels non-reduceOnly manual entry LIMIT orders placed by user)
+        try:
+            raw_open = await exchange.fapiPrivateGetOpenOrders({})
+            open_list = raw_open if isinstance(raw_open, list) else []
+            for ro in open_list:
+                sym = str(ro.get("symbol") or "").upper()
+                if not sym or sym in active_syms:
+                    continue
+                is_reduce = str(ro.get("reduceOnly", "")).lower() == "true" or ro.get("reduceOnly") is True
+                is_close_pos = str(ro.get("closePosition", "")).lower() == "true" or ro.get("closePosition") is True
+                otype = str(ro.get("type") or "").upper()
+                is_cond_exit = "STOP" in otype or "TAKE_PROFIT" in otype
+                if is_reduce or is_close_pos or is_cond_exit:
+                    oid = ro.get("orderId")
+                    if oid is not None:
+                        try:
+                            await exchange.fapiPrivateDeleteOrder({"symbol": sym, "orderId": oid})
+                            cleaned_syms[sym] = cleaned_syms.get(sym, 0) + 1
+                        except Exception as exc:
+                            logger.warning("Failed to delete orphan regular exit order %s on %s: %s", oid, sym, exc)
+        except Exception as exc:
+            logger.debug("Account-wide fapiPrivateGetOpenOrders sweep skipped: %s", exc)
+
+        events: list[dict[str, Any]] = []
+        for sym, cnt in cleaned_syms.items():
+            events.append(
+                {
+                    "type": "orphan_orders_cleaned",
+                    "symbol": sym,
+                    "count": cnt,
+                    "message": f"[{mode.upper()}] 残留挂单守护：检测到 {sym} 已无持仓但币安仍有 {cnt} 笔残留止盈/止损单，已自动彻底撤销",
+                }
+            )
+        return events
 
     def _safe_sl_price(
         self, exchange: ccxt.binanceusdm, ccxt_sym: str, side: str, desired_sl: float, ref_price: float
@@ -438,10 +570,11 @@ class BinanceFuturesBroker:
         mode: str,
         atr_15m_map: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
-        """Reconcile pending limits, live mark prices, TP1 partial fills, post-TP1 trailing stops, and exact Binance exits."""
+        """Reconcile pending limits, live mark prices, TP1 partial fills, post-TP1 trailing stops, exact exits, and orphan orders."""
         open_pos = await self.db.get_open_positions(mode)
         pending = await self.db.get_pending_orders(mode)
-        if not open_pos and not pending:
+        need_orphan_sweep = (time.time() - self._last_orphan_sweep_ts) >= 120.0
+        if not open_pos and not pending and not need_orphan_sweep:
             return []
 
         exchange = self._create_exchange(settings, mode)
@@ -486,8 +619,9 @@ class BinanceFuturesBroker:
                         logger.error("Limit fill SL attach failed on %s (%s); closing naked position!", ccxt_sym, sl_exc)
                         try:
                             close_side = "sell" if order["side"] == "LONG" else "buy"
-                            await exchange.cancel_all_orders(ccxt_sym)
+                            await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                             await exchange.create_order(ccxt_sym, "market", close_side, filled_qty, params={"reduceOnly": True})
+                            await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                         except Exception:
                             pass
                         await self.db.update_pending_order(order["id"], status="CANCELLED")
@@ -575,19 +709,17 @@ class BinanceFuturesBroker:
                             }
                         )
 
-            # 2. Reconcile open positions with Binance live positions
+            # 2. Fetch live Binance positions (used for both open-position reconciliation & orphan order sweep)
             open_pos = await self.db.get_open_positions(mode)
-            if not open_pos:
-                return events
-
-            ex_positions = await exchange.fetch_positions()
             live_map: dict[str, dict[str, Any]] = {}
-            for ep in ex_positions:
-                contracts = abs(float(ep.get("contracts") or 0.0))
-                if contracts > 0:
-                    raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
-                    if raw_sym:
-                        live_map[raw_sym] = ep
+            if open_pos or need_orphan_sweep:
+                ex_positions = await exchange.fetch_positions()
+                for ep in ex_positions:
+                    contracts = abs(float(ep.get("contracts") or 0.0))
+                    if contracts > 0:
+                        raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
+                        if raw_sym:
+                            live_map[raw_sym] = ep
 
             for pos in open_pos:
                 sym = pos["symbol"]
@@ -596,10 +728,8 @@ class BinanceFuturesBroker:
 
                 if not live:
                     # Position closed on exchange (SL or TP2 filled, or manual close on Binance App)
-                    try:
-                        await exchange.cancel_all_orders(ccxt_sym)
-                    except Exception:
-                        pass
+                    # Cancel BOTH regular orders AND Binance Algo conditional (TP1/TP2/SL) orders!
+                    await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                     ticker = await exchange.fetch_ticker(ccxt_sym)
                     last_px = float(ticker.get("last") or pos["mark_price"])
                     entry = float(pos["entry_price"])
@@ -655,7 +785,7 @@ class BinanceFuturesBroker:
                             "symbol": sym,
                             "position_id": pos["id"],
                             "lesson_id": lesson_id,
-                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（净盈亏 {net_after_funding:+.2f} USDT · {reconciled_tag}），残留条件单已自动清理{cd_note}",
+                            "message": f"[{mode.upper()}] {sym} 已在币安端平仓（净盈亏 {net_after_funding:+.2f} USDT · {reconciled_tag}），残留条件单/挂单已彻底清理{cd_note}",
                         }
                     )
                     continue
@@ -664,17 +794,12 @@ class BinanceFuturesBroker:
                 mark_px = float(live.get("markPrice") or pos["mark_price"])
                 unreal = float(live.get("unrealizedPnl") or 0.0)
 
-                # Missing Hard-SL Watchdog: verify an active STOP_MARKET order still protects this live position!
+                # Missing Hard-SL Watchdog (Algo-aware!): verify exactly 1 active STOP_MARKET order protects this live position
                 try:
-                    open_orders = await exchange.fetch_open_orders(ccxt_sym)
+                    open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
-                    has_sl = any(
-                        str(o.get("side") or "").lower() == close_side
-                        and "stop" in str(o.get("type") or o.get("info", {}).get("type") or "").lower()
-                        and "profit" not in str(o.get("type") or o.get("info", {}).get("type") or "").lower()
-                        for o in open_orders
-                    )
-                    if not has_sl and mark_px > 0:
+                    sl_orders = [o for o in open_orders if self._is_sl_order(o, close_side)]
+                    if not sl_orders and mark_px > 0:
                         reattach_sl = self._safe_sl_price(exchange, ccxt_sym, pos["side"], float(pos["stop_loss"]), mark_px)
                         new_sl = await exchange.create_order(
                             ccxt_sym,
@@ -698,6 +823,34 @@ class BinanceFuturesBroker:
                                 "message": f"[{mode.upper()}] 安全守护：检测到 {sym} 币安硬止损单缺失，已自动补挂 STOP_MARKET @ {reattach_sl:g}",
                             }
                         )
+                    elif len(sl_orders) > 1:
+                        # Auto-deduplicate any stacked duplicate STOP_MARKET orders, keeping our tracked or newest SL
+                        tracked_id = str(pos.get("exchange_sl_id") or "")
+                        sl_orders.sort(
+                            key=lambda o: (
+                                str(o.get("id") or "") == tracked_id,
+                                int(o.get("timestamp") or o.get("info", {}).get("updateTime") or 0),
+                                str(o.get("id") or ""),
+                            ),
+                            reverse=True,
+                        )
+                        keep_id = str(sl_orders[0].get("id") or "")
+                        removed = 0
+                        for extra in sl_orders[1:]:
+                            ex_oid = str(extra.get("id") or extra.get("info", {}).get("algoId") or "")
+                            if ex_oid and ex_oid != keep_id:
+                                if await self._cancel_conditional_order(exchange, ex_oid, ccxt_sym):
+                                    removed += 1
+                        if keep_id and keep_id != tracked_id:
+                            await self.db.update_position(pos["id"], exchange_sl_id=keep_id)
+                        if removed:
+                            events.append(
+                                {
+                                    "type": "duplicate_sl_cleaned",
+                                    "symbol": sym,
+                                    "message": f"[{mode.upper()}] 已自动清理 {sym} 多余重复的 {removed} 笔硬止损挂单（保留最新有效止损单）",
+                                }
+                            )
                 except Exception as wd_exc:
                     logger.debug("Missing SL watchdog check skipped for %s: %s", sym, wd_exc)
 
@@ -713,8 +866,7 @@ class BinanceFuturesBroker:
                     be_px = float(exchange.price_to_precision(ccxt_sym, be_raw))
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
                     try:
-                        if pos.get("exchange_sl_id"):
-                            await exchange.cancel_order(pos["exchange_sl_id"], ccxt_sym)
+                        await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
                         new_sl = await exchange.create_order(
                             ccxt_sym,
                             "STOP_MARKET",
@@ -758,8 +910,7 @@ class BinanceFuturesBroker:
                         trail_px = float(exchange.price_to_precision(ccxt_sym, cand_sl))
                         close_side = "sell" if pos["side"] == "LONG" else "buy"
                         try:
-                            if pos.get("exchange_sl_id"):
-                                await exchange.cancel_order(pos["exchange_sl_id"], ccxt_sym)
+                            await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
                             tr_sl = await exchange.create_order(
                                 ccxt_sym,
                                 "STOP_MARKET",
@@ -793,9 +944,80 @@ class BinanceFuturesBroker:
                     mark_price=mark_px,
                     unrealized_pnl=round(unreal, 4),
                 )
+
+            # 3. Account-wide orphan conditional/reduceOnly order sweep (every 2 minutes & immediately after startup)
+            if need_orphan_sweep:
+                self._last_orphan_sweep_ts = time.time()
+                sweep_events = await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map=live_map)
+                events.extend(sweep_events)
         finally:
             await exchange.close()
         return events
+
+    async def _cancel_existing_sl_orders(
+        self, exchange: ccxt.binanceusdm, ccxt_sym: str, close_side: str, tracked_sl_id: str | None = None
+    ) -> None:
+        """Cancel tracked SL order (and any stray duplicate STOP_MARKET orders) while keeping TP orders untouched."""
+        cancelled_any = False
+        if tracked_sl_id:
+            cancelled_any = await self._cancel_conditional_order(exchange, str(tracked_sl_id), ccxt_sym)
+        if not cancelled_any:
+            try:
+                all_open = await self._fetch_all_open_orders(exchange, ccxt_sym)
+                for o in all_open:
+                    if self._is_sl_order(o, close_side):
+                        oid = str(o.get("id") or o.get("info", {}).get("algoId") or "")
+                        if oid:
+                            await self._cancel_conditional_order(exchange, oid, ccxt_sym)
+            except Exception as exc:
+                logger.debug("Fallback SL cleanup note for %s: %s", ccxt_sym, exc)
+
+    async def cleanup_orphan_orders(self, settings: AppSettings, mode: str) -> dict[str, Any]:
+        """Manually sweep ALL orphaned conditional/reduceOnly orders on closed symbols & deduplicate SLs on open ones."""
+        exchange = self._create_exchange(settings, mode)
+        try:
+            await exchange.load_markets()
+            ex_positions = await exchange.fetch_positions()
+            live_map: dict[str, dict[str, Any]] = {}
+            for ep in ex_positions:
+                if abs(float(ep.get("contracts") or 0.0)) > 0:
+                    raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
+                    if raw_sym:
+                        live_map[raw_sym] = ep
+
+            sweep_events = await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map=live_map)
+            self._last_orphan_sweep_ts = time.time()
+
+            # Also deduplicate any extra STOP_MARKET orders on currently open positions
+            dedup_count = 0
+            for sym, ep in live_map.items():
+                ccxt_sym = self._to_ccxt_symbol(sym)
+                close_side = "sell" if ep.get("side") == "long" else "buy"
+                all_open = await self._fetch_all_open_orders(exchange, ccxt_sym)
+                sl_orders = [o for o in all_open if self._is_sl_order(o, close_side)]
+                if len(sl_orders) > 1:
+                    sl_orders.sort(
+                        key=lambda o: (
+                            int(o.get("timestamp") or o.get("info", {}).get("updateTime") or 0),
+                            str(o.get("id") or ""),
+                        ),
+                        reverse=True,
+                    )
+                    for extra in sl_orders[1:]:
+                        oid = str(extra.get("id") or extra.get("info", {}).get("algoId") or "")
+                        if oid and await self._cancel_conditional_order(exchange, oid, ccxt_sym):
+                            dedup_count += 1
+
+            total_cleaned = sum(int(e.get("count", 0)) for e in sweep_events) + dedup_count
+            if total_cleaned > 0:
+                syms_str = "、".join(e["symbol"] for e in sweep_events)
+                extra_txt = f"，并去重 {dedup_count} 笔重复止损单" if dedup_count else ""
+                summary = f"[{mode.upper()}] 已彻底清理币安残留挂单共 {total_cleaned} 笔" + (f"（已平仓币种：{syms_str}）" if syms_str else "") + extra_txt
+            else:
+                summary = f"[{mode.upper()}] 巡检完成：币安账户当前非常干净，无任何残留止盈/止损挂单"
+            return {"cleaned_count": total_cleaned, "events": sweep_events, "dedup_sl_count": dedup_count, "summary": summary}
+        finally:
+            await exchange.close()
 
     async def _record_live_loss_cooldown(
         self,
@@ -829,7 +1051,7 @@ class BinanceFuturesBroker:
         settings: AppSettings | None = None,
     ) -> dict[str, Any]:
         ccxt_sym = self._to_ccxt_symbol(binance_sym)
-        await exchange.cancel_all_orders(ccxt_sym)
+        await self._cancel_all_symbol_orders(exchange, ccxt_sym)
         positions = await exchange.fetch_positions([ccxt_sym])
         closed_any = False
         fill_px = 0.0
@@ -842,6 +1064,8 @@ class BinanceFuturesBroker:
                 )
                 fill_px = float(ord_res.get("average") or ord_res.get("price") or p.get("markPrice") or 0.0)
                 closed_any = True
+        # Double-sweep BOTH regular & Algo orders after close to guarantee zero leftovers
+        await self._cancel_all_symbol_orders(exchange, ccxt_sym)
 
         if fill_px <= 0:
             try:
@@ -907,7 +1131,7 @@ class BinanceFuturesBroker:
             "status": "closed" if closed_any else "ignored",
             "position_ids": closed_ids,
             "lesson_ids": lesson_ids,
-            "summary": f"[{mode.upper()}] 已市价平仓并撤销 {binance_sym} 全部挂单（{reason}）",
+            "summary": f"[{mode.upper()}] 已市价平仓并彻底撤销 {binance_sym} 全部普通与条件挂单（{reason}）",
         }
 
     async def close_symbol_market(
@@ -931,11 +1155,7 @@ class BinanceFuturesBroker:
             sl_px = float(exchange.price_to_precision(ccxt_sym, new_sl))
             close_side = "sell" if pos["side"] == "LONG" else "buy"
             qty = float(pos.get("remaining_qty") or pos["quantity"])
-            if pos.get("exchange_sl_id"):
-                try:
-                    await exchange.cancel_order(pos["exchange_sl_id"], ccxt_sym)
-                except Exception as exc:
-                    logger.warning("Cancel old SL order warning for %s: %s", ccxt_sym, exc)
+            await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
             sl_order = await exchange.create_order(
                 ccxt_sym,
                 "STOP_MARKET",
@@ -984,15 +1204,19 @@ class BinanceFuturesBroker:
         exchange = self._create_exchange(settings, mode)
         results: list[dict[str, Any]] = []
         try:
+            await exchange.load_markets()
             positions = await exchange.fetch_positions()
             for p in positions:
                 contracts = abs(float(p.get("contracts") or 0.0))
                 if contracts > 0:
                     sym = p["symbol"]
                     close_side = "sell" if p.get("side") == "long" else "buy"
-                    await exchange.cancel_all_orders(sym)
+                    await self._cancel_all_symbol_orders(exchange, sym)
                     await exchange.create_order(sym, "market", close_side, contracts, params={"reduceOnly": True})
+                    await self._cancel_all_symbol_orders(exchange, sym)
                     results.append({"symbol": sym, "closed_qty": contracts})
+            # Also sweep any leftover conditional/reduceOnly orders across the entire account
+            await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map={})
             for o in await self.db.get_pending_orders(mode):
                 await self.db.update_pending_order(o["id"], status="CANCELLED")
             for row in await self.db.get_open_positions(mode):

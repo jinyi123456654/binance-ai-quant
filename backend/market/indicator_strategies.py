@@ -3,6 +3,7 @@ combined with Binance USD-M Futures derivatives intelligence (24h volume, fundin
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -23,7 +24,7 @@ def detect_indicator_signals(
     df_1h: pd.DataFrame,
     enabled: dict[str, bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate 5 classic + crypto-pro indicator strategies on 15m + 1H OHLCV and return ranked actionable setups."""
+    """Evaluate 5 classic + crypto-pro indicator strategies on confirmed closed 15m + 1H OHLCV and return ranked setups."""
     if df_15m is None or len(df_15m) < 30 or df_1h is None or len(df_1h) < 30:
         return []
 
@@ -35,7 +36,21 @@ def detect_indicator_signals(
         "supertrend_kdj": True,
     }
 
-    e15 = enrich_dataframe(df_15m)
+    # Anti-fakeout Closed-Candle Guard: if the last 15m bar is still forming (< 14.5m old),
+    # evaluate indicator signals strictly on the latest CONFIRMED CLOSED 15m candle while validating against live price.
+    live_price = float(df_15m["Close"].iloc[-1])
+    eval_15m = df_15m
+    try:
+        last_ts = df_15m.index[-1]
+        if isinstance(last_ts, pd.Timestamp):
+            ts_utc = last_ts.tz_convert(timezone.utc) if last_ts.tzinfo is not None else last_ts.tz_localize(timezone.utc)
+            bar_age = (datetime.now(timezone.utc) - ts_utc.to_pydatetime()).total_seconds()
+            if 0.0 <= bar_age < 870.0 and len(df_15m) >= 32:
+                eval_15m = df_15m.iloc[:-1]
+    except Exception:
+        pass
+
+    e15 = enrich_dataframe(eval_15m)
     e1h = enrich_dataframe(df_1h)
 
     c0 = e15.iloc[-1]
@@ -47,6 +62,10 @@ def detect_indicator_signals(
     price = float(c0["Close"])
     if price <= 0 or not np.isfinite(price):
         return []
+    if live_price > 0 and np.isfinite(live_price):
+        # Abort if live price already drifted violently (> 1.4%) away from the closed signal bar
+        if abs(live_price - price) / price > 0.014:
+            return []
 
     atr15 = max(float(c0["atr14"]) if pd.notna(c0["atr14"]) else price * 0.008, price * 0.003)
     atr1h = max(float(h0["atr14"]) if pd.notna(h0["atr14"]) else price * 0.012, price * 0.005)
@@ -54,6 +73,11 @@ def detect_indicator_signals(
     rsi15 = float(c0["rsi14"]) if pd.notna(c0["rsi14"]) else 50.0
     rsi1h = float(h0["rsi14"]) if pd.notna(h0["rsi14"]) else 50.0
     adx1h = float(h0["adx14"]) if pd.notna(h0["adx14"]) else 20.0
+    h_close = float(h0["Close"])
+    h_ema20 = float(h0["ema20"]) if pd.notna(h0["ema20"]) else h_close
+    h_ema50 = float(h0["ema50"]) if pd.notna(h0["ema50"]) else h_close
+    h1_strong_bear = (h_close < h_ema20 < h_ema50) and (adx1h >= 24.0)
+    h1_strong_bull = (h_close > h_ema20 > h_ema50) and (adx1h >= 24.0)
 
     bb_u15 = float(c0["bb_upper"]) if pd.notna(c0["bb_upper"]) else price * 1.02
     bb_m15 = float(c0["bb_mid"]) if pd.notna(c0["bb_mid"]) else price
@@ -378,27 +402,36 @@ def detect_indicator_signals(
                 }
             )
 
-    # Enrich every detected signal with real Binance Taker Buy Ratio (CVD) & VWAP confirmation bonus
+    # High-Win-Rate Precision Filters:
+    # 1) Block signals fighting strong 1H waterfall bear / vertical bull trends (anti-falling-knife)
+    # 2) Block signals fighting real Binance 3-bar Taker Buy Ratio (CVD) order flow
     taker3_all = float(e15["taker_buy_pct"].tail(3).mean())
+    has_real_taker = "taker_buy_base" in eval_15m.columns
     vwap_all = float(c0["vwap"])
+    filtered: list[dict[str, Any]] = []
     for sig in signals:
         if sig["side"] == "LONG":
+            if h1_strong_bear:
+                continue  # Never catch a falling knife during a strong 1H bear trend (ADX >= 24)
+            if has_real_taker and taker3_all < 47.0:
+                continue  # Never buy while active market sellers still dominate > 53% of volume
             if taker3_all >= 56.0:
                 sig["confidence"] = min(96, sig["confidence"] + 4)
                 sig["reason"] += f"；主动买盘强势({taker3_all:.0f}%)"
-            elif taker3_all <= 40.0 and sig["strategy"] != "BOLL_EXTREME_REVERSION":
-                sig["confidence"] = max(60, sig["confidence"] - 7)
         else:
+            if h1_strong_bull:
+                continue  # Never short into a strong 1H bull squeeze (ADX >= 24)
+            if has_real_taker and taker3_all > 53.0:
+                continue  # Never short while active market buyers still dominate > 53% of volume
             if taker3_all <= 44.0:
                 sig["confidence"] = min(96, sig["confidence"] + 4)
                 sig["reason"] += f"；主动卖盘主导(买盘仅{taker3_all:.0f}%)"
-            elif taker3_all >= 60.0 and sig["strategy"] != "BOLL_EXTREME_REVERSION":
-                sig["confidence"] = max(60, sig["confidence"] - 7)
         sig["vwap"] = _smart_round(vwap_all)
         sig["taker_buy_pct"] = round(taker3_all, 1)
+        filtered.append(sig)
 
-    signals.sort(key=lambda s: s["confidence"], reverse=True)
-    return signals
+    filtered.sort(key=lambda s: s["confidence"], reverse=True)
+    return filtered
 
 
 def summarize_symbol_confluence(signals: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -509,6 +542,6 @@ def evaluate_binance_coin_intelligence(
         notes.append(f"低流通率{circ * 100:.0f}%")
 
     final_score = round(min(98.0, score), 1)
-    passed = final_score >= 76.0
+    passed = final_score >= 81.0
     summary = " · ".join(notes) if notes else "币安资金面校验通过"
     return passed, final_score, summary

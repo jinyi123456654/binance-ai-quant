@@ -374,6 +374,21 @@ async def cancel_single_order(order_id: int) -> dict[str, Any]:
     return {"ok": True, "result": res}
 
 
+@app.post("/api/actions/cleanup-orphan-orders")
+async def cleanup_orphan_orders() -> dict[str, Any]:
+    settings = config_manager.settings
+    mode = settings.trading.mode
+    if mode == "paper":
+        return {"ok": True, "result": {"cleaned_count": 0, "summary": "当前为本地模拟盘，无需清理交易所残留挂单"}}
+    try:
+        res = await engine.binance_broker.cleanup_orphan_orders(settings, mode)
+        await db.log_event("INFO", "EXCHANGE", res["summary"])
+        return {"ok": True, "result": res}
+    except Exception as exc:
+        logger.exception("Cleanup orphan orders failed: %s", exc)
+        raise HTTPException(status_code=500, detail=f"清理残留挂单失败: {exc}") from exc
+
+
 @app.post("/api/actions/emergency-close-all")
 async def emergency_close_all() -> dict[str, Any]:
     settings = config_manager.settings
