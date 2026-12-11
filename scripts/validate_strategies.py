@@ -365,7 +365,7 @@ def simulate_window(
                 closed = True
                 close_reason = "TP2"
             elif tp1_hit:
-                close_qty = rem_qty * 0.5
+                close_qty = rem_qty * 0.30
                 pos["remaining_qty"] = rem_qty - close_qty
                 exit_px = pos["tp1_price"]
                 gross = (exit_px - entry) * close_qty if side == "LONG" else (entry - exit_px) * close_qty

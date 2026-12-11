@@ -349,6 +349,8 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
 
     # 2. Verify end-to-end PositionGuardian TIGHTEN_SL & FLIP_REVERSE (with 10% x 20x fixed_margin)
     async def _run():
+        from backend.market.binance_data import BinanceMarketClient
+
         cm = ConfigManager(tmp_path / "guard_settings.json")
         cm.update(
             {
@@ -371,7 +373,7 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
         test_db = Database(tmp_path / "guard.db")
         await test_db.init()
         await test_db.ensure_account("paper", 1000.0)
-        eng = TradingEngine(cfg_mgr=cm, database=test_db)
+        eng = TradingEngine(cfg_mgr=cm, database=test_db, market=BinanceMarketClient())
 
         # Open a paper LONG position on ETHUSDT @ 3000
         await eng.paper_broker.execute_order(
@@ -413,6 +415,11 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
             }
 
         eng.position_guard.inspect_positions = fake_inspect
+
+        async def fake_btc_guard():
+            return {"bear_shock": False, "bull_shock": False, "strong_bear_impulse": False, "summary": "BTC 正常偏弱，允许反手空"}
+
+        eng._compute_btc_guard_context = fake_btc_guard
 
         # Case A: TIGHTEN_SL tightens stop-loss from 2910 -> 3005 (profit lock!)
         async def fake_ai_tighten(settings, open_positions, inspection):
@@ -2185,6 +2192,185 @@ def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
         await eng.stop()
 
     asyncio.run(_run())
+
+
+def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+
+    from backend.agents.position_guard import detect_position_anomaly
+    from backend.app import app
+    from backend.config import ConfigManager
+    from backend.trading.engine import TradingEngine
+
+    now_utc = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+    re = RiskEngine()
+    settings = AppSettings()
+    acc = {"daily_start_equity": 1000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+
+    # 1. RiskEngine blocks premature AI CLOSE_POSITION on recent normal-fluctuation trade (like RENDERUSDT +0.08%)
+    fresh_open = {
+        "symbol": "RENDERUSDT",
+        "side": "LONG",
+        "entry_price": 1.1380,
+        "mark_price": 1.1389,
+        "tp1_hit": 0,
+        "opened_at": (now_utc - timedelta(minutes=25)).isoformat(),
+    }
+    close_dec = {
+        "action": "CLOSE_POSITION",
+        "symbol": "RENDERUSDT",
+        "confidence": 78,
+    }
+    blocked = re.audit_decision(
+        settings=settings,
+        decision=close_dec,
+        account_state=acc,
+        equity=1000.0,
+        available_balance=900.0,
+        open_positions=[fresh_open],
+        pending_orders=[],
+        current_price=1.1389,
+        atr_1h=0.02,
+        now_utc=now_utc,
+    )
+    assert blocked.approved is False
+    assert "防手贱早平保护" in blocked.rejection_reason
+
+    # Allowed when held >= 120m, OR move >= +1.5%, OR tp1_hit, OR high-conf adverse/shock
+    aged_open = dict(fresh_open, opened_at=(now_utc - timedelta(minutes=135)).isoformat())
+    assert (
+        re.audit_decision(
+            settings, close_dec, acc, 1000.0, 900.0, [aged_open], [], 1.1389, 0.02, now_utc=now_utc
+        ).approved
+        is True
+    )
+    assert (
+        re.audit_decision(
+            settings, close_dec, acc, 1000.0, 900.0, [fresh_open], [], 1.1600, 0.02, now_utc=now_utc
+        ).approved
+        is True
+    )
+    tp1_open = dict(fresh_open, tp1_hit=1)
+    assert (
+        re.audit_decision(
+            settings, close_dec, acc, 1000.0, 900.0, [tp1_open], [], 1.1389, 0.02, now_utc=now_utc
+        ).approved
+        is True
+    )
+
+    # 2. detect_position_anomaly does NOT panic on 65% SL progress or 5m EMA20 break alone
+    no_panic_pos = {
+        "symbol": "NEARUSDT",
+        "side": "LONG",
+        "entry_price": 100.0,
+        "stop_loss": 97.0,
+        "leverage": 10.0,
+        "tp1_hit": 0,
+        "opened_at": (now_utc - timedelta(minutes=45)).isoformat(),
+    }
+    trig_np, alerts_np = detect_position_anomaly(
+        no_panic_pos,
+        {"price": 98.05, "ema20": 99.2, "vol_ratio": 2.5, "rsi14": 35.0},
+        {"price": 98.05, "ema20": 98.8, "macd_hist": -0.05, "vol_ratio": 1.2, "supertrend_dir": "BULL", "supertrend_flip": ""},
+        {"recent_bar_change_pct": -0.25},
+        now_utc=now_utc,
+    )
+    assert trig_np is False and alerts_np == []
+
+    # 3. PositionGuardian blocks un-anomalous CLOSE_NOW when confidence < 88
+    async def _run_guard_and_profile():
+        from backend.market.binance_data import BinanceMarketClient
+
+        cm = ConfigManager(tmp_path / "asym_settings.json")
+        cm.apply_system_profile("pro_high_rr_riskbased")
+        s = cm.settings
+        assert s.risk.position_sizing_mode == "risk_based"
+        assert s.risk.risk_per_trade_pct == 2.0
+        assert s.risk.tp1_close_ratio == pytest.approx(0.30)
+        assert s.risk.min_rr_ratio == 2.0
+        assert s.trading.committee_interval_minutes == 60
+        assert s.trading.position_guard_interval_minutes == 15
+        assert s.trading.strat_holy_grail_pullback is True
+        assert s.trading.strat_sfp_sweep is True
+
+        tdb = Database(tmp_path / "asym_guard.db")
+        await tdb.init()
+        await tdb.ensure_account("paper", 1000.0)
+        eng = TradingEngine(cfg_mgr=cm, database=tdb, market=BinanceMarketClient())
+        await eng.paper_broker.execute_order(
+            s,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "SOLUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "HOLY_GRAIL_FIRST_PULLBACK",
+                "regime": "TRENDING_UP",
+                "entry_price": 100.0,
+                "stop_loss": 98.0,
+                "tp1_price": 104.2,
+                "tp2_price": 109.0,
+                "quantity": 1.0,
+                "notional_usdt": 100.0,
+                "margin_usdt": 10.0,
+                "leverage": 10.0,
+                "risk_usdt": 2.0,
+                "rr_ratio": 3.5,
+            },
+            current_price=100.0,
+        )
+
+        async def fake_inspect(_open_pos):
+            return {
+                "btc_5m": {"price": 95000.0, "recent_bar_change_pct": -0.1},
+                "snapshots": {
+                    "SOLUSDT": {
+                        "tf_5m": {"price": 99.1, "ema20": 99.8, "vol_ratio": 2.0, "rsi14": 40.0},
+                        "tf_15m": {"price": 99.1, "ema20": 99.5, "macd_hist": -0.02, "vol_ratio": 1.1},
+                        "tf_1h": {"price": 99.1, "atr14": 1.5},
+                        "funding_rate_pct": 0.01,
+                    }
+                },
+                "anomalies": {},
+                "any_anomaly": False,
+            }
+
+        async def fake_ai_panic(_settings, _open_pos, _insp):
+            return {
+                "market_pulse": "5m 小幅回踩",
+                "decisions": [
+                    {
+                        "symbol": "SOLUSDT",
+                        "action": "CLOSE_NOW",
+                        "confidence": 82,
+                        "reason": "5m 走弱",
+                    }
+                ],
+                "model": "mock/guard",
+                "latency_ms": 80,
+            }
+
+        eng.position_guard.inspect_positions = fake_inspect
+
+        async def fake_btc_guard():
+            return {"bear_shock": False, "bull_shock": False, "strong_bear_impulse": False, "summary": "BTC 正常偏弱，允许反手空"}
+
+        eng._compute_btc_guard_context = fake_btc_guard
+        eng.position_guard.evaluate_with_ai = fake_ai_panic
+        res = await eng.run_position_guard(force=False)
+        assert res["actions"][0]["action"] == "HOLD"
+        assert len(await tdb.get_open_positions("paper")) == 1
+        await eng.stop()
+
+    asyncio.run(_run_guard_and_profile())
+
+    # 4. /api/dashboard exposes strategy_decay
+    with TestClient(app) as client:
+        r_dash = client.get("/api/dashboard")
+        assert r_dash.status_code == 200
+        assert "strategy_decay" in r_dash.json()
 
 
 

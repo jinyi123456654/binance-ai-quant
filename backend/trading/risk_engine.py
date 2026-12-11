@@ -136,9 +136,64 @@ class RiskEngine:
             return RiskAuditResult(approved=True, checks=checks)
 
         if action == "CLOSE_POSITION":
-            has_pos = any(p["symbol"] == symbol for p in open_positions)
-            if not add_check("平仓校验", has_pos, f"检查是否存在 {symbol} 持仓"):
+            pos = next((p for p in open_positions if p["symbol"] == symbol), None)
+            if not add_check("平仓校验", pos is not None, f"检查是否存在 {symbol} 持仓"):
                 return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"不存在 {symbol} 持仓可平")
+            assert pos is not None
+            hold_mins: float | None = None
+            opened_at = pos.get("opened_at")
+            if opened_at:
+                try:
+                    opened_dt = datetime.fromisoformat(str(opened_at))
+                    if opened_dt.tzinfo is None:
+                        opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                    hold_mins = max(0.0, (now - opened_dt).total_seconds() / 60.0)
+                except Exception:
+                    hold_mins = None
+
+            ref_px = current_price if current_price > 0 else float(pos.get("mark_price") or pos.get("entry_price") or 0.0)
+            entry_px = float(pos.get("entry_price") or 0.0)
+            pos_side = str(pos.get("side") or "LONG").upper()
+            if entry_px > 0 and ref_px > 0:
+                move_pct = (
+                    ((ref_px - entry_px) / entry_px * 100.0)
+                    if pos_side == "LONG"
+                    else ((entry_px - ref_px) / entry_px * 100.0)
+                )
+            else:
+                move_pct = 0.0
+            tp1_hit = bool(pos.get("tp1_hit"))
+            conf = int(decision.get("confidence") or 0)
+            btc_opp_shock = bool(
+                btc_guard_context
+                and (
+                    (pos_side == "LONG" and btc_guard_context.get("bear_shock"))
+                    or (pos_side == "SHORT" and btc_guard_context.get("bull_shock"))
+                )
+            )
+            close_allowed = (
+                (hold_mins is None)
+                or (hold_mins >= 120.0)
+                or (move_pct >= 1.5)
+                or tp1_hit
+                or (conf >= 88 and (move_pct <= -1.2 or btc_opp_shock))
+            )
+            if not close_allowed:
+                hold_val = hold_mins if hold_mins is not None else 0.0
+                add_check(
+                    "防手贱早平保护",
+                    False,
+                    f"{symbol} 持仓仅 {hold_val:.0f}m 且处于正常波动区间({move_pct:+.2f}%)，禁止提前平仓交手续费",
+                )
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=(
+                        f"防手贱早平保护：{symbol} 持仓仅 {hold_val:.0f}m 且处于正常波动区间({move_pct:+.2f}%)，"
+                        "禁止 AI 频繁提前平仓交手续费，请交由交易所硬止损与止盈目标处理"
+                    ),
+                )
+            add_check("防手贱早平保护", True, "满足主动平仓条件")
             return RiskAuditResult(
                 approved=True,
                 checks=checks,

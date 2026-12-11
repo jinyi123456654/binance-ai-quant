@@ -236,6 +236,7 @@ async def get_dashboard() -> dict[str, Any]:
     latest_radar = await db.get_latest_radar_scan()
     events = await db.get_events(limit=30)
     sessions = await db.get_committee_sessions(limit=5)
+    strategy_decay = await engine.get_strategy_decay_status(mode=mode)
     return {
         "account": account,
         "performance": performance,
@@ -245,6 +246,7 @@ async def get_dashboard() -> dict[str, Any]:
         "latest_radar": latest_radar,
         "events": events,
         "recent_sessions": sessions,
+        "strategy_decay": strategy_decay,
         "settings": config_manager.get_public_dict(),
         "risk_presets": RISK_PRESETS,
         "llm_profiles": LLM_PROFILES,

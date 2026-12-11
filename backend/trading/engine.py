@@ -279,6 +279,14 @@ class TradingEngine:
                 self.market.get_klines("BTCUSDT", "15m", 60),
                 self.market.get_klines("BTCUSDT", "1h", 60),
             )
+            if getattr(self.market, "last_source", "") == "synthetic_demo":
+                return {
+                    "bear_shock": False,
+                    "bull_shock": False,
+                    "strong_bear_impulse": False,
+                    "btc_regime_1h": "RANGING",
+                    "summary": "离线合成行情跳过 BTC 极端趋势闸门，允许测试与演练",
+                }
             s15 = summarize_timeframe(df15, "15m")
             s1h = summarize_timeframe(df1h, "1h")
             c15_now = float(df15["Close"].iloc[-1])
@@ -1031,7 +1039,7 @@ class TradingEngine:
                         "risk_audit": chosen_audit.to_dict(),
                         "execution_summary": exec_summary,
                         "latency_ms": int((time.perf_counter() - t0) * 1000),
-                        "models_used": {"technical_vision": "Quant-5-Indicator", "derivatives_flow": "Binance-Live-Intel", "chief_trader": "Auto-Direct-Engine"},
+                        "models_used": {"technical_vision": "Quant-8-Indicator", "derivatives_flow": "Binance-Live-Intel", "chief_trader": "Auto-Direct-Engine"},
                         "token_usage": {"total_tokens": 0},
                     }
                 )
@@ -1113,7 +1121,7 @@ class TradingEngine:
             }
 
     async def run_full_cycle(self) -> dict[str, Any]:
-        """Unified 1-click pipeline: 1) Top-N Radar -> 2) 5-Strategy Indicator Engine -> 3) 5-Agent AI Committee."""
+        """Unified 1-click pipeline: 1) Top-N Radar -> 2) 8-Strategy Indicator Engine -> 3) 5-Agent AI Committee."""
         settings = self.cfg_mgr.settings
         scan = await self.run_radar_scan()
         uni_size = int(scan.get("universe_size") or 0)
@@ -1170,7 +1178,7 @@ class TradingEngine:
                 "indicator": ind_res,
                 "committee": comm_res,
                 "session_id": comm_res.get("session_id"),
-                "summary": f"全流程完成：雷达({uni_size}币) → 5指标巡检 → AI 会诊 #{comm_res.get('session_id')}：{comm_res.get('execution_summary', '')}",
+                "summary": f"全流程完成：雷达({uni_size}币) → 8大指标巡检 → AI 会诊 #{comm_res.get('session_id')}：{comm_res.get('execution_summary', '')}",
             }
         except LLMCallError as exc:
             return {
@@ -1279,14 +1287,20 @@ class TradingEngine:
                     continue
 
                 if act in ("CLOSE_NOW", "FLIP_REVERSE"):
-                    # Anti-whipsaw: avoid closing a brand-new (<3 min) position without anomaly or high confidence
+                    # Anti-panic guard: without hard 15m/BTC/time-stop anomalies, require >=10m age AND conf >=88
                     age_sec = 999.0
                     try:
                         age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(pos["opened_at"])).total_seconds()
                     except Exception:
                         pass
-                    if not force and not has_anomaly and age_sec < 180 and conf < 75:
-                        executed_actions.append({"symbol": sym, "action": "HOLD", "reason": "持仓刚建立不足 3 分钟且无剧烈异动，过滤短线噪音"})
+                    if not force and not has_anomaly and (age_sec < 600 or conf < 88):
+                        executed_actions.append(
+                            {
+                                "symbol": sym,
+                                "action": "HOLD",
+                                "reason": "无 15m/BTC/超时硬异动且置信度未达 88，禁止哨兵恐慌早平，交由硬止损与止盈处理",
+                            }
+                        )
                         continue
 
                     close_reason = f"AI 持仓哨兵平仓 ({reason})"
@@ -1328,6 +1342,16 @@ class TradingEngine:
                         acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
                         rem_open = await self.db.get_open_positions(mode)
                         rem_pending = await self.db.get_pending_orders(mode)
+                        btc_guard = await self._compute_btc_guard_context()
+                        macro_blackout = (
+                            self.news_svc.check_macro_blackout(window_minutes=settings.risk.macro_blackout_minutes)
+                            if settings.risk.macro_blackout_enabled
+                            else None
+                        )
+                        sym_cooldown = await self.db.get_recent_symbol_loss(
+                            mode, sym, settings.risk.symbol_loss_cooldown_hours
+                        )
+                        funding_pct = snap.get("funding_rate_pct")
                         audit = self.risk.audit_decision(
                             settings=settings,
                             decision=rev_dec,
@@ -1338,6 +1362,10 @@ class TradingEngine:
                             pending_orders=rem_pending,
                             current_price=current_price,
                             atr_1h=atr_1h,
+                            macro_blackout=macro_blackout,
+                            btc_guard_context=btc_guard,
+                            funding_rate_pct=funding_pct,
+                            symbol_cooldown_info=sym_cooldown,
                         )
                         if audit.approved and audit.sized_order:
                             if mode == "paper":
@@ -1467,6 +1495,16 @@ class TradingEngine:
                 if chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT")
                 else None
             )
+            tf1h_info = sym_bundle.get("tf_1h") if isinstance(sym_bundle, dict) else None
+            regime_ctx = (
+                {
+                    "regime": tf1h_info.get("regime") or decision.get("market_regime", "RANGING"),
+                    "ker14": tf1h_info.get("ker14"),
+                    "chop14": tf1h_info.get("chop14"),
+                }
+                if isinstance(tf1h_info, dict)
+                else None
+            )
             async with self._order_exec_lock:
                 # Re-fetch fresh account, positions, and pending orders after the 15~25s LLM call to prevent race double-opens
                 account_summary = await self.get_account_summary()
@@ -1487,6 +1525,7 @@ class TradingEngine:
                     btc_guard_context=btc_guard,
                     funding_rate_pct=funding_pct,
                     symbol_cooldown_info=sym_cooldown,
+                    regime_context=regime_ctx if (settings.trading.regime_filter_enabled and regime_ctx) else None,
                 )
 
                 exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"

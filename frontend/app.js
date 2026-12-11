@@ -408,6 +408,7 @@ function renderTopbarAndSidebar(d) {
   document.getElementById("sidebar-profile").textContent =
     s.llm.profile === "gemini_only" ? "纯 Gemini 多模态" : s.llm.profile === "gemini_deepseek_hybrid" ? "Gemini + DeepSeek" : s.llm.profile;
   const sysProfLabels = {
+    pro_high_rr_riskbased: "高盈亏比等风险 2%",
     pro_steady_10x: "稳健复利 10x",
     pro_sniper_8x: "双共振狙击 8x",
     pro_growth_15x: "进取加速 15x",
@@ -903,7 +904,9 @@ function hydrateSettingsForms(s) {
   // Risk form
   const r = s.risk;
   let activeProfile = s.trading?.active_system_profile || "";
-  if (!activeProfile && r.position_sizing_mode === "fixed_margin") {
+  if (!activeProfile && r.position_sizing_mode === "risk_based" && Number(r.risk_per_trade_pct) === 2 && Number(r.min_rr_ratio) >= 2) {
+    activeProfile = "pro_high_rr_riskbased";
+  } else if (!activeProfile && r.position_sizing_mode === "fixed_margin") {
     if (Number(r.fixed_leverage) === 10 && s.trading?.indicator_execution_mode === "smart_tiered") activeProfile = "pro_steady_10x";
     else if (Number(r.fixed_leverage) === 8 && s.trading?.indicator_execution_mode === "strict_confluence") activeProfile = "pro_sniper_8x";
     else if (Number(r.fixed_leverage) === 15 && s.trading?.indicator_execution_mode === "smart_tiered") activeProfile = "pro_growth_15x";
