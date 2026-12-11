@@ -2294,6 +2294,13 @@ def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
         assert s.trading.position_guard_interval_minutes == 15
         assert s.trading.strat_holy_grail_pullback is True
         assert s.trading.strat_sfp_sweep is True
+        assert s.trading.strat_boll_reversion is True
+        assert s.trading.strat_supertrend_kdj is True
+        assert s.trading.regime_filter_enabled is True
+        assert s.trading.strat_rsi_wick_reversal is False
+        assert s.trading.strat_macd_zero_breakout is False
+        assert s.trading.strat_squeeze_breakout is False
+        assert s.trading.strat_macd_zero_cross is False
 
         tdb = Database(tmp_path / "asym_guard.db")
         await tdb.init()
