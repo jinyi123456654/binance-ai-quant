@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from pydantic import BaseModel
 
 from backend.agents.llm_client import LLMCallError
 from backend.auth import (
+    MIN_PASSWORD_LENGTH,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
     create_session_token,
@@ -38,6 +40,10 @@ FRONTEND_DIR = BASE_DIR / "frontend"
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    if not config_manager.settings.security.dashboard_password_hash:
+        logger.warning(
+            "SECURITY NOTICE: 未设置控制台访问密码，生产部署请务必在 .env 中设置 >=10 位 DASHBOARD_PASSWORD（默认仅允许本地 127.0.0.1 访问）。"
+        )
     await engine.start()
     yield
     await engine.stop()
@@ -49,11 +55,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_cors_env = os.environ.get("CORS_ALLOWED_ORIGINS", "").strip()
+_cors_origins = (
+    [o.strip() for o in _cors_env.split(",") if o.strip() and o.strip() != "*"]
+    if _cors_env
+    else ["http://127.0.0.1:8080", "http://localhost:8080"]
+)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -134,8 +146,25 @@ _LOGIN_WINDOW_SEC = 300.0
 
 
 def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return fwd or (request.client.host if request.client else "unknown")
+    direct_ip = request.client.host if request.client else "unknown"
+    trusted_raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
+    if trusted_raw:
+        trusted_set = {ip.strip() for ip in trusted_raw.split(",") if ip.strip()}
+        if direct_ip in trusted_set:
+            fwd = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+            if fwd:
+                return fwd
+    return direct_ip
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    trusted_raw = os.environ.get("TRUSTED_PROXY_IPS", "").strip()
+    direct_ip = request.client.host if request.client else ""
+    if trusted_raw and direct_ip in {ip.strip() for ip in trusted_raw.split(",") if ip.strip()}:
+        return request.headers.get("x-forwarded-proto", "").lower() == "https"
+    return False
 
 
 @app.post("/api/auth/login")
@@ -163,6 +192,7 @@ async def auth_login(req: LoginRequest, request: Request, response: Response) ->
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
+        secure=_is_https_request(request),
         samesite="lax",
         max_age=SESSION_TTL_SECONDS,
     )
@@ -176,7 +206,7 @@ async def auth_logout(response: Response) -> dict[str, Any]:
 
 
 @app.post("/api/auth/password")
-async def update_dashboard_password(req: PasswordUpdateRequest, response: Response) -> dict[str, Any]:
+async def update_dashboard_password(req: PasswordUpdateRequest, request: Request, response: Response) -> dict[str, Any]:
     sec = config_manager.settings.security
     if sec.dashboard_password_hash:
         if not verify_password(req.current_password, sec.dashboard_password_hash):
@@ -187,8 +217,8 @@ async def update_dashboard_password(req: PasswordUpdateRequest, response: Respon
         response.delete_cookie(SESSION_COOKIE_NAME)
         await db.log_event("WARN", "SECURITY", "已关闭网页控制台访问密码锁")
         return {"ok": True, "password_enabled": False, "message": "已关闭控制台访问密码锁"}
-    if len(new_pw) < 6:
-        raise HTTPException(status_code=400, detail="新密码长度不能少于 6 位")
+    if len(new_pw) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400, detail=f"新密码长度不能少于 {MIN_PASSWORD_LENGTH} 位")
     hashed = hash_password(new_pw)
     config_manager.update({"security": {"dashboard_password_hash": hashed}})
     token = create_session_token(config_manager.settings.security.auth_secret, hashed)
@@ -196,6 +226,7 @@ async def update_dashboard_password(req: PasswordUpdateRequest, response: Respon
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
+        secure=_is_https_request(request),
         samesite="lax",
         max_age=SESSION_TTL_SECONDS,
     )
@@ -384,20 +415,21 @@ async def trigger_position_guard() -> dict[str, Any]:
 @app.post("/api/actions/close-position/{position_id}")
 async def close_single_position(position_id: int) -> dict[str, Any]:
     settings = config_manager.settings
-    pos = await db.get_position(position_id)
-    if not pos or pos["status"] != "OPEN":
-        raise HTTPException(status_code=404, detail="持仓不存在或已平仓")
-    if pos["mode"] == "paper":
-        prices = await engine.market.get_mark_prices([pos["symbol"]])
-        px = prices.get(pos["symbol"]) or float(pos["mark_price"])
-        res = await engine.paper_broker.close_position(settings, position_id, px, reason="网页后台手动平仓")
-        engine.schedule_post_trade_review(position_id, res.get("lesson_id"))
-    else:
-        res = await engine.binance_broker.close_symbol_market(
-            settings, pos["mode"], pos["symbol"], reason="网页后台手动平仓"
-        )
-        for pid, lid in zip(res.get("position_ids", []), res.get("lesson_ids", [])):
-            engine.schedule_post_trade_review(pid, lid)
+    async with engine._order_exec_lock:
+        pos = await db.get_position(position_id)
+        if not pos or pos["status"] != "OPEN":
+            raise HTTPException(status_code=404, detail="持仓不存在或已平仓")
+        if pos["mode"] == "paper":
+            prices = await engine.market.get_mark_prices([pos["symbol"]])
+            px = prices.get(pos["symbol"]) or float(pos["mark_price"])
+            res = await engine.paper_broker.close_position(settings, position_id, px, reason="网页后台手动平仓")
+            engine.schedule_post_trade_review(position_id, res.get("lesson_id"))
+        else:
+            res = await engine.binance_broker.close_symbol_market(
+                settings, pos["mode"], pos["symbol"], reason="网页后台手动平仓"
+            )
+            for pid, lid in zip(res.get("position_ids", []), res.get("lesson_ids", [])):
+                engine.schedule_post_trade_review(pid, lid)
     await db.log_event("INFO", "MANUAL", res.get("summary", "手动平仓完成"))
     return {"ok": True, "result": res}
 
@@ -436,12 +468,13 @@ async def emergency_close_all() -> dict[str, Any]:
     settings = config_manager.settings
     config_manager.update({"trading": {"paused": True}})
     mode = settings.trading.mode
-    if mode == "paper":
-        open_pos = await db.get_open_positions("paper")
-        prices = await engine.market.get_mark_prices([p["symbol"] for p in open_pos]) if open_pos else {}
-        results = await engine.paper_broker.emergency_close_all(settings, prices)
-    else:
-        results = await engine.binance_broker.emergency_close_all(settings, mode)
+    async with engine._order_exec_lock:
+        if mode == "paper":
+            open_pos = await db.get_open_positions("paper")
+            prices = await engine.market.get_mark_prices([p["symbol"] for p in open_pos]) if open_pos else {}
+            results = await engine.paper_broker.emergency_close_all(settings, prices)
+        else:
+            results = await engine.binance_broker.emergency_close_all(settings, mode)
     await db.log_event("WARN", "EMERGENCY", f"用户触发一键紧急全平并暂停交易（处理 {len(results)} 笔）")
     await engine.notify.send_alert(
         settings.notify,

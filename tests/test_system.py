@@ -319,12 +319,11 @@ def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
     assert audit.sized_order["notional_usdt"] == pytest.approx(210.0, rel=1e-2)
     assert 4.0 <= audit.sized_order["risk_usdt"] <= 5.0
 
-    # 2. Slightly wide 4.5% SL at 20x (near ~4.5% liquidation) -> auto-tightened to 3.9% safely before liquidation
+    # 2. Wide 4.5% SL at 20x (> 3.9% max_safe_sl_pct) -> strictly rejected (no silent auto-clamping)
     wide_near = dict(dec, stop_loss=95.5, take_profit_1=106.0, take_profit_2=109.0)
     audit_clamped = re.audit_decision(settings, wide_near, acc, 105.0, 105.0, [], [], 100.0, 1.2)
-    assert audit_clamped.approved is True
-    assert audit_clamped.sized_order is not None
-    assert audit_clamped.sized_order["stop_loss"] == pytest.approx(96.1, rel=1e-3)
+    assert audit_clamped.approved is False
+    assert "防爆仓" in audit_clamped.rejection_reason
 
     # 3. Way-too-wide 8.0% SL at 20x -> rejected cleanly
     too_wide = dict(dec, stop_loss=92.0, take_profit_1=114.0, take_profit_2=120.0)
@@ -894,11 +893,9 @@ def test_risk_engine_rr_rounding_auto_calibration():
         "take_profit_2": 53500.0,
     }
     audit = re.audit_decision(settings, btc_dec, acc, 108.97, 108.97, [], [], 50400.0, 350.0)
-    assert audit.approved is True
-    assert audit.sized_order is not None
-    assert audit.sized_order["rr_ratio"] >= 1.50
-    assert audit.sized_order["tp2_price"] > 53500.0
-    assert any("校准" in c["name"] for c in audit.checks)
+    # Fail-closed P0 3.4: never silently push TP2 to force approval; reject RR < min_rr_ratio directly
+    assert audit.approved is False
+    assert "盈亏比不足" in audit.rejection_reason
 
 
 def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path: Path):
@@ -2378,6 +2375,297 @@ def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
         r_dash = client.get("/api/dashboard")
         assert r_dash.status_code == 200
         assert "strategy_decay" in r_dash.json()
+
+
+def test_batch1_p0_security_data_failclosed_and_execution_hardening(tmp_path: Path, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    import numpy as np
+    import pandas as pd
+
+    from backend.app import _client_ip, app
+    from backend.auth import MIN_PASSWORD_LENGTH, resolve_bind_host
+    from backend.config import ConfigManager
+    from backend.market.binance_data import BinanceMarketClient
+    from backend.market.indicator_strategies import detect_indicator_signals
+    from backend.market.indicators import compute_rsi
+    from backend.trading.binance_broker import BinanceFuturesBroker
+
+    # ---- Phase 1: Security (1.1 - 1.4) ----
+    assert resolve_bind_host(has_password=False, requested_host="0.0.0.0") == "127.0.0.1"
+    assert resolve_bind_host(has_password=True, requested_host="0.0.0.0") == "0.0.0.0"
+
+    # Webhook URLs masked in public settings
+    cm_sec = ConfigManager(tmp_path / "sec_settings.json")
+    cm_sec.update(
+        {
+            "notify": {
+                "feishu_webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/secret-token-1234",
+                "wecom_webhook_url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret-wecom-9999",
+            }
+        }
+    )
+    pub_sec = cm_sec.get_public_dict()
+    assert "****" in pub_sec["notify"]["feishu_webhook_url"]
+    assert "secret-token" not in pub_sec["notify"]["feishu_webhook_url"]
+    assert "****" in pub_sec["notify"]["wecom_webhook_url"]
+    assert "secret-wecom" not in pub_sec["notify"]["wecom_webhook_url"]
+
+    # Password < 10 chars rejected
+    with TestClient(app) as client:
+        r_short = client.post("/api/auth/password", json={"new_password": "short123"})
+        assert r_short.status_code == 400
+        assert str(MIN_PASSWORD_LENGTH) in r_short.json()["detail"]
+
+    # _client_ip ignores spoofed X-Forwarded-For unless TRUSTED_PROXY_IPS includes direct peer
+    class _FakeClient:
+        host = "198.51.100.7"
+
+    class _FakeReq:
+        client = _FakeClient()
+        headers = {"x-forwarded-for": "1.2.3.4"}
+
+    monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
+    assert _client_ip(_FakeReq()) == "198.51.100.7"
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "198.51.100.7")
+    assert _client_ip(_FakeReq()) == "1.2.3.4"
+    monkeypatch.delenv("TRUSTED_PROXY_IPS", raising=False)
+
+    # ---- Phase 2: Data fail-closed & RSI bug (2.1 - 2.5) ----
+    # RSI pure uptrend = 100.0, pure downtrend = 0.0, warmup = NaN
+    up_s = pd.Series([100.0 + i for i in range(30)])
+    dn_s = pd.Series([200.0 - i for i in range(30)])
+    rsi_up = compute_rsi(up_s, 14)
+    rsi_dn = compute_rsi(dn_s, 14)
+    assert pd.isna(rsi_up.iloc[0])
+    assert float(rsi_up.iloc[-1]) == pytest.approx(100.0)
+    assert float(rsi_dn.iloc[-1]) == pytest.approx(0.0)
+
+    # Fail-closed klines & derivatives (no synthetic fallback, no fabricated 0.01% funding)
+    async def _test_data_failclosed():
+        mc = BinanceMarketClient()
+
+        async def _boom(*_a, **_kw):
+            raise RuntimeError("offline")
+
+        mc._client.get = _boom
+        with pytest.raises(RuntimeError, match="fail-closed"):
+            await mc.get_klines("BTCUSDT", "15m", 60, allow_synthetic=False)
+        deriv = await mc.get_derivatives_metrics("BTCUSDT")
+        assert deriv["funding_rate"] is None
+        assert deriv["funding_rate_pct"] is None
+        assert deriv["oi_change_4h_pct"] is None
+        assert deriv["top_long_short_ratio"] is None
+        await mc.close()
+
+    asyncio.run(_test_data_failclosed())
+
+    # Fail-closed taker filter: without taker_buy_base, detect_indicator_signals returns []
+    idx = pd.date_range("2026-12-01", periods=50, freq="15min", tz="UTC")
+    no_taker_df = pd.DataFrame(
+        {
+            "Open": [100.0] * 50,
+            "High": [101.0] * 50,
+            "Low": [99.0] * 50,
+            "Close": [100.0] * 49 + [94.0],
+            "Volume": [1000.0] * 50,
+            "quote_volume": [100000.0] * 50,
+        },
+        index=idx,
+    )
+    assert detect_indicator_signals("SOLUSDT", no_taker_df, no_taker_df) == []
+
+    # RiskEngine rejects degraded / synthetic data sources
+    re = RiskEngine()
+    s_live = AppSettings()
+    s_live.trading.mode = "live"
+    acc = {"daily_start_equity": 1000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    dec = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "entry_price": 100.0,
+        "stop_loss": 98.0,
+        "take_profit_1": 104.0,
+        "take_profit_2": 108.0,
+    }
+    aud_okx = re.audit_decision(s_live, dec, acc, 1000.0, 1000.0, [], [], 100.0, 1.5, data_source="okx_swap_mirror")
+    assert aud_okx.approved is False and "数据源降级" in aud_okx.rejection_reason
+    aud_syn = re.audit_decision(AppSettings(), dec, acc, 1000.0, 1000.0, [], [], 100.0, 1.5, data_source="synthetic_demo")
+    assert aud_syn.approved is False and "数据源降级" in aud_syn.rejection_reason
+
+    # ---- Phase 3: Execution hardening (3.1 - 3.7) ----
+    async def _test_execution_p0():
+        tdb = Database(tmp_path / "exec_p0.db")
+        await tdb.init()
+        await tdb.ensure_account("live", 1000.0)
+        bn = BinanceFuturesBroker(tdb)
+        ls = AppSettings()
+        ls.trading.mode = "live"
+        ls.trading.live_confirmed = True
+        ls.trading.binance_api_key = "k"
+        ls.trading.binance_api_secret = "s"
+
+        # 3.5 Isolated margin failure MUST reject (never swallow non-4046 error)
+        class FailMarginEx:
+            async def load_markets(self):
+                return {}
+
+            async def set_margin_mode(self, *a, **kw):
+                raise RuntimeError("Margin mode switch rejected by exchange")
+
+            async def close(self):
+                pass
+
+        bn._create_exchange = lambda _s, _m: FailMarginEx()
+        with pytest.raises(RuntimeError, match="切换逐仓模式失败"):
+            await bn.execute_order(
+                ls,
+                "live",
+                {
+                    "action": "OPEN_LONG",
+                    "symbol": "SOLUSDT",
+                    "side": "LONG",
+                    "order_type": "MARKET",
+                    "strategy": "HOLY_GRAIL",
+                    "regime": "TRENDING_UP",
+                    "entry_price": 100.0,
+                    "stop_loss": 98.0,
+                    "tp1_price": 104.0,
+                    "tp2_price": 108.0,
+                    "quantity": 1.0,
+                    "notional_usdt": 100.0,
+                    "margin_usdt": 10.0,
+                    "leverage": 10.0,
+                    "risk_usdt": 2.0,
+                    "rr_ratio": 3.0,
+                },
+            )
+
+        # 3.1 Partial-fill limit order immediately creates position + attaches SL; 3.2 Unknown exchange pos adopted!
+        now = datetime.now(timezone.utc)
+        await tdb.create_pending_order(
+            {
+                "mode": "live",
+                "symbol": "ETHUSDT",
+                "side": "LONG",
+                "strategy": "SFP_LIQUIDITY_SWEEP",
+                "regime": "RANGING",
+                "order_type": "LIMIT",
+                "status": "PENDING",
+                "limit_price": 3000.0,
+                "quantity": 1.0,
+                "notional_usdt": 3000.0,
+                "margin_usdt": 300.0,
+                "leverage": 10.0,
+                "stop_loss": 2940.0,
+                "tp1_price": 3120.0,
+                "tp2_price": 3240.0,
+                "risk_usdt": 60.0,
+                "rr_ratio": 3.0,
+                "exchange_order_id": "lim_partial_1",
+                "created_at": now.isoformat(),
+                "expires_at": (now + timedelta(hours=2)).isoformat(),
+                "updated_at": now.isoformat(),
+            }
+        )
+
+        sl_created: list[tuple[str, float]] = []
+
+        class PartialAndOrphanEx:
+            async def load_markets(self):
+                return {}
+
+            def amount_to_precision(self, _sym, val):
+                return str(round(val, 4))
+
+            def price_to_precision(self, _sym, val):
+                return str(round(val, 4))
+
+            async def fetch_order(self, oid, sym):
+                # Partially filled (0.4 of 1.0) while still open!
+                return {"id": oid, "status": "open", "filled": 0.4, "average": 3000.0}
+
+            async def cancel_order(self, *a, **kw):
+                return {}
+
+            async def create_order(self, sym, otype, side, qty, price=None, params=None):
+                if otype == "STOP_MARKET":
+                    sl_created.append((sym, float(qty)))
+                return {"id": f"ord_{len(sl_created)}"}
+
+            async def fetch_positions(self):
+                return [
+                    {
+                        "contracts": 0.4,
+                        "side": "long",
+                        "entryPrice": 3000.0,
+                        "markPrice": 3010.0,
+                        "unrealizedPnl": 4.0,
+                        "leverage": 10.0,
+                        "info": {"symbol": "ETHUSDT", "positionAmt": "0.4"},
+                    },
+                    {
+                        "contracts": 5.0,
+                        "side": "short",
+                        "entryPrice": 150.0,
+                        "markPrice": 149.0,
+                        "unrealizedPnl": 5.0,
+                        "leverage": 5.0,
+                        "info": {"symbol": "SOLUSDT", "positionAmt": "-5.0"},
+                    },
+                ]
+
+            async def fetch_open_orders(self, sym, params=None):
+                return []
+
+            async def fapiPrivateGetOpenAlgoOrders(self, _p):
+                return []
+
+            async def fapiPrivateGetOpenOrders(self, _p):
+                return []
+
+            async def close(self):
+                pass
+
+        bn._create_exchange = lambda _s, _m: PartialAndOrphanEx()
+        evs = await bn.sync_exchange_state(ls, "live")
+        open_pos = await tdb.get_open_positions("live")
+        syms_open = {p["symbol"]: p for p in open_pos}
+        # ETHUSDT partially filled (0.4) was promoted to OPEN position and protected with SL!
+        assert "ETHUSDT" in syms_open and syms_open["ETHUSDT"]["quantity"] == pytest.approx(0.4)
+        # SOLUSDT unknown exchange position was adopted into DB and protected with emergency SL!
+        assert "SOLUSDT" in syms_open and syms_open["SOLUSDT"]["strategy"] == "ADOPTED_EXCHANGE_POS"
+        assert any(e["type"] == "orphan_position_adopted" and e["symbol"] == "SOLUSDT" for e in evs)
+        assert any(sym == "ETH/USDT:USDT" and qty == pytest.approx(0.4) for sym, qty in sl_created)
+        assert any(sym == "SOL/USDT:USDT" and qty == pytest.approx(5.0) for sym, qty in sl_created)
+
+        # 3.7 DB partial unique index blocks duplicate OPEN position on same (mode, symbol)
+        with pytest.raises(sqlite3.IntegrityError):
+            await tdb.create_position(
+                {
+                    "mode": "live",
+                    "symbol": "ETHUSDT",
+                    "side": "LONG",
+                    "strategy": "DUP",
+                    "regime": "RANGING",
+                    "status": "OPEN",
+                    "entry_price": 3000.0,
+                    "mark_price": 3000.0,
+                    "quantity": 0.1,
+                    "remaining_qty": 0.1,
+                    "notional_usdt": 300.0,
+                    "margin_usdt": 30.0,
+                    "leverage": 10.0,
+                    "stop_loss": 2940.0,
+                    "initial_stop_loss": 2940.0,
+                    "tp1_price": 3100.0,
+                    "tp2_price": 3200.0,
+                    "opened_at": now.isoformat(),
+                }
+            )
+
+    asyncio.run(_test_execution_p0())
 
 
 

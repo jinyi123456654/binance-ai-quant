@@ -26,6 +26,18 @@ else
   echo "[2/4] 检测到已有 .env 配置，保留现有配置。"
 fi
 
+PW_ENV=$(grep -E '^DASHBOARD_PASSWORD=' .env 2>/dev/null | cut -d '=' -f2- | tr -d '"\r' || true)
+HAS_HASH=0
+if [ -f "data/settings.json" ] && grep -Eq '"dashboard_password_hash"\s*:\s*"scrypt\$' data/settings.json 2>/dev/null; then
+  HAS_HASH=1
+fi
+if [ "${#PW_ENV}" -lt 10 ] && [ "$HAS_HASH" -ne 1 ]; then
+  echo "❌ 安全拦截：禁止无密码公网部署！"
+  echo "   请在 .env 中设置至少 10 位的 DASHBOARD_PASSWORD（例如 DASHBOARD_PASSWORD=YourStrongPass2026）后重新运行 bash deploy.sh。"
+  exit 1
+fi
+
+export BIND_HOST="${BIND_HOST:-0.0.0.0}"
 mkdir -p data/charts
 
 echo "[3/4] 正在构建并后台启动 24/7 量化交易容器（首次构建约 2~3 分钟）..."

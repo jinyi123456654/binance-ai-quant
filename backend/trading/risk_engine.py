@@ -118,6 +118,7 @@ class RiskEngine:
         symbol_cooldown_info: dict[str, Any] | None = None,
         now_utc: datetime | None = None,
         regime_context: dict[str, Any] | None = None,
+        data_source: str | None = None,
     ) -> RiskAuditResult:
         risk = settings.risk
         trading = settings.trading
@@ -248,6 +249,22 @@ class RiskEngine:
         # 3. Symbol, Per-Symbol Cooldown & Concurrency Limits
         if not add_check("标的合法性", bool(symbol) and symbol.endswith("USDT"), f"标的 {symbol}"):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"非法交易对 {symbol}")
+
+        # 2B. Fail-closed Data Source Gate (block synthetic data always; block non-fapi in live/testnet)
+        if data_source is not None:
+            src = str(data_source).strip().lower()
+            is_live_mode = trading.mode in ("live", "testnet")
+            src_blocked = (src in ("synthetic_demo", "unavailable", "")) or (is_live_mode and src != "binance_fapi")
+            if not add_check(
+                "数据源完整性校验",
+                not src_blocked,
+                f"数据源 {src} 校验通过" if not src_blocked else f"数据源降级({src})，禁止开新仓",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"数据源降级禁止开仓：当前行情源为 {src}（非币安实时合约源）",
+                )
 
         if not add_check("黑名单过滤", symbol not in {s.upper() for s in trading.symbol_blacklist}, f"{symbol} 未在黑名单"):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"{symbol} 位于黑名单")
@@ -433,17 +450,8 @@ class RiskEngine:
                         f"1H ATR={atr_1h_pct:.2f}% > 1.9%，保持 {risk.fixed_margin_pct:.0f}% 保证金不变，杠杆由 {orig_lev:.0f}x 平滑降至 {effective_fixed_lev:.0f}x 抗插针",
                     )
 
-            # Keep stop-loss safely inside isolated liquidation distance (~100/lev * 0.78 -> 3.9% at 20x, 7.8% at 10x)
+            # Strict rejection: never silently tighten wide SL to pass validation
             max_safe_sl_pct = min(risk.max_sl_distance_pct, round((100.0 / max(effective_fixed_lev, 1.0)) * 0.78, 2))
-            if sl_dist_pct > max_safe_sl_pct and sl_dist_pct <= max_safe_sl_pct * 1.45:
-                orig_sl_pct = sl_dist_pct
-                sl = entry * (1.0 - max_safe_sl_pct / 100.0) if side == "LONG" else entry * (1.0 + max_safe_sl_pct / 100.0)
-                sl_dist_pct = max_safe_sl_pct
-                add_check(
-                    "高杠杆防爆仓止损收紧",
-                    True,
-                    f"{effective_fixed_lev:.0f}x 逐仓模式自动将止损从 {orig_sl_pct:.2f}% 收紧至 {sl_dist_pct:.2f}%（远早于爆仓线）",
-                )
             sl_ok = min_sl_pct <= sl_dist_pct <= max_safe_sl_pct
             if not add_check(
                 "止损宽度校验",
@@ -453,7 +461,7 @@ class RiskEngine:
                 return RiskAuditResult(
                     approved=False,
                     checks=checks,
-                    rejection_reason=f"{effective_fixed_lev:.0f}x 杠杆下止损距离 {sl_dist_pct:.2f}% 超出防爆仓安全范围 ({min_sl_pct:.2f}%~{max_safe_sl_pct:.2f}%)",
+                    rejection_reason=f"{effective_fixed_lev:.0f}x 杠杆下止损距离 {sl_dist_pct:.2f}% 超出防爆仓安全范围 ({min_sl_pct:.2f}%~{max_safe_sl_pct:.2f}%)，已直接拒绝",
                 )
         else:
             sl_ok = min_sl_pct <= sl_dist_pct <= risk.max_sl_distance_pct
@@ -468,27 +476,11 @@ class RiskEngine:
                     rejection_reason=f"止损距离 {sl_dist_pct:.2f}% 超出合理范围 ({min_sl_pct:.2f}%~{risk.max_sl_distance_pct:.1f}%)",
                 )
 
-        # 5. Weighted Risk-Reward Ratio Check (with auto-calibration for tiny LLM mental-math rounding misses like 1.48 vs 1.50)
+        # 5. Strict Weighted Risk-Reward Ratio Check (never silently push TP2 to force approval)
         weighted_tp = tp1 * risk.tp1_close_ratio + tp2 * (1.0 - risk.tp1_close_ratio)
         reward_dist = abs(weighted_tp - entry)
         risk_dist = abs(entry - sl)
         rr_ratio = round(reward_dist / max(risk_dist, 1e-9), 2)
-        if risk.min_rr_ratio * 0.85 <= rr_ratio < risk.min_rr_ratio and risk.tp1_close_ratio < 0.95:
-            orig_rr = rr_ratio
-            orig_tp2 = tp2
-            target_rr = risk.min_rr_ratio + 0.05
-            req_weighted_reward = target_rr * risk_dist
-            tp1_reward = abs(tp1 - entry)
-            req_tp2_reward = (req_weighted_reward - tp1_reward * risk.tp1_close_ratio) / (1.0 - risk.tp1_close_ratio)
-            if req_tp2_reward > tp1_reward:
-                tp2 = (entry + req_tp2_reward) if side == "LONG" else max(entry * 0.1, entry - req_tp2_reward)
-                weighted_tp = tp1 * risk.tp1_close_ratio + tp2 * (1.0 - risk.tp1_close_ratio)
-                rr_ratio = round(abs(weighted_tp - entry) / max(risk_dist, 1e-9), 2)
-                add_check(
-                    "盈亏比微小误差自动校准",
-                    True,
-                    f"AI 估算盈亏比 {orig_rr:.2f}:1 略低于门槛，微调 TP2 ({orig_tp2:g} -> {tp2:g}) 校准至 {rr_ratio:.2f}:1",
-                )
         if not add_check(
             "最低盈亏比门槛",
             rr_ratio >= risk.min_rr_ratio,
@@ -497,7 +489,7 @@ class RiskEngine:
             return RiskAuditResult(
                 approved=False,
                 checks=checks,
-                rejection_reason=f"盈亏比不足 ({rr_ratio:.2f}:1 < {risk.min_rr_ratio:.2f}:1)",
+                rejection_reason=f"盈亏比不足 ({rr_ratio:.2f}:1 < {risk.min_rr_ratio:.2f}:1)，已直接拒绝",
             )
 
         # 6 & 7. Position Sizing & Same-Direction Correlated Risk Exposure Check

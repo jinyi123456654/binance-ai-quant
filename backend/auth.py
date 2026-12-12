@@ -8,7 +8,16 @@ import secrets
 import time
 
 SESSION_COOKIE_NAME = "baq_session"
-SESSION_TTL_SECONDS = 30 * 24 * 3600  # 30 days
+SESSION_TTL_SECONDS = 7 * 24 * 3600  # 7 days
+MIN_PASSWORD_LENGTH = 10
+
+
+def resolve_bind_host(has_password: bool, requested_host: str | None = None) -> str:
+    """Fail-closed host binding: refuse public 0.0.0.0 bind when dashboard password is not configured."""
+    if not has_password:
+        return "127.0.0.1"
+    host = (requested_host or "").strip()
+    return host or "0.0.0.0"
 
 
 def hash_password(password: str) -> str:

@@ -164,6 +164,22 @@ CREATE TABLE IF NOT EXISTS system_events (
     message TEXT NOT NULL,
     meta_json TEXT
 );
+
+CREATE TABLE IF NOT EXISTS order_intents (
+    client_order_id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    exchange_order_id TEXT,
+    error_msg TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_open_unique
+ON positions(mode, symbol) WHERE status = 'OPEN';
 """
 
 
@@ -698,6 +714,99 @@ class Database:
                     d["meta"] = json.loads(d.pop("meta_json") or "{}")
                 except Exception:
                     d["meta"] = {}
+                rows.append(d)
+            return rows
+        finally:
+            await conn.close()
+
+
+    async def adjust_wallet_balance(self, mode: str, delta: float) -> float:
+        """Atomically adjust wallet_balance in SQLite without read-modify-write races."""
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                """
+                UPDATE account_state
+                SET wallet_balance = ROUND(wallet_balance + ?, 4), updated_at = ?
+                WHERE mode = ?
+                """,
+                (float(delta), utc_now_iso(), mode),
+            )
+            await conn.commit()
+            cur = await conn.execute("SELECT wallet_balance FROM account_state WHERE mode = ?", (mode,))
+            row = await cur.fetchone()
+            return float(row["wallet_balance"]) if row else 0.0
+        finally:
+            await conn.close()
+
+    # ---- Order Intents (Idempotency WAL) ----
+    async def create_order_intent(
+        self,
+        client_order_id: str,
+        mode: str,
+        symbol: str,
+        side: str,
+        payload: dict[str, Any],
+    ) -> None:
+        now = utc_now_iso()
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                """
+                INSERT OR REPLACE INTO order_intents
+                (client_order_id, mode, symbol, side, status, payload_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'PENDING_SUBMIT', ?, ?, ?)
+                """,
+                (client_order_id, mode, symbol, side, json.dumps(payload, ensure_ascii=False), now, now),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def update_order_intent(
+        self,
+        client_order_id: str,
+        status: str,
+        exchange_order_id: str | None = None,
+        error_msg: str | None = None,
+    ) -> None:
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                """
+                UPDATE order_intents
+                SET status = ?,
+                    exchange_order_id = COALESCE(?, exchange_order_id),
+                    error_msg = COALESCE(?, error_msg),
+                    updated_at = ?
+                WHERE client_order_id = ?
+                """,
+                (status, exchange_order_id, error_msg, utc_now_iso(), client_order_id),
+            )
+            await conn.commit()
+        finally:
+            await conn.close()
+
+    async def get_order_intents(self, mode: str, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        conn = await self._connect()
+        try:
+            if status:
+                cur = await conn.execute(
+                    "SELECT * FROM order_intents WHERE mode = ? AND status = ? ORDER BY updated_at DESC LIMIT ?",
+                    (mode, status, limit),
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT * FROM order_intents WHERE mode = ? ORDER BY updated_at DESC LIMIT ?",
+                    (mode, limit),
+                )
+            rows = []
+            for r in await cur.fetchall():
+                d = dict(r)
+                try:
+                    d["payload"] = json.loads(d.pop("payload_json") or "{}")
+                except Exception:
+                    d["payload"] = {}
                 rows.append(d)
             return rows
         finally:

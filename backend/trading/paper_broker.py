@@ -148,9 +148,8 @@ class PaperBroker:
         qty = round(notional / fill_price, 6)
         open_fee = round(notional * fee_rate, 4)
 
-        acc = await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
-        new_wallet = float(acc["wallet_balance"]) - open_fee
-        await self.db.update_account("paper", wallet_balance=round(new_wallet, 4))
+        await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
+        await self.db.adjust_wallet_balance("paper", -open_fee)
 
         pos_id = await self.db.create_position(
             {
@@ -281,8 +280,8 @@ class PaperBroker:
                 # Positive funding: LONG pays SHORT
                 notional_now = rem_qty * px
                 funding_cost = notional_now * fr if side == "LONG" else -notional_now * fr
-                acc = await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
-                await self.db.update_account("paper", wallet_balance=round(float(acc["wallet_balance"]) - funding_cost, 4))
+                await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
+                await self.db.adjust_wallet_balance("paper", -funding_cost)
                 await self.db.update_position(pos["id"], funding_paid=round(float(pos["funding_paid"]) + funding_cost, 4))
 
             # Check Stop Loss first (conservative priority)
@@ -314,8 +313,8 @@ class PaperBroker:
                 close_fee = round(close_qty * tp1 * settings.trading.maker_fee_rate, 4)
                 net_partial = gross - close_fee
 
-                acc = await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
-                await self.db.update_account("paper", wallet_balance=round(float(acc["wallet_balance"]) + net_partial, 4))
+                await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
+                await self.db.adjust_wallet_balance("paper", net_partial)
 
                 new_sl = sl
                 be_moved = 0
@@ -408,7 +407,7 @@ class PaperBroker:
         total_fees = round(float(pos["fees_paid"]) + close_fee, 4)
 
         acc = await self.db.ensure_account("paper", settings.trading.initial_paper_balance)
-        new_wallet = round(float(acc["wallet_balance"]) + net_close, 4)
+        new_wallet = await self.db.adjust_wallet_balance("paper", net_close)
 
         peak_px = compute_peak_price(side, entry, pos.get("peak_price"), exit_price)
         await self.db.update_position(
@@ -445,7 +444,6 @@ class PaperBroker:
 
         await self.db.update_account(
             "paper",
-            wallet_balance=new_wallet,
             consecutive_losses=consec,
             cooldown_until=cooldown_until,
             halted_reason=halted_reason,

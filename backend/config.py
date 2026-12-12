@@ -432,7 +432,9 @@ SECRET_FIELDS = {
     ("trading", "binance_testnet_key"),
     ("trading", "binance_testnet_secret"),
     ("trading", "cryptopanic_api_key"),
+    ("notify", "feishu_webhook_url"),
     ("notify", "feishu_secret"),
+    ("notify", "wecom_webhook_url"),
     ("notify", "pushplus_token"),
     ("security", "dashboard_password_hash"),
     ("security", "auth_secret"),
@@ -500,6 +502,10 @@ class ConfigManager:
             json.dumps(settings.model_dump(), indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
 
     def get_public_dict(self) -> dict[str, Any]:
         raw = self.settings.model_dump()

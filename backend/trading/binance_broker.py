@@ -187,11 +187,13 @@ class BinanceFuturesBroker:
             ccxt_side = "buy" if side == "LONG" else "sell"
             lev = int(max(1, round(sized_order["leverage"])))
 
-            # Ensure isolated margin + target leverage
+            # Ensure isolated margin (fail-closed: only ignore Binance -4046 already-isolated message)
             try:
                 await exchange.set_margin_mode("isolated", ccxt_sym)
-            except Exception:
-                pass
+            except Exception as margin_exc:
+                msg_low = str(margin_exc).lower()
+                if "-4046" not in msg_low and "no need to change margin type" not in msg_low:
+                    raise RuntimeError(f"{sized_order['symbol']} 切换逐仓模式失败，拒绝在未知保证金模式下开单: {margin_exc}") from margin_exc
             actual_lev = lev
             try:
                 await exchange.set_leverage(lev, ccxt_sym)
@@ -232,50 +234,96 @@ class BinanceFuturesBroker:
             tp1_px = float(exchange.price_to_precision(ccxt_sym, sized_order["tp1_price"]))
             tp2_px = float(exchange.price_to_precision(ccxt_sym, sized_order["tp2_price"]))
 
+            # Deterministic Binance-compliant clientOrderId (<= 36 chars) + pre-submit WAL intent
+            dec_tag = str(decision_id) if decision_id is not None else str(int(time.time() // 60))
+            sym_clean = "".join(ch for ch in sized_order["symbol"] if ch.isalnum())[:12]
+            client_order_id = f"baq_{mode[0]}_{sym_clean}_{side[0]}_{dec_tag}"[:36]
+            await self.db.create_order_intent(
+                client_order_id=client_order_id,
+                mode=mode,
+                symbol=sized_order["symbol"],
+                side=side,
+                payload={
+                    "order_type": sized_order["order_type"],
+                    "quantity": qty,
+                    "entry_price": sized_order["entry_price"],
+                    "stop_loss": sl_px,
+                    "tp1_price": tp1_px,
+                    "tp2_price": tp2_px,
+                    "leverage": lev,
+                },
+            )
+
             # Check whether to execute immediately (MARKET) or rest a LIMIT entry
-            if sized_order["order_type"] == "LIMIT":
-                limit_px = float(exchange.price_to_precision(ccxt_sym, sized_order["entry_price"]))
-                main_order = await exchange.create_order(ccxt_sym, "limit", ccxt_side, qty, limit_px)
-                order_status = str(main_order.get("status", "")).lower()
-                if order_status != "closed":
-                    now = datetime.now(timezone.utc)
-                    expires = now + timedelta(hours=settings.trading.limit_order_expiry_hours)
-                    oid = await self.db.create_pending_order(
-                        {
-                            "mode": mode,
-                            "symbol": sized_order["symbol"],
-                            "side": side,
-                            "strategy": sized_order["strategy"],
-                            "regime": sized_order["regime"],
-                            "order_type": "LIMIT",
-                            "status": "PENDING",
-                            "limit_price": limit_px,
-                            "quantity": qty,
-                            "notional_usdt": sized_order["notional_usdt"],
-                            "margin_usdt": sized_order["margin_usdt"],
-                            "leverage": lev,
-                            "stop_loss": sl_px,
-                            "tp1_price": tp1_px,
-                            "tp2_price": tp2_px,
-                            "risk_usdt": sized_order["risk_usdt"],
-                            "rr_ratio": sized_order["rr_ratio"],
-                            "decision_id": decision_id,
-                            "exchange_order_id": str(main_order.get("id", "")),
-                            "created_at": now.isoformat(),
-                            "expires_at": expires.isoformat(),
-                            "updated_at": now.isoformat(),
-                        }
+            try:
+                if sized_order["order_type"] == "LIMIT":
+                    limit_px = float(exchange.price_to_precision(ccxt_sym, sized_order["entry_price"]))
+                    main_order = await exchange.create_order(
+                        ccxt_sym,
+                        "limit",
+                        ccxt_side,
+                        qty,
+                        limit_px,
+                        params={"newClientOrderId": client_order_id},
                     )
-                    return {
-                        "status": "pending_limit",
-                        "order_id": oid,
-                        "exchange_order_id": str(main_order.get("id", "")),
-                        "summary": f"[{mode.upper()}] 已在币安挂 {sized_order['symbol']} {side} 限价单 @ {limit_px:g}（成交后自动补挂硬止损 SL={sl_px:g}）",
-                    }
-                fill_px = float(main_order.get("average") or main_order.get("price") or limit_px)
-            else:
-                main_order = await exchange.create_order(ccxt_sym, "market", ccxt_side, qty)
-                fill_px = float(main_order.get("average") or main_order.get("price") or sized_order["entry_price"])
+                    order_status = str(main_order.get("status", "")).lower()
+                    if order_status != "closed":
+                        now = datetime.now(timezone.utc)
+                        expires = now + timedelta(hours=settings.trading.limit_order_expiry_hours)
+                        ex_oid = str(main_order.get("id", ""))
+                        await self.db.update_order_intent(client_order_id, "PENDING_LIMIT", exchange_order_id=ex_oid)
+                        oid = await self.db.create_pending_order(
+                            {
+                                "mode": mode,
+                                "symbol": sized_order["symbol"],
+                                "side": side,
+                                "strategy": sized_order["strategy"],
+                                "regime": sized_order["regime"],
+                                "order_type": "LIMIT",
+                                "status": "PENDING",
+                                "limit_price": limit_px,
+                                "quantity": qty,
+                                "notional_usdt": sized_order["notional_usdt"],
+                                "margin_usdt": sized_order["margin_usdt"],
+                                "leverage": lev,
+                                "stop_loss": sl_px,
+                                "tp1_price": tp1_px,
+                                "tp2_price": tp2_px,
+                                "risk_usdt": sized_order["risk_usdt"],
+                                "rr_ratio": sized_order["rr_ratio"],
+                                "decision_id": decision_id,
+                                "exchange_order_id": ex_oid,
+                                "created_at": now.isoformat(),
+                                "expires_at": expires.isoformat(),
+                                "updated_at": now.isoformat(),
+                            }
+                        )
+                        return {
+                            "status": "pending_limit",
+                            "order_id": oid,
+                            "exchange_order_id": ex_oid,
+                            "client_order_id": client_order_id,
+                            "summary": f"[{mode.upper()}] 已在币安挂 {sized_order['symbol']} {side} 限价单 @ {limit_px:g}（成交后自动补挂硬止损 SL={sl_px:g}）",
+                        }
+                    fill_px = float(main_order.get("average") or main_order.get("price") or limit_px)
+                    filled_qty = float(main_order.get("filled") or 0.0) or qty
+                else:
+                    main_order = await exchange.create_order(
+                        ccxt_sym,
+                        "market",
+                        ccxt_side,
+                        qty,
+                        params={"newClientOrderId": client_order_id},
+                    )
+                    fill_px = float(main_order.get("average") or main_order.get("price") or sized_order["entry_price"])
+                    filled_qty = float(main_order.get("filled") or 0.0) or qty
+                qty = filled_qty
+                await self.db.update_order_intent(
+                    client_order_id, "FILLED_ATTACHING_SL", exchange_order_id=str(main_order.get("id", ""))
+                )
+            except Exception as ord_exc:
+                await self.db.update_order_intent(client_order_id, "FAILED", error_msg=str(ord_exc)[:300])
+                raise
 
             # Immediately place exchange-side hard SL + TP1/TP2 conditional orders;
             # ZERO-TOLERANCE NAKED GUARD: if hard SL cannot be attached after retries, immediately close position!
@@ -292,8 +340,10 @@ class BinanceFuturesBroker:
                     await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                 except Exception as close_exc:
                     logger.error("Emergency close after SL attach failure also errored: %s", close_exc)
+                await self.db.update_order_intent(client_order_id, "SL_FAILED_EMERGENCY_CLOSED", error_msg=str(sl_exc)[:300])
                 raise RuntimeError(f"币安端硬止损挂单失败，为防 20x 裸奔已自动紧急市价平仓撤离: {sl_exc}") from sl_exc
 
+            await self.db.update_order_intent(client_order_id, "FILLED_PROTECTED")
             pos_id = await self.db.create_position(
                 {
                     "mode": mode,
@@ -461,16 +511,37 @@ class BinanceFuturesBroker:
             )
         return events
 
+    @staticmethod
+    def _is_tp_order(order: dict[str, Any], close_side: str) -> bool:
+        side_str = str(order.get("side") or order.get("info", {}).get("side") or "").lower()
+        otype = str(
+            order.get("type")
+            or order.get("info", {}).get("orderType")
+            or order.get("info", {}).get("type")
+            or ""
+        ).lower()
+        return side_str == close_side and "profit" in otype
+
     def _safe_sl_price(
-        self, exchange: ccxt.binanceusdm, ccxt_sym: str, side: str, desired_sl: float, ref_price: float
+        self,
+        exchange: ccxt.binanceusdm,
+        ccxt_sym: str,
+        side: str,
+        desired_sl: float,
+        ref_price: float,
+        allow_emergency_widen: bool = False,
     ) -> float:
-        """Guarantee SL sits strictly on the safe side of ref_price so Binance won't reject with immediate trigger."""
+        """Guarantee SL sits strictly on the safe side of ref_price; refuse silent >0.5% widening unless emergency."""
         px = desired_sl
         if ref_price > 0:
             if side == "LONG" and px >= ref_price * 0.996:
-                px = ref_price * 0.985
+                if not allow_emergency_widen and (px - ref_price * 0.995) / max(ref_price, 1e-9) > 0.005:
+                    raise RuntimeError(f"止损价 {px:g} 已贴近/高于现价 {ref_price:g}，拒绝静默放宽止损")
+                px = ref_price * (0.985 if allow_emergency_widen else 0.995)
             elif side == "SHORT" and px <= ref_price * 1.004:
-                px = ref_price * 1.015
+                if not allow_emergency_widen and (ref_price * 1.005 - px) / max(ref_price, 1e-9) > 0.005:
+                    raise RuntimeError(f"止损价 {px:g} 已贴近/低于现价 {ref_price:g}，拒绝静默放宽止损")
+                px = ref_price * (1.015 if allow_emergency_widen else 1.005)
         return float(exchange.price_to_precision(ccxt_sym, px))
 
     async def _attach_sl_tp_orders(
@@ -626,9 +697,16 @@ class BinanceFuturesBroker:
                     continue
 
                 status = str(ex_order.get("status", "")).lower()
-                if status == "closed":
+                filled_now = float(ex_order.get("filled") or 0.0)
+                if status == "closed" or filled_now > 0:
                     fill_px = float(ex_order.get("average") or order["limit_price"])
-                    filled_qty = float(ex_order.get("filled") or order["quantity"])
+                    filled_qty = filled_now if filled_now > 0 else float(order["quantity"])
+                    if status != "closed":
+                        # Partially filled limit order: cancel remaining unfilled slice and immediately protect filled_qty!
+                        try:
+                            await exchange.cancel_order(ex_id, ccxt_sym)
+                        except Exception:
+                            pass
                     try:
                         sl_id, tp_id, actual_sl = await self._attach_sl_tp_orders(
                             exchange,
@@ -689,11 +767,12 @@ class BinanceFuturesBroker:
                             "opened_at": utc_now_iso(),
                         }
                     )
+                    part_tag = "部分成交(已撤余单并保护已成交仓位)" if status != "closed" else "完全成交"
                     events.append(
                         {
                             "type": "order_filled",
                             "symbol": order["symbol"],
-                            "message": f"[{mode.upper()}] 限价单成交 {order['symbol']} @ {fill_px:g}，已自动挂上交易所端硬止损 SL={actual_sl:g}",
+                            "message": f"[{mode.upper()}] 限价单{part_tag} {order['symbol']} qty={filled_qty:g} @ {fill_px:g}，已挂上交易所端硬止损 SL={actual_sl:g}",
                         }
                     )
                 elif status in ("canceled", "cancelled", "expired", "rejected"):
@@ -829,8 +908,19 @@ class BinanceFuturesBroker:
                     open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
                     sl_orders = [o for o in open_orders if self._is_sl_order(o, close_side)]
+                    tp_orders = [o for o in open_orders if self._is_tp_order(o, close_side)]
+                    if not tp_orders:
+                        events.append(
+                            {
+                                "type": "missing_tp_warning",
+                                "symbol": sym,
+                                "message": f"[{mode.upper()}] 止盈守护告警：检测到 {sym} 缺少交易所端 TAKE_PROFIT 条件单，请注意核查",
+                            }
+                        )
                     if not sl_orders and mark_px > 0:
-                        reattach_sl = self._safe_sl_price(exchange, ccxt_sym, pos["side"], float(pos["stop_loss"]), mark_px)
+                        reattach_sl = self._safe_sl_price(
+                            exchange, ccxt_sym, pos["side"], float(pos["stop_loss"]), mark_px, allow_emergency_widen=True
+                        )
                         new_sl = await exchange.create_order(
                             ccxt_sym,
                             "STOP_MARKET",
@@ -999,6 +1089,75 @@ class BinanceFuturesBroker:
                     peak_price=peak_px,
                     unrealized_pnl=round(unreal, 4),
                 )
+
+            # 2B. Bidirectional reconciliation (Exchange -> DB): adopt any unknown live position & attach emergency SL!
+            tracked_syms = {p["symbol"] for p in await self.db.get_open_positions(mode)}
+            for raw_sym, live in live_map.items():
+                if raw_sym in tracked_syms:
+                    continue
+                ex_qty = abs(float(live.get("contracts") or 0.0))
+                if ex_qty <= 0:
+                    continue
+                side_raw = str(live.get("side") or "").upper()
+                amt_raw = float(live.get("info", {}).get("positionAmt") or 0.0)
+                ex_side = "SHORT" if (side_raw == "SHORT" or amt_raw < 0) else "LONG"
+                entry_px = float(live.get("entryPrice") or live.get("markPrice") or 0.0)
+                mark_px = float(live.get("markPrice") or entry_px)
+                ex_lev = max(1.0, float(live.get("leverage") or 1.0))
+                ccxt_sym = self._to_ccxt_symbol(raw_sym)
+                close_side = "sell" if ex_side == "LONG" else "buy"
+                em_sl = entry_px * (0.975 if ex_side == "LONG" else 1.025) if entry_px > 0 else mark_px * (0.975 if ex_side == "LONG" else 1.025)
+                sl_id_adopted = ""
+                try:
+                    existing_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
+                    existing_sls = [o for o in existing_orders if self._is_sl_order(o, close_side)]
+                    if existing_sls:
+                        sl_id_adopted = str(existing_sls[0].get("id") or "")
+                        em_sl = float(existing_sls[0].get("stopPrice") or existing_sls[0].get("info", {}).get("stopPrice") or em_sl)
+                    elif mark_px > 0:
+                        em_sl = self._safe_sl_price(exchange, ccxt_sym, ex_side, em_sl, mark_px, allow_emergency_widen=True)
+                        sl_ord = await exchange.create_order(
+                            ccxt_sym,
+                            "STOP_MARKET",
+                            close_side,
+                            ex_qty,
+                            None,
+                            params={"stopPrice": em_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+                        )
+                        sl_id_adopted = str(sl_ord.get("id", ""))
+                except Exception as adopt_exc:
+                    logger.error("Emergency SL attach for adopted position %s failed: %s", raw_sym, adopt_exc)
+                tp1_est = entry_px * (1.04 if ex_side == "LONG" else 0.96)
+                tp2_est = entry_px * (1.08 if ex_side == "LONG" else 0.92)
+                await self.db.create_position(
+                    {
+                        "mode": mode,
+                        "symbol": raw_sym,
+                        "side": ex_side,
+                        "strategy": "ADOPTED_EXCHANGE_POS",
+                        "regime": "UNKNOWN",
+                        "status": "OPEN",
+                        "entry_price": entry_px,
+                        "mark_price": mark_px,
+                        "peak_price": mark_px,
+                        "quantity": ex_qty,
+                        "remaining_qty": ex_qty,
+                        "notional_usdt": round(ex_qty * mark_px, 2),
+                        "margin_usdt": round(ex_qty * mark_px / ex_lev, 2),
+                        "leverage": ex_lev,
+                        "stop_loss": em_sl,
+                        "initial_stop_loss": em_sl,
+                        "tp1_price": tp1_est,
+                        "tp2_price": tp2_est,
+                        "risk_usdt": round(ex_qty * abs(entry_px - em_sl), 2),
+                        "rr_ratio": 1.6,
+                        "exchange_sl_id": sl_id_adopted,
+                        "opened_at": utc_now_iso(),
+                    }
+                )
+                msg = f"[{mode.upper()}] 双向对账告警：发现交易所未知裸仓 {raw_sym} {ex_side} qty={ex_qty:g} @ {entry_px:g}，已自动收编入库并保护止损 SL={em_sl:g}"
+                logger.error(msg)
+                events.append({"type": "orphan_position_adopted", "symbol": raw_sym, "message": msg})
 
             # 3. Account-wide orphan conditional/reduceOnly order sweep (every 2 minutes & immediately after startup)
             if need_orphan_sweep:

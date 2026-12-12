@@ -32,14 +32,18 @@ def _compute_wma(series: pd.Series, period: int) -> pd.Series:
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    """Wilder RSI with exact boundary handling (avg_loss=0 -> 100, avg_gain=0 -> 0) and NaN warmup."""
     delta = series.diff()
     gain = delta.clip(lower=0.0)
     loss = (-delta).clip(lower=0.0)
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
+    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.fillna(50.0)
+    both_zero = (avg_gain == 0.0) & (avg_loss == 0.0)
+    pure_up = (avg_loss == 0.0) & (avg_gain > 0.0)
+    pure_dn = (avg_gain == 0.0) & (avg_loss > 0.0)
+    return rsi.mask(pure_up, 100.0).mask(pure_dn, 0.0).mask(both_zero, 50.0)
 
 
 def compute_macd(series: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series]:
@@ -329,11 +333,16 @@ def compute_qqe_mod(
 
     rs_arr = rsi_smooth.to_numpy(dtype=float)
     dar_arr = dar.to_numpy(dtype=float)
-    fast_tl = np.empty(n, dtype=float)
-    fast_tl[0] = rs_arr[0]
-    for i in range(1, n):
-        new_short = rs_arr[i] + dar_arr[i]
-        new_long = rs_arr[i] - dar_arr[i]
+    fast_tl = np.full(n, np.nan, dtype=float)
+    for i in range(n):
+        if not np.isfinite(rs_arr[i]):
+            continue
+        d_i = dar_arr[i] if np.isfinite(dar_arr[i]) else 0.0
+        if i == 0 or not np.isfinite(fast_tl[i - 1]):
+            fast_tl[i] = rs_arr[i]
+            continue
+        new_short = rs_arr[i] + d_i
+        new_long = rs_arr[i] - d_i
         prev_tl = fast_tl[i - 1]
         if rs_arr[i - 1] > prev_tl and rs_arr[i] > prev_tl:
             fast_tl[i] = max(prev_tl, new_long)
@@ -344,9 +353,11 @@ def compute_qqe_mod(
         else:
             fast_tl[i] = new_short
 
-    qqe_hist = rsi_smooth - 50.0
-    qqe_thresh = (qqe_hist.rolling(50, min_periods=10).std(ddof=0).fillna(5.0) * 0.35).clip(lower=1.5)
-    return qqe_hist, pd.Series(fast_tl, index=series.index), qqe_thresh
+    fast_tl_s = pd.Series(fast_tl, index=series.index)
+    # True QQE histogram: smoothed RSI relative to its ATR-trailed fast trailing line (not redundant rsi - 50)
+    qqe_hist = rsi_smooth - fast_tl_s
+    qqe_thresh = (qqe_hist.rolling(50, min_periods=10).std(ddof=0) * 0.35).clip(lower=1.5)
+    return qqe_hist, fast_tl_s, qqe_thresh
 
 
 def compute_force_index(df: pd.DataFrame, span: int = 2) -> pd.Series:
@@ -375,12 +386,15 @@ def compute_cvd_metrics(df: pd.DataFrame, window: int = 48) -> pd.DataFrame:
     v_sell = (vol - v_buy).clip(lower=0.0)
     delta = v_buy - v_sell
     cvd_roll = delta.rolling(max(1, int(window)), min_periods=1).sum()
+    # Cumulative anchor CVD removes 48-bar rolling drop-off noise when comparing pivot points
+    cvd_cum = delta.cumsum()
     cvd_pct = (delta / vol.replace(0, np.nan)).fillna(0.0).clip(-1.0, 1.0)
     taker3 = (v_buy / vol.replace(0, np.nan) * 100.0).clip(0.0, 100.0).fillna(50.0).rolling(3, min_periods=1).mean()
 
     lows = df["Low"].to_numpy(dtype=float)
     highs = df["High"].to_numpy(dtype=float)
     cvd_arr = cvd_roll.to_numpy(dtype=float)
+    cvd_cum_arr = cvd_cum.to_numpy(dtype=float)
     t3_arr = taker3.to_numpy(dtype=float)
     div_labels = ["NONE"] * n
 
@@ -389,7 +403,7 @@ def compute_cvd_metrics(df: pd.DataFrame, window: int = 48) -> pd.DataFrame:
         prior_end = max(0, t - 4)  # strictly [t-22 .. t-5]
         if prior_end <= prior_start:
             continue
-        win_cvd = cvd_arr[max(0, t - window + 1) : t + 1]
+        win_cvd = cvd_cum_arr[max(0, t - window + 1) : t + 1]
         cvd_std = float(np.std(win_cvd))
         if cvd_std <= 0 or not np.isfinite(cvd_std):
             continue
@@ -401,12 +415,12 @@ def compute_cvd_metrics(df: pd.DataFrame, window: int = 48) -> pd.DataFrame:
 
         bull_div = (
             recent_low < lows[prior_low_idx]
-            and cvd_arr[t] > cvd_arr[prior_low_idx] + 0.15 * cvd_std
+            and cvd_cum_arr[t] > cvd_cum_arr[prior_low_idx] + 0.15 * cvd_std
             and t3_arr[t] >= 50.0
         )
         bear_div = (
             recent_high > highs[prior_high_idx]
-            and cvd_arr[t] < cvd_arr[prior_high_idx] - 0.15 * cvd_std
+            and cvd_cum_arr[t] < cvd_cum_arr[prior_high_idx] - 0.15 * cvd_std
             and t3_arr[t] <= 50.0
         )
         if bull_div and not bear_div:
@@ -624,8 +638,18 @@ def classify_market_regime(edf_1h: pd.DataFrame, edf_15m: pd.DataFrame | None = 
 
 
 def compute_vwap(df: pd.DataFrame, window: int = 24) -> pd.Series:
+    """UTC daily-session anchored VWAP when DatetimeIndex is available; rolling fallback otherwise."""
     tp = (df["High"] + df["Low"] + df["Close"]) / 3.0
-    vol = df["Volume"].replace(0, np.nan)
+    vol = df["Volume"].astype(float).replace(0.0, np.nan)
+    if isinstance(df.index, pd.DatetimeIndex):
+        session_key = (
+            df.index.tz_convert("UTC").strftime("%Y-%m-%d")
+            if df.index.tz is not None
+            else df.index.strftime("%Y-%m-%d")
+        )
+        pv = (tp * vol).groupby(session_key).cumsum()
+        vv = vol.groupby(session_key).cumsum()
+        return (pv / vv).ffill().fillna(df["Close"])
     pv = (tp * vol).rolling(window, min_periods=1).sum()
     vv = vol.rolling(window, min_periods=1).sum()
     return (pv / vv).fillna(df["Close"])

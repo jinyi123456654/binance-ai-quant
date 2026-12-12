@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from backend.market.binance_data import drop_unclosed_bar
 from backend.market.indicators import _smart_round, classify_market_regime, enrich_dataframe
 
 
@@ -111,8 +112,10 @@ def detect_indicator_signals(
     df_1h: pd.DataFrame,
     df_4h: pd.DataFrame | None = None,
     enabled: dict[str, bool] | None = None,
+    require_real_taker: bool = True,
+    enforce_freshness: bool = False,
 ) -> list[dict[str, Any]]:
-    """Evaluate 7 symmetric regime-gated indicator strategies on confirmed closed 15m + 1H (+ optional 4H) OHLCV."""
+    """Evaluate regime-gated indicator strategies strictly on confirmed closed 15m + 1H + 4H OHLCV."""
     if df_15m is None or len(df_15m) < 30 or df_1h is None or len(df_1h) < 30:
         return []
 
@@ -130,22 +133,25 @@ def detect_indicator_signals(
     if enabled:
         flags.update({k: bool(v) for k, v in enabled.items()})
 
-    # Anti-fakeout Closed-Candle Guard: if the last 15m bar is still forming (< 14.5m old),
-    # evaluate indicator signals strictly on the latest CONFIRMED CLOSED 15m candle while validating against live price.
+    # Anti-fakeout Closed-Candle Guard across ALL timeframes (15m, 1H, 4H)
     live_price = float(df_15m["Close"].iloc[-1])
-    eval_15m = df_15m
-    try:
-        last_ts = df_15m.index[-1]
-        if isinstance(last_ts, pd.Timestamp):
-            ts_utc = last_ts.tz_convert(timezone.utc) if last_ts.tzinfo is not None else last_ts.tz_localize(timezone.utc)
-            bar_age = (datetime.now(timezone.utc) - ts_utc.to_pydatetime()).total_seconds()
-            if 0.0 <= bar_age < 870.0 and len(df_15m) >= 32:
-                eval_15m = df_15m.iloc[:-1]
-    except Exception:
-        pass
+    eval_15m = drop_unclosed_bar(df_15m, "15m") if len(df_15m) >= 32 else df_15m
+    eval_1h = drop_unclosed_bar(df_1h, "1h") if len(df_1h) >= 32 else df_1h
+    eval_4h = drop_unclosed_bar(df_4h, "4h") if (df_4h is not None and len(df_4h) >= 32) else df_4h
+
+    if enforce_freshness:
+        try:
+            last_ts = eval_15m.index[-1]
+            if isinstance(last_ts, pd.Timestamp):
+                ts_utc = last_ts.tz_convert(timezone.utc) if last_ts.tzinfo is not None else last_ts.tz_localize(timezone.utc)
+                stale_sec = (datetime.now(timezone.utc) - ts_utc.to_pydatetime()).total_seconds()
+                if stale_sec > 2400.0:  # > 40m old closed 15m bar = stale feed
+                    return []
+        except Exception:
+            return []
 
     e15 = enrich_dataframe(eval_15m)
-    e1h = enrich_dataframe(df_1h)
+    e1h = enrich_dataframe(eval_1h)
 
     c0 = e15.iloc[-1]
     c1 = e15.iloc[-2]
@@ -153,6 +159,12 @@ def detect_indicator_signals(
     c3 = e15.iloc[-4] if len(e15) >= 4 else c2
     h0 = e1h.iloc[-1]
     h1 = e1h.iloc[-2]
+
+    # Fail-closed warmup guard: never fabricate 50.0 when core indicators are NaN
+    if any(pd.isna(c0[k]) for k in ("rsi14", "atr14", "ema20", "adx14")) or any(
+        pd.isna(h0[k]) for k in ("rsi14", "atr14", "ema20", "adx14")
+    ):
+        return []
 
     price = float(c0["Close"])
     if price <= 0 or not np.isfinite(price):
@@ -166,7 +178,7 @@ def detect_indicator_signals(
     if regime_filter_on and regime == "HIGH_VOL_CHAOS":
         return []
     eff_regime = regime if regime_filter_on else "UNFILTERED"
-    bias_4h = _compute_4h_macro_bias(df_4h)
+    bias_4h = _compute_4h_macro_bias(eval_4h)
 
     atr15 = max(float(c0["atr14"]) if pd.notna(c0["atr14"]) else price * 0.008, price * 0.003)
     atr1h = max(float(h0["atr14"]) if pd.notna(h0["atr14"]) else price * 0.012, price * 0.005)
@@ -216,7 +228,10 @@ def detect_indicator_signals(
     is_green = float(c0["Close"]) >= float(c0["Open"])
     is_red = float(c0["Close"]) < float(c0["Open"])
 
-    has_real_taker = "taker_buy_base" in eval_15m.columns
+    has_real_taker = "taker_buy_base" in eval_15m.columns and bool(eval_15m["taker_buy_base"].tail(3).notna().all())
+    if require_real_taker and not has_real_taker:
+        return []
+    data_source = str(df_15m.attrs.get("data_source") or df_1h.attrs.get("data_source") or "unknown")
     taker2 = float(e15["taker_buy_pct"].tail(2).mean())
     taker3 = float(e15["taker_buy_pct"].tail(3).mean())
     taker_1h = float(e1h["taker_buy_pct"].tail(3).mean())
@@ -236,6 +251,8 @@ def detect_indicator_signals(
             "cvd_div": cvd_div_15,
             "sfp_signal": sfp_sig_15,
             "bias_4h": bias_4h,
+            "data_source": data_source,
+            "has_real_taker": has_real_taker,
         }
 
     # ------------------------------------------------------------------
@@ -1089,7 +1106,10 @@ def evaluate_binance_coin_intelligence(
 
     fr = derivatives.get("funding_rate_pct")
     fr_val = float(fr) if fr is not None else 0.0
-    if fr is not None:
+    if fr is None:
+        score -= 4.0
+        notes.append("缺失资金费率数据(降权)")
+    else:
         if side == "LONG" and fr_val >= fr_limit:
             win_tag = "结算前15m严苛窗" if pre_settlement_15m else "常态阈值"
             return False, 0.0, f"币安正费率过高({fr_val:+.4f}%>={fr_limit:.2f}%，{win_tag})多头极度拥挤，过滤防洗多"
@@ -1135,7 +1155,10 @@ def evaluate_binance_coin_intelligence(
     is_reversion = strat in ("BOLL_EXTREME_REVERSION", "SFP_LIQUIDITY_SWEEP", "RSI_WICK_REVERSAL")
 
     oi_chg = derivatives.get("oi_change_4h_pct")
-    if oi_chg is not None:
+    if oi_chg is None:
+        score -= 3.0
+        notes.append("缺失OI数据(降权)")
+    else:
         oi_val = float(oi_chg)
         if dp_4h is not None and abs(dp_4h) > 0.8:
             # Price x OI 4-Quadrant Matrix

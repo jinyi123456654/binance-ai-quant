@@ -19,6 +19,42 @@ BINANCE_VISION = "https://data-api.binance.vision"
 OKX_API = "https://www.okx.com"
 
 
+_INTERVAL_SECONDS = {
+    "1m": 60,
+    "3m": 180,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
+def drop_unclosed_bar(df: pd.DataFrame, interval: str, now_utc: datetime | None = None) -> pd.DataFrame:
+    """Drop trailing still-forming candle so every timeframe operates strictly on closed bars."""
+    if df is None or len(df) < 2:
+        return df
+    sec = _INTERVAL_SECONDS.get(interval)
+    if not sec:
+        return df
+    try:
+        last_ts = df.index[-1]
+        if isinstance(last_ts, pd.Timestamp):
+            ts_utc = last_ts.tz_convert(timezone.utc) if last_ts.tzinfo is not None else last_ts.tz_localize(timezone.utc)
+            ref_now = now_utc or datetime.now(timezone.utc)
+            if ref_now.tzinfo is None:
+                ref_now = ref_now.replace(tzinfo=timezone.utc)
+            age = (ref_now - ts_utc.to_pydatetime()).total_seconds()
+            if 0.0 <= age < (sec - 5.0):
+                trimmed = df.iloc[:-1].copy()
+                trimmed.attrs.update(df.attrs)
+                return trimmed
+    except Exception:
+        pass
+    return df
+
+
 class BinanceMarketClient:
     """Fetches Binance USD-M Futures klines, funding rates, OI, long/short ratios, and 24h tickers.
 
@@ -173,9 +209,17 @@ class BinanceMarketClient:
 
         return {}
 
-    async def get_klines(self, symbol: str, interval: str = "1h", limit: int = 120) -> pd.DataFrame:
-        """Fetch OHLCV DataFrame indexed by UTC DatetimeIndex with columns Open, High, Low, Close, Volume."""
+    async def get_klines(
+        self,
+        symbol: str,
+        interval: str = "1h",
+        limit: int = 120,
+        allow_synthetic: bool = False,
+        drop_unclosed: bool = True,
+    ) -> pd.DataFrame:
+        """Fetch OHLCV DataFrame indexed by UTC DatetimeIndex. Fail-closed unless allow_synthetic=True."""
         raw: list[Any] = []
+        source_used = ""
         if self._fapi_available():
             try:
                 resp = await self._client.get(
@@ -186,7 +230,8 @@ class BinanceMarketClient:
                     self._mark_fapi_blocked()
                 elif resp.status_code == 200:
                     raw = resp.json()
-                    self.last_source = "binance_fapi"
+                    source_used = "binance_fapi"
+                    self.last_source = source_used
             except Exception as exc:
                 logger.warning("FAPI klines error (%s %s): %s", symbol, interval, exc)
 
@@ -198,7 +243,8 @@ class BinanceMarketClient:
                 )
                 if resp.status_code == 200:
                     raw = resp.json()
-                    self.last_source = "binance_vision"
+                    source_used = "binance_vision"
+                    self.last_source = source_used
             except Exception as exc:
                 logger.warning("Binance Vision klines error (%s %s): %s", symbol, interval, exc)
 
@@ -224,41 +270,51 @@ class BinanceMarketClient:
             df = df.set_index("timestamp")
             for col in ["Open", "High", "Low", "Close", "Volume", "quote_volume", "taker_buy_base"]:
                 df[col] = df[col].astype(float)
-            return df[["Open", "High", "Low", "Close", "Volume", "quote_volume", "taker_buy_base"]]
+            out = df[["Open", "High", "Low", "Close", "Volume", "quote_volume", "taker_buy_base"]]
+            out.attrs["data_source"] = source_used
+            return drop_unclosed_bar(out, interval) if drop_unclosed else out
 
-        # Fallback: OKX candles
-        okx_bar_map = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
-        bar = okx_bar_map.get(interval, "1H")
+        # Fallback: OKX candles (supports 1m/5m/15m/1H/4H/1D; marked non-fapi so live trading blocks opens)
+        okx_bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
+        bar = okx_bar_map.get(interval)
         base = symbol.replace("USDT", "")
-        try:
-            resp = await self._client.get(
-                f"{OKX_API}/api/v5/market/candles",
-                params={"instId": f"{base}-USDT-SWAP", "bar": bar, "limit": min(limit, 100)},
-            )
-            if resp.status_code == 200:
-                rows = resp.json().get("data", [])
-                if rows:
-                    rows = list(reversed(rows))
-                    records = [
-                        {
-                            "timestamp": pd.to_datetime(int(r[0]), unit="ms", utc=True),
-                            "Open": float(r[1]),
-                            "High": float(r[2]),
-                            "Low": float(r[3]),
-                            "Close": float(r[4]),
-                            "Volume": float(r[5]),
-                            "quote_volume": float(r[7]) if len(r) > 7 else float(r[4]) * float(r[5]),
-                        }
-                        for r in rows
-                    ]
-                    self.last_source = "okx_swap_mirror"
-                    return pd.DataFrame(records).set_index("timestamp")
-        except Exception as exc:
-            logger.warning("OKX candles error (%s %s): %s", symbol, interval, exc)
+        if bar:
+            try:
+                resp = await self._client.get(
+                    f"{OKX_API}/api/v5/market/candles",
+                    params={"instId": f"{base}-USDT-SWAP", "bar": bar, "limit": min(limit, 100)},
+                )
+                if resp.status_code == 200:
+                    rows = resp.json().get("data", [])
+                    if rows:
+                        rows = list(reversed(rows))
+                        records = [
+                            {
+                                "timestamp": pd.to_datetime(int(r[0]), unit="ms", utc=True),
+                                "Open": float(r[1]),
+                                "High": float(r[2]),
+                                "Low": float(r[3]),
+                                "Close": float(r[4]),
+                                "Volume": float(r[5]),
+                                "quote_volume": float(r[7]) if len(r) > 7 else float(r[4]) * float(r[5]),
+                            }
+                            for r in rows
+                        ]
+                        self.last_source = "okx_swap_mirror"
+                        out = pd.DataFrame(records).set_index("timestamp")
+                        out.attrs["data_source"] = "okx_swap_mirror"
+                        return drop_unclosed_bar(out, interval) if drop_unclosed else out
+            except Exception as exc:
+                logger.warning("OKX candles error (%s %s): %s", symbol, interval, exc)
 
-        # Last-resort deterministic synthetic OHLCV so offline demo & tests remain functional
-        self.last_source = "synthetic_demo"
-        return generate_synthetic_klines(symbol, interval=interval, limit=limit)
+        if allow_synthetic:
+            self.last_source = "synthetic_demo"
+            syn = generate_synthetic_klines(symbol, interval=interval, limit=limit)
+            syn.attrs["data_source"] = "synthetic_demo"
+            return syn
+
+        self.last_source = "unavailable"
+        raise RuntimeError(f"无法获取 {symbol} {interval} 真实行情数据（fail-closed：已禁止合成数据兜底）")
 
     async def get_derivatives_metrics(self, symbol: str) -> dict[str, Any]:
         """Fetch Binance Futures funding rate, mark/index price, open interest, and top trader long/short ratio."""
@@ -316,13 +372,14 @@ class BinanceMarketClient:
                     if oih_resp.status_code == 200:
                         hist = oih_resp.json()
                         if len(hist) >= 5:
-                            latest_oi = float(hist[-1].get("sumOpenInterestValue", 0) or 0)
-                            oi_4h = float(hist[-5].get("sumOpenInterestValue", 0) or 0)
+                            # Use coin-denominated sumOpenInterest to avoid double-counting price change
+                            latest_oi = float(hist[-1].get("sumOpenInterest", 0) or 0)
+                            oi_4h = float(hist[-5].get("sumOpenInterest", 0) or 0)
                             if oi_4h > 0:
                                 metrics["oi_change_4h_pct"] = round((latest_oi - oi_4h) / oi_4h * 100.0, 2)
                         if len(hist) >= 24:
-                            latest_oi = float(hist[-1].get("sumOpenInterestValue", 0) or 0)
-                            oi_24h = float(hist[0].get("sumOpenInterestValue", 0) or 0)
+                            latest_oi = float(hist[-1].get("sumOpenInterest", 0) or 0)
+                            oi_24h = float(hist[0].get("sumOpenInterest", 0) or 0)
                             if oi_24h > 0:
                                 metrics["oi_change_24h_pct"] = round((latest_oi - oi_24h) / oi_24h * 100.0, 2)
 
@@ -374,14 +431,7 @@ class BinanceMarketClient:
         except Exception:
             pass
 
-        if metrics["funding_rate"] is None:
-            # Neutral fallback estimate if network is offline
-            metrics["funding_rate"] = 0.0001
-            metrics["funding_rate_pct"] = 0.01
-            metrics["top_long_short_ratio"] = 1.08
-            metrics["oi_change_4h_pct"] = 1.4
-            metrics["source"] = "estimated_fallback"
-
+        # Fail-closed: never fabricate fake funding/L-S/OI values when offline; leave missing fields as None
         return metrics
 
     async def get_mark_prices(self, symbols: list[str]) -> dict[str, float]:
@@ -393,9 +443,12 @@ class BinanceMarketClient:
             if sym in tickers and tickers[sym]["price"] > 0:
                 prices[sym] = tickers[sym]["price"]
             else:
-                df = await self.get_klines(sym, interval="15m", limit=2)
-                if not df.empty:
-                    prices[sym] = float(df["Close"].iloc[-1])
+                try:
+                    df = await self.get_klines(sym, interval="15m", limit=2, drop_unclosed=False)
+                    if not df.empty:
+                        prices[sym] = float(df["Close"].iloc[-1])
+                except Exception:
+                    pass
         return prices
 
 
@@ -416,7 +469,7 @@ def generate_synthetic_klines(symbol: str, interval: str = "1h", limit: int = 12
     seed = sum(ord(c) for c in f"{symbol}:{interval}") + int(time.time() // 3600)
     rng = np.random.default_rng(seed)
     start_price = base_prices.get(symbol, 15.0 + (seed % 80))
-    step_map = {"15m": "15min", "1h": "1h", "4h": "4h", "1d": "1D"}
+    step_map = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h", "1d": "1D"}
     freq = step_map.get(interval, "1h")
     end_ts = pd.Timestamp.now(tz="UTC").floor(freq)
     idx = pd.date_range(end=end_ts, periods=limit, freq=freq)

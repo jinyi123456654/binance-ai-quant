@@ -352,27 +352,28 @@ class TradingEngine:
         mode = settings.trading.mode
         events: list[dict[str, Any]] = []
 
-        if mode == "paper":
-            open_pos = await self.db.get_open_positions("paper")
-            pending = await self.db.get_pending_orders("paper")
-            symbols = list({p["symbol"] for p in open_pos} | {o["symbol"] for o in pending})
-            if symbols:
-                prices = await self.market.get_mark_prices(symbols)
-                atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
-                funding_rates = await self._get_open_funding_rates(open_pos)
-                events = await self.paper_broker.process_market_ticks(
-                    settings,
-                    prices,
-                    funding_rates=funding_rates or None,
-                    atr_15m_map=atr15_map,
-                )
-        else:
-            try:
-                open_pos = await self.db.get_open_positions(mode)
-                atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
-                events = await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
-            except Exception as exc:
-                logger.warning("Exchange state sync error (%s): %s", mode, exc)
+        async with self._order_exec_lock:
+            if mode == "paper":
+                open_pos = await self.db.get_open_positions("paper")
+                pending = await self.db.get_pending_orders("paper")
+                symbols = list({p["symbol"] for p in open_pos} | {o["symbol"] for o in pending})
+                if symbols:
+                    prices = await self.market.get_mark_prices(symbols)
+                    atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
+                    funding_rates = await self._get_open_funding_rates(open_pos)
+                    events = await self.paper_broker.process_market_ticks(
+                        settings,
+                        prices,
+                        funding_rates=funding_rates or None,
+                        atr_15m_map=atr15_map,
+                    )
+            else:
+                try:
+                    open_pos = await self.db.get_open_positions(mode)
+                    atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
+                    events = await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
+                except Exception as exc:
+                    logger.warning("Exchange state sync error (%s): %s", mode, exc)
 
         for ev in events:
             live_hub.emit("risk_executor", ev["message"], level="INFO")
@@ -960,6 +961,7 @@ class TradingEngine:
                         "btc_guard_context": btc_guard,
                         "funding_rate_pct": cand["derivatives"].get("funding_rate_pct"),
                         "symbol_cooldown_info": sym_cd,
+                        "data_source": s_obj.get("data_source") or self.market.last_source,
                     }
                     if "regime_context" in audit_params and settings.trading.regime_filter_enabled:
                         audit_kwargs["regime_context"] = cand.get("regime_context")
@@ -1304,13 +1306,14 @@ class TradingEngine:
                         continue
 
                     close_reason = f"AI 持仓哨兵平仓 ({reason})"
-                    if mode == "paper":
-                        close_res = await self.paper_broker.close_position(settings, pos["id"], current_price, reason=close_reason)
-                        self.schedule_post_trade_review(pos["id"], close_res.get("lesson_id"))
-                    else:
-                        close_res = await self.binance_broker.close_symbol_market(settings, mode, sym, reason=close_reason)
-                        for pid, lid in zip(close_res.get("position_ids", []), close_res.get("lesson_ids", [])):
-                            self.schedule_post_trade_review(pid, lid)
+                    async with self._order_exec_lock:
+                        if mode == "paper":
+                            close_res = await self.paper_broker.close_position(settings, pos["id"], current_price, reason=close_reason)
+                            self.schedule_post_trade_review(pos["id"], close_res.get("lesson_id"))
+                        else:
+                            close_res = await self.binance_broker.close_symbol_market(settings, mode, sym, reason=close_reason)
+                            for pid, lid in zip(close_res.get("position_ids", []), close_res.get("lesson_ids", [])):
+                                self.schedule_post_trade_review(pid, lid)
                     close_summary = close_res.get("summary", close_reason)
                     live_hub.emit("risk_executor", close_summary, level="WARN")
                     await self.db.log_event("WARN", "GUARD", close_summary, dec)
@@ -1324,61 +1327,63 @@ class TradingEngine:
                         and (time.time() - self._last_reverse_ts.get(sym, 0.0)) >= 900
                     )
                     if can_reverse:
-                        rev_action = "OPEN_SHORT" if pos["side"] == "LONG" else "OPEN_LONG"
-                        rev_dec = {
-                            "action": rev_action,
-                            "symbol": sym,
-                            "order_type": "MARKET",
-                            "selected_strategy": "GUARD_REVERSE",
-                            "market_regime": "VOLATILE_REVERSAL",
-                            "entry_price": current_price,
-                            "stop_loss": float(dec.get("reverse_stop_loss") or 0.0),
-                            "take_profit_1": float(dec.get("reverse_tp1") or 0.0),
-                            "take_profit_2": float(dec.get("reverse_tp2") or 0.0),
-                            "confidence": conf,
-                            "reasoning": f"AI 持仓哨兵确认反转反手: {reason}",
-                        }
-                        acc_summary = await self.get_account_summary()
-                        acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
-                        rem_open = await self.db.get_open_positions(mode)
-                        rem_pending = await self.db.get_pending_orders(mode)
-                        btc_guard = await self._compute_btc_guard_context()
-                        macro_blackout = (
-                            self.news_svc.check_macro_blackout(window_minutes=settings.risk.macro_blackout_minutes)
-                            if settings.risk.macro_blackout_enabled
-                            else None
-                        )
-                        sym_cooldown = await self.db.get_recent_symbol_loss(
-                            mode, sym, settings.risk.symbol_loss_cooldown_hours
-                        )
-                        funding_pct = snap.get("funding_rate_pct")
-                        audit = self.risk.audit_decision(
-                            settings=settings,
-                            decision=rev_dec,
-                            account_state=acc_row,
-                            equity=acc_summary["equity"],
-                            available_balance=acc_summary["available_balance"],
-                            open_positions=rem_open,
-                            pending_orders=rem_pending,
-                            current_price=current_price,
-                            atr_1h=atr_1h,
-                            macro_blackout=macro_blackout,
-                            btc_guard_context=btc_guard,
-                            funding_rate_pct=funding_pct,
-                            symbol_cooldown_info=sym_cooldown,
-                        )
-                        if audit.approved and audit.sized_order:
-                            if mode == "paper":
-                                rev_res = await self.paper_broker.execute_order(settings, audit.sized_order, current_price)
+                        async with self._order_exec_lock:
+                            rev_action = "OPEN_SHORT" if pos["side"] == "LONG" else "OPEN_LONG"
+                            rev_dec = {
+                                "action": rev_action,
+                                "symbol": sym,
+                                "order_type": "MARKET",
+                                "selected_strategy": "GUARD_REVERSE",
+                                "market_regime": "VOLATILE_REVERSAL",
+                                "entry_price": current_price,
+                                "stop_loss": float(dec.get("reverse_stop_loss") or 0.0),
+                                "take_profit_1": float(dec.get("reverse_tp1") or 0.0),
+                                "take_profit_2": float(dec.get("reverse_tp2") or 0.0),
+                                "confidence": conf,
+                                "reasoning": f"AI 持仓哨兵确认反转反手: {reason}",
+                            }
+                            acc_summary = await self.get_account_summary()
+                            acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
+                            rem_open = await self.db.get_open_positions(mode)
+                            rem_pending = await self.db.get_pending_orders(mode)
+                            btc_guard = await self._compute_btc_guard_context()
+                            macro_blackout = (
+                                self.news_svc.check_macro_blackout(window_minutes=settings.risk.macro_blackout_minutes)
+                                if settings.risk.macro_blackout_enabled
+                                else None
+                            )
+                            sym_cooldown = await self.db.get_recent_symbol_loss(
+                                mode, sym, settings.risk.symbol_loss_cooldown_hours
+                            )
+                            funding_pct = snap.get("funding_rate_pct")
+                            audit = self.risk.audit_decision(
+                                settings=settings,
+                                decision=rev_dec,
+                                account_state=acc_row,
+                                equity=acc_summary["equity"],
+                                available_balance=acc_summary["available_balance"],
+                                open_positions=rem_open,
+                                pending_orders=rem_pending,
+                                current_price=current_price,
+                                atr_1h=atr_1h,
+                                macro_blackout=macro_blackout,
+                                btc_guard_context=btc_guard,
+                                funding_rate_pct=funding_pct,
+                                symbol_cooldown_info=sym_cooldown,
+                                data_source=self.market.last_source,
+                            )
+                            if audit.approved and audit.sized_order:
+                                if mode == "paper":
+                                    rev_res = await self.paper_broker.execute_order(settings, audit.sized_order, current_price)
+                                else:
+                                    rev_res = await self.binance_broker.execute_order(settings, mode, audit.sized_order)
+                                self._last_reverse_ts[sym] = time.time()
+                                reverse_summary = f" -> 反手开仓成功: {rev_res.get('summary', '')}"
+                                live_hub.emit("risk_executor", f"{sym} 反手开单已执行: {rev_res.get('summary', '')}", level="INFO")
+                                await self.db.log_event("INFO", "GUARD_REVERSE", rev_res.get("summary", ""), audit.sized_order)
                             else:
-                                rev_res = await self.binance_broker.execute_order(settings, mode, audit.sized_order)
-                            self._last_reverse_ts[sym] = time.time()
-                            reverse_summary = f" -> 反手开仓成功: {rev_res.get('summary', '')}"
-                            live_hub.emit("risk_executor", f"{sym} 反手开单已执行: {rev_res.get('summary', '')}", level="INFO")
-                            await self.db.log_event("INFO", "GUARD_REVERSE", rev_res.get("summary", ""), audit.sized_order)
-                        else:
-                            reverse_summary = f" -> 反手被硬风控拦截: {audit.rejection_reason}"
-                            live_hub.emit("risk_executor", f"{sym} 反手未通过风控: {audit.rejection_reason}", level="WARN")
+                                reverse_summary = f" -> 反手被硬风控拦截: {audit.rejection_reason}"
+                                live_hub.emit("risk_executor", f"{sym} 反手未通过风控: {audit.rejection_reason}", level="WARN")
 
                     if settings.notify.notify_on_trade:
                         await self.notify.send_alert(
@@ -1526,6 +1531,7 @@ class TradingEngine:
                     funding_rate_pct=funding_pct,
                     symbol_cooldown_info=sym_cooldown,
                     regime_context=regime_ctx if (settings.trading.regime_filter_enabled and regime_ctx) else None,
+                    data_source=None if demo_mode else scan.get("data_source", self.market.last_source),
                 )
 
                 exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"
