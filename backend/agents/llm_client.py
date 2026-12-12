@@ -71,6 +71,45 @@ class UnifiedLLMClient:
             return bool(llm_cfg.openrouter_api_key.strip())
         return False
 
+    async def validate_configured_models(self, llm_cfg: LLMConfig) -> dict[str, Any]:
+        """Verify configured provider model IDs against live provider model lists; fail-closed on missing IDs."""
+        checked: dict[str, list[str]] = {}
+        invalid: list[str] = []
+
+        if self.has_key_for(llm_cfg, "gemini"):
+            resp = await self._client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": llm_cfg.gemini_api_key.strip()},
+            )
+            if resp.status_code != 200:
+                raise LLMCallError(f"Gemini 模型列表校验失败 (HTTP {resp.status_code}): {resp.text[:200]}")
+            avail = {
+                str(m.get("name", "")).replace("models/", "")
+                for m in (resp.json().get("models") or [])
+                if m.get("name")
+            }
+            checked["gemini"] = sorted(avail)
+            for role, rt in llm_cfg.routes.items():
+                if rt.provider == "gemini" and rt.model not in avail:
+                    invalid.append(f"{role}: gemini/{rt.model}")
+
+        if self.has_key_for(llm_cfg, "deepseek"):
+            resp = await self._client.get(
+                "https://api.deepseek.com/models",
+                headers={"Authorization": f"Bearer {llm_cfg.deepseek_api_key.strip()}"},
+            )
+            if resp.status_code != 200:
+                raise LLMCallError(f"DeepSeek 模型列表校验失败 (HTTP {resp.status_code}): {resp.text[:200]}")
+            avail = {str(m.get("id", "")) for m in (resp.json().get("data") or []) if m.get("id")}
+            checked["deepseek"] = sorted(avail)
+            for role, rt in llm_cfg.routes.items():
+                if rt.provider == "deepseek" and rt.model not in avail:
+                    invalid.append(f"{role}: deepseek/{rt.model}")
+
+        if invalid:
+            raise LLMCallError(f"配置的模型名在官方接口中不存在，拒绝使用幻觉模型名: {', '.join(invalid)}")
+        return {"ok": True, "checked_providers": list(checked.keys())}
+
     async def call_json(
         self,
         llm_cfg: LLMConfig,
@@ -78,21 +117,24 @@ class UnifiedLLMClient:
         system_prompt: str,
         user_prompt: str,
         image_b64: str | None = None,
+        response_schema: Any | None = None,
     ) -> dict[str, Any]:
-        """Invoke configured LLM provider with automatic retry and sibling model failover on 503/429/timeout spikes."""
+        """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation."""
         provider = route.provider
         model = route.model
 
-        # Auto-upgrade deprecated Gemini 2.0/2.5 IDs (retired for new users) to current stable replacements
-        deprecated_gemini_map = {
-            "gemini-2.5-flash": "gemini-3.5-flash-lite",
-            "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
-            "gemini-2.0-flash": "gemini-3.5-flash-lite",
-            "gemini-2.5-pro": "gemini-3.8-flash",
+        # Auto-migrate legacy unverified/fictional IDs to verified official Gemini 2.5 models
+        legacy_gemini_map = {
+            "gemini-2.0-flash": "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite": "gemini-2.5-flash-lite",
+            "gemini-3.6-flash": "gemini-2.5-flash",
+            "gemini-3.1-flash-lite": "gemini-2.5-flash-lite",
+            "gemini-3.8-flash": "gemini-2.5-flash",
+            "gemini-4-hydrogen": "gemini-2.5-flash",
         }
-        if provider == "gemini" and model in deprecated_gemini_map:
-            new_model = deprecated_gemini_map[model]
-            logger.info("Auto-migrating deprecated Gemini model %s -> %s", model, new_model)
+        if provider == "gemini" and model in legacy_gemini_map:
+            new_model = legacy_gemini_map[model]
+            logger.info("Migrating unverified/legacy Gemini model %s -> %s", model, new_model)
             model = new_model
 
         # Automatic fallback if primary provider key isn't configured yet
@@ -100,14 +142,14 @@ class UnifiedLLMClient:
             if provider != "gemini" and self.has_key_for(llm_cfg, "gemini"):
                 logger.info("Provider %s key not configured; falling back to Gemini.", provider)
                 provider = "gemini"
-                model = "gemini-3.5-flash-lite"
+                model = "gemini-2.5-flash-lite"
             elif provider != "deepseek" and self.has_key_for(llm_cfg, "deepseek"):
                 logger.info("Provider %s key not configured; falling back to DeepSeek.", provider)
                 provider = "deepseek"
                 model = "deepseek-chat"
             elif provider != "openrouter" and self.has_key_for(llm_cfg, "openrouter"):
                 provider = "openrouter"
-                model = "google/gemini-3.5-flash-lite"
+                model = "google/gemini-2.5-flash"
             else:
                 raise LLMCallError(
                     f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini 或 DeepSeek API Key（或运行免 Key 演示演练）。"
@@ -116,39 +158,78 @@ class UnifiedLLMClient:
         use_image = image_b64 if llm_cfg.vision_enabled else None
         t0 = time.perf_counter()
 
-        # Build full cross-provider failover chain: primary -> same-provider siblings -> other configured providers
+        # Cross-provider failover chain using ONLY verified official model IDs (triggered only on 429/503/timeout)
         candidate_targets: list[tuple[str, str]] = [(provider, model)]
         if provider == "gemini":
-            for alt in [
-                "gemini-3.5-flash-lite",
-                "gemini-3.6-flash",
-                "gemini-3.1-flash-lite",
-                "gemini-3.8-flash",
-                "gemini-4-hydrogen",
-            ]:
+            for alt in ("gemini-2.5-flash-lite", "gemini-2.5-flash"):
                 if alt != model:
                     candidate_targets.append(("gemini", alt))
             if self.has_key_for(llm_cfg, "deepseek"):
-                # Even for vision agent, DeepSeek can seamlessly take over using exact computed indicators & S/R data
-                ds_model = "deepseek-reasoner" if "pro" in model or "3.8" in model or "4-" in model else "deepseek-chat"
+                ds_model = "deepseek-reasoner" if "pro" in model else "deepseek-chat"
                 candidate_targets.append(("deepseek", ds_model))
                 if ds_model != "deepseek-chat":
                     candidate_targets.append(("deepseek", "deepseek-chat"))
             if self.has_key_for(llm_cfg, "openrouter"):
-                candidate_targets.append(("openrouter", "google/gemini-3.5-flash-lite"))
+                candidate_targets.append(("openrouter", "google/gemini-2.5-flash"))
         elif provider == "deepseek":
             if model != "deepseek-chat":
                 candidate_targets.append(("deepseek", "deepseek-chat"))
             if self.has_key_for(llm_cfg, "gemini"):
-                candidate_targets.append(("gemini", "gemini-3.5-flash-lite"))
-                candidate_targets.append(("gemini", "gemini-3.8-flash"))
+                candidate_targets.append(("gemini", "gemini-2.5-flash-lite"))
+                candidate_targets.append(("gemini", "gemini-2.5-flash"))
             if self.has_key_for(llm_cfg, "openrouter"):
                 candidate_targets.append(("openrouter", "deepseek/deepseek-chat-v3-0324"))
         elif provider == "openrouter":
             if self.has_key_for(llm_cfg, "gemini"):
-                candidate_targets.append(("gemini", "gemini-3.5-flash-lite"))
+                candidate_targets.append(("gemini", "gemini-2.5-flash-lite"))
             if self.has_key_for(llm_cfg, "deepseek"):
                 candidate_targets.append(("deepseek", "deepseek-chat"))
+
+        async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str) -> tuple[str, dict[str, int], bool]:
+            vision_degraded = False
+            eff_prompt = prompt_text
+            if cur_provider == "gemini":
+                raw_text, usage = await self._call_gemini(
+                    api_key=llm_cfg.gemini_api_key.strip(),
+                    model=cur_model,
+                    system_prompt=system_prompt,
+                    user_prompt=eff_prompt,
+                    temperature=route.temperature,
+                    image_b64=use_image,
+                )
+            elif cur_provider == "deepseek":
+                if use_image is not None:
+                    vision_degraded = True
+                    eff_prompt = (
+                        "【无图决策提示：视觉模型已降级为纯文本 DeepSeek，本次未附带 K 线图片，请仅依据结构化数值指标研判，禁止声称看到图片】\n"
+                        + prompt_text
+                    )
+                raw_text, usage = await self._call_openai_compat(
+                    base_url="https://api.deepseek.com/chat/completions",
+                    api_key=llm_cfg.deepseek_api_key.strip(),
+                    model=cur_model,
+                    system_prompt=system_prompt,
+                    user_prompt=eff_prompt,
+                    temperature=route.temperature,
+                    image_b64=None,
+                )
+            elif cur_provider == "openrouter":
+                raw_text, usage = await self._call_openai_compat(
+                    base_url="https://openrouter.ai/api/v1/chat/completions",
+                    api_key=llm_cfg.openrouter_api_key.strip(),
+                    model=cur_model,
+                    system_prompt=system_prompt,
+                    user_prompt=eff_prompt,
+                    temperature=route.temperature,
+                    image_b64=use_image,
+                    extra_headers={
+                        "HTTP-Referer": "https://github.com/binance-ai-quant",
+                        "X-Title": "Binance AI Quant Multi-Agent",
+                    },
+                )
+            else:
+                raise LLMCallError(f"Unsupported provider: {cur_provider}")
+            return raw_text, usage, vision_degraded
 
         last_err_desc = "UnknownError"
         async with self._sem:
@@ -156,41 +237,49 @@ class UnifiedLLMClient:
                 max_attempts = 2 if idx == 0 else 1
                 for attempt in range(max_attempts):
                     try:
-                        if cur_provider == "gemini":
-                            raw_text, usage = await self._call_gemini(
-                                api_key=llm_cfg.gemini_api_key.strip(),
-                                model=cur_model,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                temperature=route.temperature,
-                                image_b64=use_image,
-                            )
-                        elif cur_provider == "deepseek":
-                            raw_text, usage = await self._call_openai_compat(
-                                base_url="https://api.deepseek.com/chat/completions",
-                                api_key=llm_cfg.deepseek_api_key.strip(),
-                                model=cur_model,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                temperature=route.temperature,
-                                image_b64=None,
-                            )
-                        elif cur_provider == "openrouter":
-                            raw_text, usage = await self._call_openai_compat(
-                                base_url="https://openrouter.ai/api/v1/chat/completions",
-                                api_key=llm_cfg.openrouter_api_key.strip(),
-                                model=cur_model,
-                                system_prompt=system_prompt,
-                                user_prompt=user_prompt,
-                                temperature=route.temperature,
-                                image_b64=use_image,
-                                extra_headers={
-                                    "HTTP-Referer": "https://github.com/binance-ai-quant",
-                                    "X-Title": "Binance AI Quant Multi-Agent",
-                                },
-                            )
-                        else:
-                            raise LLMCallError(f"Unsupported provider: {cur_provider}")
+                        raw_text, usage, vision_degraded = await _invoke_once(cur_provider, cur_model, user_prompt)
+                        parsed = extract_json_object(raw_text)
+
+                        # 4.6 Output Schema validation + 1 retry with error feedback -> fail-closed degradation
+                        if response_schema is not None:
+                            valid_ok = False
+                            val_err_msg = ""
+                            if not parsed.get("parse_error"):
+                                try:
+                                    parsed = response_schema.model_validate(parsed).model_dump()
+                                    valid_ok = True
+                                except Exception as v_exc:
+                                    val_err_msg = str(v_exc)[:240]
+                            else:
+                                val_err_msg = "JSON parse_error: output was not valid JSON"
+
+                            if not valid_ok:
+                                retry_prompt = (
+                                    f"{user_prompt}\n\n【格式纠错重试】你上一次输出未通过严格 JSON Schema 校验（{val_err_msg}），"
+                                    "请严格按系统提示的合法 JSON 对象重新输出，不要夹带多余文字。"
+                                )
+                                try:
+                                    raw_retry, usage_retry, _ = await _invoke_once(cur_provider, cur_model, retry_prompt)
+                                    for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                                        usage[k] = int(usage.get(k, 0)) + int(usage_retry.get(k, 0))
+                                    parsed_retry = extract_json_object(raw_retry)
+                                    if not parsed_retry.get("parse_error"):
+                                        parsed = response_schema.model_validate(parsed_retry).model_dump()
+                                        valid_ok = True
+                                except Exception as r_exc:
+                                    val_err_msg = str(r_exc)[:240]
+
+                            if not valid_ok:
+                                # Fail-closed degraded report (defaults to HOLD / HIGH risk / no report)
+                                fallback_obj = response_schema().model_dump()
+                                fallback_obj["parse_error"] = True
+                                fallback_obj["degraded"] = True
+                                fallback_obj["validation_error"] = val_err_msg
+                                if "summary" in fallback_obj:
+                                    fallback_obj["summary"] = f"模型输出解析失败，已安全降级为无报告 ({val_err_msg[:80]})"
+                                if "reasoning" in fallback_obj:
+                                    fallback_obj["reasoning"] = f"模型输出解析失败，fail-closed 强制观望 HOLD ({val_err_msg[:80]})"
+                                parsed = fallback_obj
 
                         if idx > 0:
                             logger.info(
@@ -202,23 +291,28 @@ class UnifiedLLMClient:
                             )
                         latency_ms = int((time.perf_counter() - t0) * 1000)
                         return {
-                            "data": extract_json_object(raw_text),
+                            "data": parsed,
                             "usage": usage,
                             "latency_ms": latency_ms,
                             "provider": cur_provider,
                             "model": cur_model,
+                            "vision_degraded": vision_degraded,
                         }
                     except Exception as exc:
                         err_text = str(exc).strip()
                         err_desc = f"{type(exc).__name__}: {err_text}" if err_text else type(exc).__name__
                         last_err_desc = err_desc
                         has_more_targets = idx < len(candidate_targets) - 1
+                        # Failover ONLY on transient 429/503/5xx/timeout errors (NEVER treat 404 bad model as retryable!)
                         is_net_or_timeout = isinstance(
                             exc, (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError)
                         )
+                        is_404 = "404" in err_desc or "NOT_FOUND" in err_desc
+                        if is_404:
+                            raise LLMCallError(f"模型名不存在 (HTTP 404): {cur_provider}/{cur_model} — {err_desc[:180]}") from exc
                         is_transient = is_net_or_timeout or any(
                             code in err_desc
-                            for code in ("503", "429", "500", "502", "504", "404", "UNAVAILABLE", "overloaded", "RESOURCE_EXHAUSTED")
+                            for code in ("503", "429", "500", "502", "504", "UNAVAILABLE", "overloaded", "RESOURCE_EXHAUSTED")
                         )
                         logger.warning(
                             "LLM error on %s/%s (attempt %d): %s — %s",
@@ -228,7 +322,6 @@ class UnifiedLLMClient:
                             err_desc[:180],
                             "switching to backup model" if has_more_targets else "no backups left",
                         )
-                        # On timeout or non-transient error (e.g. quota/billing/key issue on one provider), jump directly to backup model
                         if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)) or not is_transient:
                             break
                         if attempt + 1 < max_attempts:

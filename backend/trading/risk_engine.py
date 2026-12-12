@@ -119,6 +119,9 @@ class RiskEngine:
         now_utc: datetime | None = None,
         regime_context: dict[str, Any] | None = None,
         data_source: str | None = None,
+        allowed_symbols: list[str] | set[str] | None = None,
+        challenger_risk_level: str | None = None,
+        news_macro_regime: str | None = None,
     ) -> RiskAuditResult:
         risk = settings.risk
         trading = settings.trading
@@ -249,6 +252,50 @@ class RiskEngine:
         # 3. Symbol, Per-Symbol Cooldown & Concurrency Limits
         if not add_check("标的合法性", bool(symbol) and symbol.endswith("USDT"), f"标的 {symbol}"):
             return RiskAuditResult(approved=False, checks=checks, rejection_reason=f"非法交易对 {symbol}")
+
+        # 4.1 Candidate Pool Whitelist Guard (prevent LLM hallucinated symbols outside radar pool)
+        if allowed_symbols is not None:
+            wl = {str(s).upper().strip() for s in allowed_symbols if str(s).strip()}
+            in_wl = symbol in wl
+            if not add_check(
+                "标的白名单校验",
+                in_wl,
+                f"{symbol} 位于本轮雷达候选池" if in_wl else f"{symbol} 不在本轮候选池白名单 {sorted(wl)} 内",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"标的越界拦截：{symbol} 不在雷达候选池白名单内，拒绝开仓",
+                )
+
+        # 4.2 Challenger EXTREME & News HIGH_RISK Code-Level Hard Veto
+        if challenger_risk_level is not None:
+            ch_lvl = str(challenger_risk_level).upper().strip()
+            ch_ok = ch_lvl != "EXTREME"
+            if not add_check(
+                "挑刺员高危一票否决",
+                ch_ok,
+                f"挑刺员评级 {ch_lvl}" if ch_ok else "挑刺员评级 EXTREME，触发代码级一票否决禁开新仓",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason="挑刺员高危一票否决：overall_risk_level=EXTREME，禁止开仓",
+                )
+
+        if news_macro_regime is not None:
+            nm_reg = str(news_macro_regime).upper().strip()
+            nm_ok = nm_reg not in ("HIGH_RISK", "BLACKOUT")
+            if not add_check(
+                "突发新闻高危否决",
+                nm_ok,
+                f"新闻风控状态 {nm_reg}" if nm_ok else f"新闻风控状态 {nm_reg}，触发代码级禁开新仓",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=f"突发新闻高危否决：macro_regime={nm_reg}，禁止开仓",
+                )
 
         # 2B. Fail-closed Data Source Gate (block synthetic data always; block non-fapi in live/testnet)
         if data_source is not None:

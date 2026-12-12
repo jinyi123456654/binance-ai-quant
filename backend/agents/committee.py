@@ -5,9 +5,17 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from backend.agents.llm_client import LLMCallError, UnifiedLLMClient, llm_client
+from backend.agents.schemas import (
+    ChallengerReportSchema,
+    ChiefDecisionSchema,
+    DerivativesReportSchema,
+    NewsReportSchema,
+    TechnicalReportSchema,
+)
 from backend.agents.prompts import (
     CHIEF_TRADER_SYSTEM,
     DERIVATIVES_FLOW_SYSTEM,
@@ -162,6 +170,7 @@ class TradingCommittee:
             self.news_service.fetch_news(
                 target_bases=bases,
                 cryptopanic_key=settings.trading.cryptopanic_api_key,
+                blackout_window_minutes=settings.risk.macro_blackout_minutes,
             ),
         )
         sym_bundles: dict[str, dict[str, Any]] = dict(prep_results)
@@ -214,10 +223,15 @@ class TradingCommittee:
                     TECHNICAL_VISION_SYSTEM,
                     prompt,
                     image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
+                    response_schema=TechnicalReportSchema,
                 )
                 _acc_usage("technical_vision", res)
                 used_m = f"{res['provider']}/{res['model']}"
-                results[sym] = res["data"]
+                rep = dict(res["data"])
+                if res.get("vision_degraded"):
+                    rep["vision_degraded"] = True
+                    rep["decision_note"] = "无图决策(视觉模型降级为纯文本)"
+                results[sym] = rep
             top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('bias','--')}({r.get('tech_score','-')})" for s, r in results.items())
             live_hub.set_node(
                 "technical_vision",
@@ -243,7 +257,13 @@ class TradingCommittee:
             for sym in symbols:
                 b = sym_bundles[sym]
                 prompt = build_derivatives_user_prompt(sym, b["radar"], b["derivatives"], btc_context)
-                res = await self.client.call_json(llm_cfg, deriv_route, DERIVATIVES_FLOW_SYSTEM, prompt)
+                res = await self.client.call_json(
+                    llm_cfg,
+                    deriv_route,
+                    DERIVATIVES_FLOW_SYSTEM,
+                    prompt,
+                    response_schema=DerivativesReportSchema,
+                )
                 _acc_usage("derivatives_flow", res)
                 used_m = f"{res['provider']}/{res['model']}"
                 results[sym] = res["data"]
@@ -268,7 +288,13 @@ class TradingCommittee:
                 model=news_route.model,
             )
             prompt = build_news_user_prompt(symbols, news_bundle, btc_context)
-            res = await self.client.call_json(llm_cfg, news_route, NEWS_MACRO_SYSTEM, prompt)
+            res = await self.client.call_json(
+                llm_cfg,
+                news_route,
+                NEWS_MACRO_SYSTEM,
+                prompt,
+                response_schema=NewsReportSchema,
+            )
             _acc_usage("news_macro", res)
             data = res["data"]
             live_hub.set_node(
@@ -302,7 +328,11 @@ class TradingCommittee:
                 tech_reports, deriv_reports, news_report, btc_context, open_positions
             )
             challenger_res = await self.client.call_json(
-                llm_cfg, challenger_route, RISK_CHALLENGER_SYSTEM, challenger_prompt
+                llm_cfg,
+                challenger_route,
+                RISK_CHALLENGER_SYSTEM,
+                challenger_prompt,
+                response_schema=ChallengerReportSchema,
             )
             _acc_usage("risk_challenger", challenger_res)
             challenger_report = challenger_res["data"]
@@ -365,6 +395,20 @@ class TradingCommittee:
                 }
                 for sym, b in sym_bundles.items()
             }
+            # 4.10 Expire post-trade lessons older than 14 days so stale single-trade hindsight doesn't pollute prompts
+            lesson_cutoff = datetime.now(timezone.utc) - timedelta(days=14)
+            filtered_lessons = []
+            for l in recent_lessons:
+                try:
+                    l_dt = datetime.fromisoformat(str(l.get("created_at") or ""))
+                    if l_dt.tzinfo is None:
+                        l_dt = l_dt.replace(tzinfo=timezone.utc)
+                    if l_dt < lesson_cutoff:
+                        continue
+                except Exception:
+                    pass
+                filtered_lessons.append(l)
+
             chief_prompt = build_chief_user_prompt(
                 candidates_market_data=precise_levels,
                 tech_reports=tech_reports,
@@ -374,11 +418,17 @@ class TradingCommittee:
                 account_summary=account_summary,
                 open_positions=open_positions,
                 pending_orders=pending_orders,
-                recent_lessons=recent_lessons,
+                recent_lessons=filtered_lessons,
                 risk_rules=settings.risk.model_dump(),
                 ai_aggression=settings.trading.ai_aggression,
             )
-            chief_res = await self.client.call_json(llm_cfg, chief_route, CHIEF_TRADER_SYSTEM, chief_prompt)
+            chief_res = await self.client.call_json(
+                llm_cfg,
+                chief_route,
+                CHIEF_TRADER_SYSTEM,
+                chief_prompt,
+                response_schema=ChiefDecisionSchema,
+            )
             _acc_usage("chief_trader", chief_res)
             chief_decision = chief_res["data"]
             live_hub.set_node(

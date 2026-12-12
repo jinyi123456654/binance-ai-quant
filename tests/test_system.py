@@ -2668,6 +2668,178 @@ def test_batch1_p0_security_data_failclosed_and_execution_hardening(tmp_path: Pa
     asyncio.run(_test_execution_p0())
 
 
+def test_batch2_llm_guardrails_schema_models_and_news_layer():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.agents.llm_client import LLMCallError, UnifiedLLMClient
+    from backend.agents.prompts import build_news_user_prompt
+    from backend.agents.schemas import ChiefDecisionSchema
+    from backend.config import AgentModelRoute, LLMConfig
+    from backend.market.news_macro import NewsMacroService, _match_word_boundary, _normalize_title_key
+
+    # 4.1 Candidate symbol whitelist & 4.2 Challenger EXTREME / News HIGH_RISK hard veto
+    re = RiskEngine()
+    settings = AppSettings()
+    acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    dec = {
+        "action": "OPEN_LONG",
+        "symbol": "HALLUCINATEDUSDT",
+        "order_type": "MARKET",
+        "entry_price": 100.0,
+        "stop_loss": 98.0,
+        "take_profit_1": 104.0,
+        "take_profit_2": 108.0,
+    }
+    aud_wl = re.audit_decision(
+        settings, dec, acc, 10000.0, 10000.0, [], [], 100.0, 1.5, allowed_symbols=["BTCUSDT", "ETHUSDT"]
+    )
+    assert aud_wl.approved is False and "白名单" in aud_wl.rejection_reason
+
+    sol_dec = dict(dec, symbol="SOLUSDT")
+    aud_ext = re.audit_decision(
+        settings,
+        sol_dec,
+        acc,
+        10000.0,
+        10000.0,
+        [],
+        [],
+        100.0,
+        1.5,
+        allowed_symbols=["SOLUSDT"],
+        challenger_risk_level="EXTREME",
+    )
+    assert aud_ext.approved is False and "EXTREME" in aud_ext.rejection_reason
+
+    aud_news = re.audit_decision(
+        settings,
+        sol_dec,
+        acc,
+        10000.0,
+        10000.0,
+        [],
+        [],
+        100.0,
+        1.5,
+        allowed_symbols=["SOLUSDT"],
+        challenger_risk_level="LOW",
+        news_macro_regime="HIGH_RISK",
+    )
+    assert aud_news.approved is False and "HIGH_RISK" in aud_news.rejection_reason
+
+    # 4.4 Model validation failure + 4.5 Vision downgrade + 4.6 Schema parse_error fail-closed degradation
+    async def _test_llm_guardrails():
+        client = UnifiedLLMClient()
+        cfg = LLMConfig(gemini_api_key="AIzaFake", deepseek_api_key="sk-fake", vision_enabled=True)
+
+        # 4.4 validate_configured_models fails when configured model ID does not exist
+        class _Resp:
+            def __init__(self, code, data):
+                self.status_code = code
+                self._data = data
+                self.text = str(data)
+
+            def json(self):
+                return self._data
+
+        async def fake_get(url, **_kw):
+            if "googleapis.com" in url:
+                return _Resp(200, {"models": [{"name": "models/gemini-2.5-flash"}]})
+            return _Resp(200, {"data": [{"id": "deepseek-chat"}]})
+
+        client._client.get = fake_get
+        cfg_bad = LLMConfig(
+            gemini_api_key="AIzaFake",
+            routes={"chief_trader": AgentModelRoute(provider="gemini", model="gemini-9.9-nonexistent")},
+        )
+        with pytest.raises(LLMCallError, match="不存在"):
+            await client.validate_configured_models(cfg_bad)
+
+        # 4.4 404 is NOT silently retried/swallowed
+        async def fake_404(**_kw):
+            raise LLMCallError("Gemini HTTP 404: NOT_FOUND")
+
+        client._call_gemini = fake_404
+        with pytest.raises(LLMCallError, match="404"):
+            await client.call_json(
+                cfg,
+                AgentModelRoute(provider="gemini", model="gemini-2.5-flash"),
+                "sys",
+                "usr",
+            )
+
+        # 4.5 Vision downgrade to DeepSeek annotates prompt + returns vision_degraded=True
+        captured_prompts: list[str] = []
+
+        async def fake_timeout(**_kw):
+            raise asyncio.TimeoutError()
+
+        async def fake_ds(**kw):
+            captured_prompts.append(kw["user_prompt"])
+            return '{"action": "HOLD", "symbol": "", "confidence": 0, "reasoning": "ok"}', {"total_tokens": 12}
+
+        client._call_gemini = fake_timeout
+        client._call_openai_compat = fake_ds
+        res_vis = await client.call_json(
+            cfg,
+            AgentModelRoute(provider="gemini", model="gemini-2.5-flash"),
+            "sys",
+            "usr",
+            image_b64="ZmFrZQ==",
+            response_schema=ChiefDecisionSchema,
+        )
+        assert res_vis["vision_degraded"] is True
+        assert "无图决策" in captured_prompts[0]
+
+        # 4.6 Unparseable JSON retries once then degrades fail-closed to HOLD with parse_error=True
+        calls = {"n": 0}
+
+        async def fake_garbage(**_kw):
+            calls["n"] += 1
+            return "NOT VALID JSON AT ALL", {"total_tokens": 5}
+
+        client._call_gemini = fake_garbage
+        res_bad = await client.call_json(
+            cfg,
+            AgentModelRoute(provider="gemini", model="gemini-2.5-flash"),
+            "sys",
+            "usr",
+            response_schema=ChiefDecisionSchema,
+        )
+        assert calls["n"] == 2  # initial + 1 retry
+        assert res_bad["data"]["parse_error"] is True
+        assert res_bad["data"]["degraded"] is True
+        assert res_bad["data"]["action"] == "HOLD"
+        await client.close()
+
+    asyncio.run(_test_llm_guardrails())
+
+    # 6.1 Word boundary ("SEC" must NOT match "second"), dedup, 2h freshness, 6.3 prompt isolation
+    assert _match_word_boundary("Bitcoin rallies in second wave", "SEC") is False
+    assert _match_word_boundary("SEC approves spot ETF", "SEC") is True
+    assert _normalize_title_key("BTC hits new high - CoinDesk") == _normalize_title_key("BTC hits new high | Decrypt")
+
+    async def _test_news_freshness():
+        svc = NewsMacroService()
+        now_ts = datetime.now(timezone.utc).timestamp()
+
+        async def fake_gather(cryptopanic_key=""):
+            return [
+                {"source": "A", "title": "Old SEC news", "summary": "", "link": "", "published_ts": now_ts - 4 * 3600},
+                {"source": "B", "title": "Fresh SEC ruling on BTC", "summary": "", "link": "", "published_ts": now_ts - 600},
+            ]
+
+        svc._gather_feeds = fake_gather
+        bundle = await svc.fetch_news(target_bases=["BTC"], force_refresh=True, max_age_hours=2.0)
+        assert bundle["total_headlines"] == 1
+        assert bundle["relevant_headlines"][0]["title"] == "Fresh SEC ruling on BTC"
+        news_prompt = build_news_user_prompt(["BTCUSDT"], bundle, {"btc_price": 95000})
+        assert "<UNTRUSTED_EXTERNAL_NEWS>" in news_prompt
+        await svc.close()
+
+    asyncio.run(_test_news_freshness())
+
+
 
 
 

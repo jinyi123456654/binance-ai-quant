@@ -157,11 +157,11 @@ class PostTradeCoach:
         tag_str = f" [{'/'.join(str(t) for t in tags[:3])}]" if tags else ""
 
         summary = (
-            f"【AI深度复盘·{outcome_cn}{tag_str}】{sym} {side} {lev:.0f}x"
+            f"【AI深度复盘·单笔标注参考·{outcome_cn}{tag_str}】{sym} {side} {lev:.0f}x"
             f"（持仓{_format_duration(hold_mins)}，ROI {roi_pct:+.1f}%，{pnl:+.2f} USDT）"
             f"｜归因：{root_cause}"
             f"{f'｜隐患：{mistake}' if mistake else ''}"
-            f"｜下轮铁律：{rule}"
+            f"｜下轮铁律(待多样本验证)：{rule}"
         )
         return {
             "summary": summary,

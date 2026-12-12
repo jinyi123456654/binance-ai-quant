@@ -68,6 +68,10 @@ class TradingEngine:
         self._last_guard_ai_ts: float = 0.0
         self._last_indicator_ai_ts: float = 0.0
         self._last_reverse_ts: dict[str, float] = {}
+        self._last_tighten_ts: dict[str, float] = {}
+        self._last_anomaly_sig_ts: dict[str, float] = {}
+        self._daily_tokens_date: str = ""
+        self._daily_tokens_used: int = 0
         self._last_indicator_reject: dict[tuple[str, str, str], float] = {}
         self._last_snapshot_ts: float = 0.0
         self._funding_rate_cache: dict[str, float] = {}
@@ -1247,19 +1251,30 @@ class TradingEngine:
             self._last_guard_ai_ts = time.time()
             pos_map = {p["symbol"]: p for p in open_positions}
             executed_actions: list[dict[str, Any]] = []
+            handled_syms: set[str] = set()
 
             for dec in ai_out.get("decisions", []):
                 sym = str(dec.get("symbol", "")).upper().strip()
+                if not sym or sym in handled_syms:
+                    continue
                 pos = pos_map.get(sym)
                 if not pos:
                     continue
+                handled_syms.add(sym)
                 act = str(dec.get("action", "HOLD")).upper().strip()
                 conf = int(dec.get("confidence", 0) or 0)
                 reason = str(dec.get("reason", "")).strip() or "短线结构异动"
                 snap = inspection["snapshots"].get(sym, {})
                 current_price = float(snap.get("tf_5m", {}).get("price") or pos["mark_price"])
+                atr_15m = float(snap.get("tf_15m", {}).get("atr14") or current_price * 0.005)
                 atr_1h = float(snap.get("tf_1h", {}).get("atr14") or current_price * 0.012)
                 has_anomaly = sym in inspection["anomalies"]
+                entry_px = float(pos.get("entry_price") or current_price)
+                move_pct = (
+                    ((current_price - entry_px) / entry_px * 100.0)
+                    if pos["side"] == "LONG"
+                    else ((entry_px - current_price) / entry_px * 100.0)
+                ) if entry_px > 0 else 0.0
 
                 if act == "HOLD":
                     executed_actions.append({"symbol": sym, "action": "HOLD", "reason": reason})
@@ -1268,13 +1283,20 @@ class TradingEngine:
                 if act == "TIGHTEN_SL":
                     new_sl = float(dec.get("new_stop_loss") or 0.0)
                     old_sl = float(pos["stop_loss"])
+                    min_gap = max(current_price * 0.0025, 0.5 * atr_15m)
+                    in_cooldown = (not force) and ((time.time() - self._last_tighten_ts.get(sym, 0.0)) < 300.0)
                     valid_tighten = (
-                        (pos["side"] == "LONG" and old_sl < new_sl < current_price * 0.9975)
-                        or (pos["side"] == "SHORT" and current_price * 1.0025 < new_sl < old_sl)
+                        move_pct > 0.2
+                        and not in_cooldown
+                        and (
+                            (pos["side"] == "LONG" and old_sl < new_sl <= current_price - min_gap)
+                            or (pos["side"] == "SHORT" and current_price + min_gap <= new_sl < old_sl)
+                        )
                     )
                     if not valid_tighten:
-                        executed_actions.append({"symbol": sym, "action": "HOLD", "reason": f"收紧止损点位 {new_sl:g} 未通过安全校验，保持原止损"})
+                        executed_actions.append({"symbol": sym, "action": "HOLD", "reason": f"收紧止损点位 {new_sl:g} 未通过盈利/0.5xATR距离/冷却校验，保持原止损"})
                         continue
+                    self._last_tighten_ts[sym] = time.time()
                     if mode == "paper":
                         await self.db.update_position(pos["id"], stop_loss=round(new_sl, 6))
                         summary = f"[PAPER] 持仓哨兵已将 {sym} 硬止损收紧至 {new_sl:g}（{reason}）"
@@ -1439,35 +1461,73 @@ class TradingEngine:
             mode = settings.trading.mode
             if demo_mode and mode != "paper":
                 raise RuntimeError("实盘/测试网模式下禁止执行演示演练。")
+            # 4.7 Daily token budget circuit breaker & radar score gate on scheduled runs
+            today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if self._daily_tokens_date != today_utc:
+                self._daily_tokens_date = today_utc
+                self._daily_tokens_used = 0
+            if not demo_mode and self._daily_tokens_used >= settings.trading.daily_token_budget:
+                msg = f"今日 LLM Token 消耗已达上限 ({self._daily_tokens_used}/{settings.trading.daily_token_budget})，自动熔断跳过本轮 AI 会诊"
+                logger.warning(msg)
+                return {"skipped": True, "reason": msg}
+
             scan = precomputed_scan or await self.run_radar_scan()
+            open_positions = await self.db.get_open_positions(mode)
+            top_cands = scan.get("top_candidates") or []
+            top_score = max((float(c.get("score") or 0.0) for c in top_cands), default=0.0)
+            if (
+                trigger_type == "scheduled_1h"
+                and not demo_mode
+                and not open_positions
+                and top_score < settings.trading.committee_min_radar_score
+            ):
+                return {
+                    "skipped": True,
+                    "reason": f"雷达最高分 {top_score:.1f} < 门槛 {settings.trading.committee_min_radar_score:.1f}，节省 Token 跳过定时会诊",
+                }
+
             btc_context = {
                 "btc_price": scan["btc_price"],
                 "btc_change_24h_pct": scan["btc_change_24h"],
                 "market_source": scan.get("data_source", "binance_fapi"),
             }
             account_summary = await self.get_account_summary()
-            open_positions = await self.db.get_open_positions(mode)
             pending_orders = await self.db.get_pending_orders(mode)
             recent_lessons = await self.db.get_recent_lessons(mode, limit=10)
 
+            t_convene = time.perf_counter()
             try:
-                committee_out = await self.committee.convene(
-                    settings=settings,
-                    candidates=scan["top_candidates"],
-                    btc_context=btc_context,
-                    account_summary=account_summary,
-                    open_positions=open_positions,
-                    pending_orders=pending_orders,
-                    recent_lessons=recent_lessons,
-                    demo_mode=demo_mode,
+                committee_out = await asyncio.wait_for(
+                    self.committee.convene(
+                        settings=settings,
+                        candidates=top_cands,
+                        btc_context=btc_context,
+                        account_summary=account_summary,
+                        open_positions=open_positions,
+                        pending_orders=pending_orders,
+                        recent_lessons=recent_lessons,
+                        demo_mode=demo_mode,
+                    ),
+                    timeout=float(settings.trading.committee_timeout_seconds),
                 )
+            except asyncio.TimeoutError:
+                err_msg = f"AI 投委会执行超过 {settings.trading.committee_timeout_seconds}s 时限，已安全中止(HOLD)"
+                await self.db.log_event("WARN", "LLM", err_msg)
+                return {"skipped": True, "reason": err_msg}
             except LLMCallError as exc:
                 await self.db.log_event("ERROR", "LLM", str(exc))
                 raise
 
+            self._daily_tokens_used += int((committee_out.get("token_usage") or {}).get("total_tokens") or 0)
+
             decision = committee_out["chief_decision"]
             chosen_symbol = str(decision.get("symbol", "")).upper().strip()
             action = str(decision.get("action", "HOLD")).upper().strip()
+            # 4.8 Decision freshness & live mark price refresh before execution
+            if (time.perf_counter() - t_convene) > 120.0 and action in ("OPEN_LONG", "OPEN_SHORT"):
+                decision = dict(decision, action="HOLD", reasoning="投委会耗时超 120s 决策过期，fail-closed 转为观望 HOLD")
+                action = "HOLD"
+
             sym_bundle = committee_out["sym_bundles"].get(chosen_symbol)
             if sym_bundle:
                 current_price = float(sym_bundle["tf_1h"]["price"])
@@ -1479,6 +1539,14 @@ class TradingEngine:
             else:
                 current_price = 0.0
                 atr_1h = 0.0
+
+            if not demo_mode and chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT"):
+                try:
+                    fresh_map = await self.market.get_mark_prices([chosen_symbol])
+                    if fresh_map.get(chosen_symbol, 0.0) > 0:
+                        current_price = float(fresh_map[chosen_symbol])
+                except Exception:
+                    pass
 
             # Deterministic Hard Risk Audit
             live_hub.set_phase("EXECUTING")
@@ -1532,6 +1600,9 @@ class TradingEngine:
                     symbol_cooldown_info=sym_cooldown,
                     regime_context=regime_ctx if (settings.trading.regime_filter_enabled and regime_ctx) else None,
                     data_source=None if demo_mode else scan.get("data_source", self.market.last_source),
+                    allowed_symbols=committee_out["candidate_symbols"] if action in ("OPEN_LONG", "OPEN_SHORT") else None,
+                    challenger_risk_level=(committee_out.get("challenger_report") or {}).get("overall_risk_level"),
+                    news_macro_regime=(committee_out.get("news_report") or {}).get("macro_regime"),
                 )
 
                 exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"

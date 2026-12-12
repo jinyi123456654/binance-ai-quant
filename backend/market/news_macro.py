@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -25,6 +28,21 @@ HIGH_IMPACT_KEYWORDS = [
     "delist", "listing", "liquidation", "tariff", "inflation", "interest rate", "non-farm",
 ]
 
+_HIGH_IMPACT_PATTERNS = [
+    re.compile(rf"(?<![A-Za-z0-9]){re.escape(k)}(?![A-Za-z0-9])", re.IGNORECASE) for k in HIGH_IMPACT_KEYWORDS
+]
+
+
+def _normalize_title_key(title: str) -> str:
+    """Normalize headline for cross-source syndicated dedup (strip punctuation & source suffixes)."""
+    cleaned = re.sub(r"\s*[-|–—]\s*[A-Za-z0-9 .]+$", "", title.strip())
+    tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+    return " ".join(tokens[:10])
+
+
+def _match_word_boundary(text: str, word: str) -> bool:
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", text, re.IGNORECASE))
+
 
 class NewsMacroService:
     """Aggregates recent crypto headlines, symbol mentions, and macro event blackout status."""
@@ -45,6 +63,8 @@ class NewsMacroService:
         target_bases: list[str] | None = None,
         cryptopanic_key: str = "",
         force_refresh: bool = False,
+        max_age_hours: float = 2.0,
+        blackout_window_minutes: int = 30,
     ) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         if not force_refresh and self._cached_items and (now.timestamp() - self._cache_ts) < 600:
@@ -55,28 +75,37 @@ class NewsMacroService:
                 self._cached_items = items
                 self._cache_ts = now.timestamp()
 
+        cutoff_ts = now.timestamp() - max(0.25, float(max_age_hours)) * 3600.0
+        fresh_items = [
+            it for it in items if float(it.get("published_ts") or 0.0) <= 0.0 or float(it["published_ts"]) >= cutoff_ts
+        ]
+
         bases = [b.upper() for b in (target_bases or ["BTC", "ETH", "SOL", "BNB", "XRP"])]
         mentions: dict[str, int] = {b: 0 for b in bases}
         relevant: list[dict[str, Any]] = []
 
-        for item in items:
-            text_upper = f"{item['title']} {item.get('summary', '')}".upper()
-            matched_coins = [b for b in bases if f" {b} " in f" {text_upper} " or f"({b})" in text_upper]
+        for item in fresh_items:
+            raw_text = f"{item['title']} {item.get('summary', '')}"
+            matched_coins = [b for b in bases if _match_word_boundary(raw_text, b)]
             for b in matched_coins:
                 mentions[b] = mentions.get(b, 0) + 1
-            is_high_impact = any(k.upper() in text_upper for k in HIGH_IMPACT_KEYWORDS)
+            is_high_impact = any(pat.search(raw_text) for pat in _HIGH_IMPACT_PATTERNS)
             if matched_coins or is_high_impact:
                 enriched = dict(item)
                 enriched["matched_coins"] = matched_coins
                 enriched["high_impact"] = is_high_impact
+                if float(enriched.get("published_ts") or 0.0) > 0:
+                    enriched["published_at"] = datetime.fromtimestamp(
+                        float(enriched["published_ts"]), tz=timezone.utc
+                    ).isoformat()
                 relevant.append(enriched)
 
         return {
             "fetched_at": now.isoformat(),
-            "total_headlines": len(items),
+            "total_headlines": len(fresh_items),
             "relevant_headlines": relevant[:20],
             "mentions": {k: v for k, v in mentions.items() if v > 0},
-            "macro_blackout": self.check_macro_blackout(now),
+            "macro_blackout": self.check_macro_blackout(now, window_minutes=blackout_window_minutes),
         }
 
     async def _gather_feeds(self, cryptopanic_key: str = "") -> list[dict[str, Any]]:
@@ -91,7 +120,7 @@ class NewsMacroService:
             if isinstance(res, Exception) or not isinstance(res, list):
                 continue
             for item in res:
-                title_norm = item["title"].strip().lower()
+                title_norm = _normalize_title_key(item["title"])
                 if title_norm and title_norm not in seen_titles:
                     seen_titles.add(title_norm)
                     merged.append(item)
@@ -148,10 +177,14 @@ class NewsMacroService:
             return []
 
     def check_macro_blackout(self, now: datetime | None = None, window_minutes: int = 30) -> dict[str, Any]:
-        """Checks whether current UTC time is inside a scheduled US macro event blackout window."""
+        """Checks scheduled US macro blackout window (built-in NFP heuristic + optional MACRO_EVENTS_UTC env JSON).
+
+        Note: Built-in schedule only detects US NFP (first Friday 12:30/13:30 UTC). For CPI/FOMC, supply
+        MACRO_EVENTS_UTC='[{"name":"US CPI","time_utc":"2026-12-15T13:30:00+00:00"}]'.
+        """
         now = now or datetime.now(timezone.utc)
-        # Standard US macro release window: 12:30 / 13:30 UTC (CPI/NFP) and 18:00 / 19:00 UTC (FOMC).
-        # First Friday of month at 12:30-13:30 UTC is typically US Non-Farm Payrolls (NFP).
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
         events: list[dict[str, Any]] = []
         if now.weekday() == 4 and 1 <= now.day <= 7:
             for release_hour in (12, 13):
@@ -159,11 +192,24 @@ class NewsMacroService:
                 if abs((now - ev_time).total_seconds()) <= window_minutes * 60:
                     events.append({"name": "US Non-Farm Payrolls (NFP) Release Window", "time_utc": ev_time.isoformat()})
 
+        custom_raw = os.environ.get("MACRO_EVENTS_UTC", "").strip()
+        if custom_raw:
+            try:
+                for row in json.loads(custom_raw):
+                    ev_dt = datetime.fromisoformat(str(row.get("time_utc", "")))
+                    if ev_dt.tzinfo is None:
+                        ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+                    if abs((now - ev_dt).total_seconds()) <= window_minutes * 60:
+                        events.append({"name": str(row.get("name", "Macro Event")), "time_utc": ev_dt.isoformat()})
+            except Exception as exc:
+                logger.debug("Invalid MACRO_EVENTS_UTC JSON ignored: %s", exc)
+
         return {
             "active": bool(events),
             "events": events,
             "checked_at": now.isoformat(),
             "window_minutes": window_minutes,
+            "coverage_note": "built_in_nfp_only_plus_custom_env",
         }
 
 

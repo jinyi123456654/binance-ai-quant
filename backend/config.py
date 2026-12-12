@@ -21,7 +21,7 @@ CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 
 class AgentModelRoute(BaseModel):
     provider: Literal["gemini", "deepseek", "openrouter"] = "gemini"
-    model: str = "gemini-3.5-flash-lite"
+    model: str = "gemini-2.5-flash-lite"
     temperature: float = 0.2
 
 
@@ -325,36 +325,36 @@ class LLMConfig(BaseModel):
     vision_enabled: bool = True
     routes: dict[str, AgentModelRoute] = Field(
         default_factory=lambda: {
-            "technical_vision": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
-            "derivatives_flow": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
-            "news_macro": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.2),
-            "risk_challenger": AgentModelRoute(provider="gemini", model="gemini-3.5-flash-lite", temperature=0.3),
-            "chief_trader": AgentModelRoute(provider="gemini", model="gemini-3.8-flash", temperature=0.15),
+            "technical_vision": AgentModelRoute(provider="gemini", model="gemini-2.5-flash-lite", temperature=0.2),
+            "derivatives_flow": AgentModelRoute(provider="gemini", model="gemini-2.5-flash-lite", temperature=0.2),
+            "news_macro": AgentModelRoute(provider="gemini", model="gemini-2.5-flash-lite", temperature=0.2),
+            "risk_challenger": AgentModelRoute(provider="gemini", model="gemini-2.5-flash-lite", temperature=0.3),
+            "chief_trader": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.15),
         }
     )
 
 
 LLM_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
     "gemini_only": {
-        "technical_vision": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
-        "derivatives_flow": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
-        "news_macro": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
-        "risk_challenger": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.3},
-        "chief_trader": {"provider": "gemini", "model": "gemini-3.8-flash", "temperature": 0.15},
+        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.2},
+        "derivatives_flow": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.2},
+        "news_macro": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.2},
+        "risk_challenger": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.3},
+        "chief_trader": {"provider": "gemini", "model": "gemini-2.5-flash", "temperature": 0.15},
     },
     "gemini_deepseek_hybrid": {
-        "technical_vision": {"provider": "gemini", "model": "gemini-3.5-flash-lite", "temperature": 0.2},
+        "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.2},
         "derivatives_flow": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
         "news_macro": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
         "risk_challenger": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.3},
         "chief_trader": {"provider": "deepseek", "model": "deepseek-reasoner", "temperature": 0.15},
     },
     "openrouter_all": {
-        "technical_vision": {"provider": "openrouter", "model": "google/gemini-3.5-flash-lite", "temperature": 0.2},
+        "technical_vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash", "temperature": 0.2},
         "derivatives_flow": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
         "news_macro": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.2},
         "risk_challenger": {"provider": "openrouter", "model": "deepseek/deepseek-chat-v3-0324", "temperature": 0.3},
-        "chief_trader": {"provider": "openrouter", "model": "google/gemini-3.8-flash", "temperature": 0.15},
+        "chief_trader": {"provider": "openrouter", "model": "google/gemini-2.5-flash", "temperature": 0.15},
     },
 }
 
@@ -379,7 +379,10 @@ class TradingConfig(BaseModel):
     radar_top_k: int = Field(default=4, ge=1, le=8)
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
     committee_interval_minutes: int = Field(default=30, ge=10, le=240)
-    ai_aggression: Literal["conservative", "balanced", "active"] = "active"
+    ai_aggression: Literal["conservative", "balanced", "active"] = "balanced"
+    daily_token_budget: int = Field(default=300_000, ge=10_000, le=5_000_000)
+    committee_min_radar_score: float = Field(default=62.0, ge=0.0, le=100.0)
+    committee_timeout_seconds: int = Field(default=90, ge=20, le=300)
     indicator_engine_enabled: bool = True
     indicator_execution_mode: Literal["smart_tiered", "auto_direct", "strict_confluence", "ai_confirm"] = "smart_tiered"
     indicator_scan_interval_minutes: int = Field(default=5, ge=3, le=30)
