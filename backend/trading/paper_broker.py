@@ -33,7 +33,8 @@ class PaperBroker:
         used_margin = sum(float(p["margin_usdt"]) for p in open_pos) + sum(float(o["margin_usdt"]) for o in pending)
         wallet = float(acc["wallet_balance"])
         equity = wallet + unrealized
-        available = max(0.0, wallet - used_margin)
+        # 5.5 Deduct floating unrealized loss from available balance
+        available = max(0.0, wallet - used_margin + min(0.0, unrealized))
 
         # Roll daily start equity at UTC midnight
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -284,11 +285,22 @@ class PaperBroker:
                 await self.db.adjust_wallet_balance("paper", -funding_cost)
                 await self.db.update_position(pos["id"], funding_paid=round(float(pos["funding_paid"]) + funding_cost, 4))
 
-            # Check Stop Loss first (conservative priority)
+            # 5.5 Isolated liquidation simulation before SL/TP check
+            lev_pos = max(float(pos.get("leverage") or 1.0), 1.0)
+            liq_dist = 0.90 / lev_pos
+            liq_px = entry * (1.0 - liq_dist) if side == "LONG" else entry * (1.0 + liq_dist)
+            liq_hit = (side == "LONG" and px <= liq_px) or (side == "SHORT" and px >= liq_px)
+            if liq_hit:
+                res = await self.close_position(settings, pos["id"], liq_px, reason="模拟逐仓强平(Liquidation)")
+                events.append({"type": "position_closed", "symbol": sym, "message": res["summary"], "detail": res})
+                continue
+
+            # Check Stop Loss first (conservative priority with gap-through slippage)
             sl_hit = (side == "LONG" and px <= sl) or (side == "SHORT" and px >= sl)
             if sl_hit:
                 slip = settings.trading.slippage_bps / 10000.0
-                exit_px = sl * (1.0 - slip) if side == "LONG" else sl * (1.0 + slip)
+                gap_base = min(sl, px) if side == "LONG" else max(sl, px)
+                exit_px = gap_base * (1.0 - slip) if side == "LONG" else gap_base * (1.0 + slip)
                 reason = "保本止损触发" if pos["breakeven_moved"] else "硬止损触发(SL)"
                 res = await self.close_position(settings, pos["id"], exit_px, reason=reason)
                 events.append({"type": "position_closed", "symbol": sym, "message": res["summary"], "detail": res})

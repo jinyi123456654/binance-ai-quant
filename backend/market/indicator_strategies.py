@@ -1031,47 +1031,65 @@ def detect_indicator_signals(
     return filtered
 
 
-def summarize_symbol_confluence(signals: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Aggregate multiple triggered strategies on the same symbol into a single confluence-scored signal.
+_STRATEGY_FAMILY: dict[str, str] = {
+    "SQUEEZE_VCP_BREAKOUT": "TREND",
+    "HOLY_GRAIL_FIRST_PULLBACK": "TREND",
+    "MACD_ZERO_CROSS": "TREND",
+    "MACD_ZERO_BREAKOUT": "TREND",
+    "SUPERTREND_KDJ": "TREND",
+    "BOLL_EXTREME_REVERSION": "MEAN_REVERSION",
+    "RSI_WICK_REVERSAL": "MEAN_REVERSION",
+    "SFP_LIQUIDITY_SWEEP": "ORDERFLOW_REVERSAL",
+}
 
-    Returns None when signals are empty or LONG/SHORT directions are equally deadlocked (conflicting).
+
+def summarize_symbol_confluence(signals: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate triggered strategies with orthogonal-family deduplication (correlation discount).
+
+    Correlated strategies within the same family (e.g., MACD_ZERO_CROSS + MACD_ZERO_BREAKOUT) keep only
+    the highest-scoring member so same-source indicators cannot fabricate artificial confluence.
     """
     if not signals:
         return None
 
     longs = [s for s in signals if s.get("side") == "LONG"]
     shorts = [s for s in signals if s.get("side") == "SHORT"]
-    long_cnt = len({s["strategy"] for s in longs})
-    short_cnt = len({s["strategy"] for s in shorts})
+    long_fams = {_STRATEGY_FAMILY.get(s["strategy"], s["strategy"]) for s in longs}
+    short_fams = {_STRATEGY_FAMILY.get(s["strategy"], s["strategy"]) for s in shorts}
+    long_cnt = len(long_fams)
+    short_cnt = len(short_fams)
 
-    # If LONG and SHORT tie in strategy count on the same candle, skip ambiguous whipsaw candle
+    # If LONG and SHORT tie in orthogonal family count on the same candle, skip ambiguous whipsaw candle
     if long_cnt > 0 and short_cnt > 0 and long_cnt == short_cnt:
         return None
 
     chosen_list = longs if long_cnt > short_cnt else shorts
     chosen_list = sorted(chosen_list, key=lambda s: s["confidence"], reverse=True)
-    primary = dict(chosen_list[0])
 
-    # Preserve unique strategy names in priority order
-    seen: set[str] = set()
-    unique_sigs: list[dict[str, Any]] = []
+    # Keep strictly one highest-scoring representative per orthogonal family (correlation discount)
+    seen_families: set[str] = set()
+    orthogonal_sigs: list[dict[str, Any]] = []
     for s in chosen_list:
-        if s["strategy"] not in seen:
-            seen.add(s["strategy"])
-            unique_sigs.append(s)
+        fam = _STRATEGY_FAMILY.get(s["strategy"], s["strategy"])
+        if fam not in seen_families:
+            seen_families.add(fam)
+            orthogonal_sigs.append(s)
 
-    confluence_count = len(unique_sigs)
-    cn_names = [s["strategy_cn"] for s in unique_sigs]
+    primary = dict(orthogonal_sigs[0])
+    confluence_count = len(orthogonal_sigs)
+    cn_names = [s["strategy_cn"] for s in orthogonal_sigs]
     primary["confluence_count"] = confluence_count
     primary["confluence_strategies"] = cn_names
-    primary["confluence_badge"] = f"{confluence_count}战法共振" if confluence_count >= 2 else "单战法触发"
+    primary["confluence_families"] = sorted(seen_families)
+    primary["confluence_badge"] = f"{confluence_count}正交战法共振" if confluence_count >= 2 else "单类战法触发"
 
     if confluence_count >= 2:
-        primary["confidence"] = min(97, int(primary["confidence"]) + 5 * (confluence_count - 1))
-        primary["strategy_cn"] = f"{confluence_count}战法共振({'+'.join(cn_names[:2])})"
-        primary["tag"] = f"★{confluence_count}战法共振:" + "+".join(s["tag"] for s in unique_sigs[:2])
-        extra_reasons = "；".join(s["reason"] for s in unique_sigs[1:3])
-        primary["reason"] = f"【{confluence_count}大战法同向共振】{primary['reason']}；同步共振：{extra_reasons}"
+        # Correlation-discounted boost (+3 per distinct orthogonal family instead of raw +5)
+        primary["confidence"] = min(95, int(primary["confidence"]) + 3 * (confluence_count - 1))
+        primary["strategy_cn"] = f"{confluence_count}正交战法共振({'+'.join(cn_names[:2])})"
+        primary["tag"] = f"★{confluence_count}正交共振:" + "+".join(s["tag"] for s in orthogonal_sigs[:2])
+        extra_reasons = "；".join(s["reason"] for s in orthogonal_sigs[1:3])
+        primary["reason"] = f"【{confluence_count}类正交战法同向共振】{primary['reason']}；同步共振：{extra_reasons}"
 
     return primary
 

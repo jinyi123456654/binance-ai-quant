@@ -27,7 +27,7 @@ TECHNICAL_VISION_SYSTEM = """你是加密货币永续合约的【视觉技术与
   "tech_score": 0,
   "summary": "简明扼要的技术面结论(60-120字)"
 }
-注意：tech_score 为 0-100 整数（50为中性，>70明显偏多或高胜率结构，<30极差或强空头）。"""
+注意：tech_score 为 0-100 整数（50为中性，>70明显偏多或结构占优，<30极差或强空头）。"""
 
 DERIVATIVES_FLOW_SYSTEM = """你是币安永续合约【资金面与微观订单流分析师】。
 你必须按【Price × OI 四象限 + CVD 吸收背离 + Funding Squeeze 资金费率】框架解码大资金真实意图：

@@ -53,11 +53,11 @@ const AGENT_META = [
 ];
 
 const MODEL_SUGGESTIONS = {
-  gemini: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-4-neon"],
+  gemini: ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
   deepseek: ["deepseek-chat", "deepseek-reasoner"],
   openrouter: [
-    "google/gemini-3.5-flash-lite",
-    "google/gemini-3.8-flash",
+    "google/gemini-2.5-flash-lite",
+    "google/gemini-2.5-flash",
     "deepseek/deepseek-chat-v3-0324",
     "deepseek/deepseek-r1",
     "anthropic/claude-3.7-sonnet",
@@ -408,10 +408,10 @@ function renderTopbarAndSidebar(d) {
   document.getElementById("sidebar-profile").textContent =
     s.llm.profile === "gemini_only" ? "纯 Gemini 多模态" : s.llm.profile === "gemini_deepseek_hybrid" ? "Gemini + DeepSeek" : s.llm.profile;
   const sysProfLabels = {
-    pro_high_rr_riskbased: "高盈亏比等风险 2%",
-    pro_steady_10x: "稳健复利 10x",
-    pro_sniper_8x: "双共振狙击 8x",
-    pro_growth_15x: "进取加速 15x",
+    pro_high_rr_riskbased: "等风险保守 2%",
+    pro_steady_10x: "固定保证金 10x",
+    pro_sniper_8x: "正交双共振 8x",
+    pro_growth_15x: "高波动 15x",
   };
   const activeSysProf = s.trading.active_system_profile || "";
   document.getElementById("sidebar-risk-preset").textContent =
@@ -1198,7 +1198,7 @@ document.addEventListener("DOMContentLoaded", () => {
     card.addEventListener("click", async () => {
       const profileId = card.dataset.profile;
       card.disabled = true;
-      showToast("正在一键套用整套高胜率实盘方案（保留原有 API Key 与实盘模式）...");
+      showToast("正在一键套用整套风控与策略方案（保留原有 API Key 与实盘模式）...");
       try {
         const res = await api("/api/actions/apply-system-profile", {
           method: "POST",

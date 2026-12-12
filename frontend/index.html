@@ -367,15 +367,15 @@
               <button type="button" class="preset-card system-profile-card" data-profile="pro_high_rr_riskbased" id="profile-pro_high_rr_riskbased">
                 <div class="preset-title accent-gold">🛡️ 高盈亏比等风险止血（最推荐）</div>
                 <div class="preset-specs mono">2% 以损定仓(≤10x) · 前25主流币 · 精简4核心战法 · TP1平30%留70% · 60m稳健会诊</div>
-                <div class="preset-desc">默认仅启「圣杯回撤/SFP扫荡/BOLL回归/AlphaTrend」4大高胜率战法，剔除弱势突破/RSI抄底噪音，让利润真正奔跑。</div>
+                <div class="preset-desc">默认仅启「圣杯回撤/SFP扫荡/BOLL回归/AlphaTrend」4类核心战法，剔除弱势突破/RSI抄底噪音（信号强度分未经实盘校准）。</div>
               </button>
               <button type="button" class="preset-card system-profile-card" data-profile="pro_steady_10x" id="profile-pro_steady_10x">
-                <div class="preset-title">🏆 高胜率稳健复利</div>
-                <div class="preset-specs mono">10% 本金 × 10x 逐仓 · 前30主流币 · 精简4核心战法 · TP1平30%留70% · 30m均衡AI</div>
-                <div class="preset-desc">专治连亏与山寨插针：5态行情体制+4核心战法隔离震荡与单边、关闭自动反手、12% 日熔断、连亏 3 笔停手冷静。</div>
+                <div class="preset-title">⚖️ 固定保证金 10x 方案</div>
+                <div class="preset-specs mono">10% 本金 × 10x 逐仓(叠加单笔风险硬顶) · 前30主流币 · 精简4核心战法 · TP1平30%留70%</div>
+                <div class="preset-desc">5态行情体制+4核心战法隔离震荡与单边、关闭自动反手、12% 日熔断、连亏 3 笔停手冷静。</div>
               </button>
               <button type="button" class="preset-card system-profile-card" data-profile="pro_sniper_8x" id="profile-pro_sniper_8x">
-                <div class="preset-title">🎯 极高胜率双共振狙击</div>
+                <div class="preset-title">🎯 正交双共振 8x 方案</div>
                 <div class="preset-specs mono">10% 本金 × 8x 逐仓 · 前25主流币 · 精简4核心战法 · 方案B双共振 · 60m狙击</div>
                 <div class="preset-desc">宁缺毋滥：仅在契合行情体制且 4 核心战法 ≥2 个非冗余共振时出手，10% 日熔断，最求稳。</div>
               </button>
@@ -580,7 +580,7 @@
                       <label for="indicator_scan_interval_minutes">指标扫描周期</label>
                       <select id="indicator_scan_interval_minutes">
                         <option value="3">每 3 分钟（极速抓点）</option>
-                        <option value="5">每 5 分钟（强烈推荐）</option>
+                        <option value="5">每 5 分钟（默认）</option>
                         <option value="10">每 10 分钟</option>
                         <option value="15">每 15 分钟</option>
                       </select>
@@ -619,7 +619,7 @@
                     <select id="position_guard_interval_minutes">
                       <option value="1">每 1 分钟（极速盯盘，API 消耗较高）</option>
                       <option value="3">每 3 分钟（高敏波段）</option>
-                      <option value="5">每 5 分钟（强烈推荐 · 抗噪音与速度最佳平衡）</option>
+                      <option value="5">每 5 分钟（默认 · 抗噪音与速度平衡）</option>
                       <option value="10">每 10 分钟（稳健巡检）</option>
                     </select>
                   </div>
@@ -679,7 +679,7 @@
 
               <div class="panel">
                 <div class="panel-header">
-                  <h2>公网控制台访问密码锁（实盘强烈推荐）</h2>
+                  <h2>公网控制台访问密码锁（公网部署必选）</h2>
                   <span class="badge-inline" id="badge-security-lock">未开启密码锁</span>
                 </div>
                 <p class="muted" style="margin-bottom:12px;">设置后，任何外网访客打开 8080 端口必须先输密码，彻底杜绝陌生人乱点实盘交易按钮。忘记密码可在服务器删除 <code>data/settings.json</code> 中的 <code>dashboard_password_hash</code> 重置。</p>

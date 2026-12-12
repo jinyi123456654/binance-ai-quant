@@ -26,20 +26,20 @@ class AgentModelRoute(BaseModel):
 
 
 class RiskConfig(BaseModel):
-    preset: Literal["conservative", "aggressive", "extreme", "custom"] = "aggressive"
+    preset: Literal["conservative", "aggressive", "extreme", "custom"] = "conservative"
     position_sizing_mode: Literal["risk_based", "fixed_margin"] = "risk_based"
     fixed_margin_pct: float = Field(default=10.0, ge=1.0, le=50.0)
-    fixed_leverage: float = Field(default=20.0, ge=1.0, le=50.0)
-    risk_per_trade_pct: float = Field(default=3.0, ge=0.2, le=10.0)
-    max_leverage: float = Field(default=10.0, ge=1.0, le=20.0)
-    max_open_positions: int = Field(default=5, ge=1, le=10)
-    max_same_dir_risk_pct: float = Field(default=10.0, ge=1.0, le=50.0)
-    daily_loss_limit_pct: float = Field(default=8.0, ge=1.0, le=50.0)
-    max_consecutive_losses: int = Field(default=5, ge=1, le=15)
-    cooldown_hours: float = Field(default=4.0, ge=0.5, le=48.0)
-    min_rr_ratio: float = Field(default=1.5, ge=1.0, le=5.0)
-    max_sl_distance_pct: float = Field(default=8.0, ge=1.0, le=20.0)
-    min_sl_atr_multiple: float = Field(default=0.35, ge=0.1, le=3.0)
+    fixed_leverage: float = Field(default=3.0, ge=1.0, le=50.0)
+    risk_per_trade_pct: float = Field(default=1.5, ge=0.2, le=10.0)
+    max_leverage: float = Field(default=3.0, ge=1.0, le=20.0)
+    max_open_positions: int = Field(default=3, ge=1, le=10)
+    max_same_dir_risk_pct: float = Field(default=4.5, ge=1.0, le=50.0)
+    daily_loss_limit_pct: float = Field(default=4.0, ge=1.0, le=50.0)
+    max_consecutive_losses: int = Field(default=3, ge=1, le=15)
+    cooldown_hours: float = Field(default=6.0, ge=0.5, le=48.0)
+    min_rr_ratio: float = Field(default=1.8, ge=1.0, le=5.0)
+    max_sl_distance_pct: float = Field(default=6.0, ge=1.0, le=20.0)
+    min_sl_atr_multiple: float = Field(default=0.45, ge=0.1, le=3.0)
     tp1_close_ratio: float = Field(default=0.5, ge=0.1, le=0.9)
     auto_breakeven_after_tp1: bool = True
     trailing_stop_after_tp1: bool = True
@@ -111,8 +111,8 @@ RISK_PRESETS: dict[str, dict[str, Any]] = {
 
 SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
     "pro_high_rr_riskbased": {
-        "name": "高盈亏比等风险复利方案（推荐止血 · 2%以损定仓）",
-        "summary": "每次固定 2% 风险以损定仓(≤10x) · 前 25 主流币 · 精简4核心战法 · TP1平30%留70%跑大盈亏比 · 60m 稳健会诊 · 15m冷静哨兵 · 8% 日熔断",
+        "name": "等风险保守方案（2% 以损定仓 · 未经校准）",
+        "summary": "每次固定 2% 风险以损定仓(≤10x) · 前 25 主流币 · 精简4核心战法 · TP1平30%留70% · 60m 会诊 · 15m哨兵 · 8% 日熔断",
         "risk": {
             "preset": "custom",
             "position_sizing_mode": "risk_based",
@@ -162,8 +162,8 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
         },
     },
     "pro_steady_10x": {
-        "name": "高胜率稳健复利方案（强烈推荐 · 10%×10x）",
-        "summary": "每次 10% 本金 × 10x 逐仓 · 前 30 主流币 · 精简4核心战法 · 方案C智能分级 · TP1平30%留70%追踪 · 30m 均衡会诊 · 12% 日熔断",
+        "name": "固定保证金 10x 方案（10%×10x · 单笔风险硬顶）",
+        "summary": "每次 10% 本金 × 10x 逐仓(叠加单笔风险上限) · 前 30 主流币 · 精简4核心战法 · 方案C · TP1平30%留70% · 30m 均衡会诊 · 12% 日熔断",
         "risk": {
             "preset": "custom",
             "position_sizing_mode": "fixed_margin",
@@ -213,8 +213,8 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
         },
     },
     "pro_sniper_8x": {
-        "name": "极高胜率双共振狙击方案（8x · 宁缺毋滥）",
-        "summary": "每次 10% 本金 × 8x 逐仓 · 前 25 主流币 · 精简4核心战法 · 方案B严格双战法共振 · TP1平30%留70%追踪 · 60m 稳健狙击 · 10% 日熔断",
+        "name": "正交双共振 8x 方案（10%×8x · 严控频率）",
+        "summary": "每次 10% 本金 × 8x 逐仓 · 前 25 主流币 · 精简4核心战法 · 方案B正交双共振 · TP1平30%留70% · 60m 会诊 · 10% 日熔断",
         "risk": {
             "preset": "custom",
             "position_sizing_mode": "fixed_margin",
@@ -264,8 +264,8 @@ SYSTEM_PROFILES: dict[str, dict[str, Any]] = {
         },
     },
     "pro_growth_15x": {
-        "name": "进取波段加速方案（15x · 跑顺盈利后提速）",
-        "summary": "每次 10% 本金 × 15x 逐仓 · 前 30 币种 · 精简4核心战法 · 方案C智能分级 · TP1平30%留70%追踪 · 45m 活跃波段 · 15% 日熔断",
+        "name": "高波动 15x 方案（10%×15x · 高风险慎用）",
+        "summary": "每次 10% 本金 × 15x 逐仓(高风险) · 前 30 币种 · 精简4核心战法 · 方案C · TP1平30%留70% · 45m 会诊 · 15% 日熔断",
         "risk": {
             "preset": "custom",
             "position_sizing_mode": "fixed_margin",

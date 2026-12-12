@@ -30,7 +30,7 @@ POSITION_GUARD_SYSTEM = """你是专业加密货币永续合约【高频持仓�
    - "HOLD": 结构未彻底破坏或处于正常波动区间，继续持有交给硬止损与 TP1/TP2。
    - "CLOSE_NOW": 仅当出现 BTC 崩盘级急动、15m SuperTrend 放量反转、4h 死水超时或不利高费率结算前，才允许市价平仓。
    - "TIGHTEN_SL": 当前已经盈利且脱离成本，但短线动能走弱时，给出更紧的 new_stop_loss（多单只能上移且低于现价至少0.3%，空单只能下移且高于现价至少0.3%）。
-   - "FLIP_REVERSE": 【仅当 allow_reverse=true 且 confidence >= 80 时可用！】不仅原方向逻辑彻底失效，而且反方向出现极高胜率的放量突破/反转，先市价平掉旧仓，再立刻反手开相反方向仓位（必须给出合理的 stop_loss / take_profit_1 / take_profit_2，且符合高杠杆防爆仓止损距离限制）。
+   - "FLIP_REVERSE": 【仅当 allow_reverse=true 且 confidence >= 80 时可用！】不仅原方向逻辑彻底失效，而且反方向出现强确认的放量突破/反转，先市价平掉旧仓，再立刻反手开相反方向仓位（必须给出合理的 stop_loss / take_profit_1 / take_profit_2，且符合高杠杆防爆仓止损距离限制）。
 5. 如果 allow_reverse=false，严禁输出 FLIP_REVERSE（遇到反转请改为输出 CLOSE_NOW）。
 
 严格只输出 JSON 对象，格式如下：
@@ -216,7 +216,7 @@ class PositionGuardian:
         """Run one fast LLM call across all open positions to decide HOLD / CLOSE_NOW / TIGHTEN_SL / FLIP_REVERSE."""
         t0 = time.perf_counter()
         llm_cfg = settings.llm
-        # Use fast analyst route (gemini-3.5-flash-lite with automatic DeepSeek failover)
+        # Use fast analyst route (gemini-2.5-flash-lite with automatic DeepSeek failover)
         route = llm_cfg.routes.get("risk_challenger") or llm_cfg.routes["chief_trader"]
 
         risk = settings.risk

@@ -1,9 +1,7 @@
-"""Deterministic Multi-Regime Walk-Forward & 2x-Friction Stress Validation Benchmark.
+"""Synthetic Smoke-Test Harness for causal indicator plumbing (NOT empirical alpha proof).
 
-Tests the actual upgraded causal strategy engine (`detect_indicator_signals`),
-Chuck LeBeau Chandelier Exit (`compute_chandelier_sl`), `BREAKEVEN_FEE_BUFFER`,
-and Time-Stop across 4 market regimes (Trending, Ranging, Squeeze-Breakout, Sweep)
-over multiple Walk-Forward In-Sample / Out-of-Sample folds with 4-bar embargo.
+For real 2-year out-of-sample performance validation on authentic Binance Vision Futures data,
+run `scripts/backtest_real_binance.py`. This script only verifies code-path triggering & no-lookahead wiring.
 """
 
 from __future__ import annotations

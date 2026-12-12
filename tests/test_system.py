@@ -46,8 +46,10 @@ def test_dual_kline_chart_generation(tmp_path: Path):
 
 
 def test_risk_engine_position_sizing_and_guardrails():
+    from backend.config import RiskConfig
+
     re = RiskEngine()
-    settings = AppSettings()  # Default is aggressive preset: 3% risk, 10x max leverage, min RR 1.5
+    settings = AppSettings(risk=RiskConfig(**RISK_PRESETS["aggressive"]))  # Explicit aggressive preset: 3% risk, 10x max leverage, min RR 1.5
     acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
 
     # 1. Valid LONG decision -> approved with exact risk-based sizing
@@ -176,8 +178,8 @@ def test_paper_broker_full_lifecycle_tp1_breakeven_and_tp2(tmp_path: Path):
 
 def test_config_manager_presets_and_secret_masking(tmp_path: Path):
     cm = ConfigManager(tmp_path / "settings.json")
-    assert cm.settings.risk.preset == "aggressive"
-    assert cm.settings.risk.max_leverage == 10.0
+    assert cm.settings.risk.preset == "conservative"
+    assert cm.settings.risk.max_leverage == 3.0
     assert cm.settings.llm.profile == "gemini_only"
     assert cm.settings.llm.vision_enabled is True
 
@@ -294,6 +296,7 @@ def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
     settings.risk.position_sizing_mode = "fixed_margin"
     settings.risk.fixed_margin_pct = 10.0
     settings.risk.fixed_leverage = 20.0
+    settings.risk.risk_per_trade_pct = 8.0
     settings.risk.max_same_dir_risk_pct = 20.0
     settings.risk.min_rr_ratio = 1.5
 
@@ -364,6 +367,7 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
                     "position_sizing_mode": "fixed_margin",
                     "fixed_margin_pct": 10.0,
                     "fixed_leverage": 20.0,
+                    "risk_per_trade_pct": 8.0,
                     "max_same_dir_risk_pct": 25.0,
                     "min_rr_ratio": 1.5,
                 },
@@ -611,6 +615,7 @@ def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
     settings.risk.position_sizing_mode = "fixed_margin"
     settings.risk.fixed_margin_pct = 10.0
     settings.risk.fixed_leverage = 20.0
+    settings.risk.risk_per_trade_pct = 8.0
     settings.risk.max_same_dir_risk_pct = 25.0
     settings.risk.min_rr_ratio = 1.5
     acc = {"daily_start_equity": 105.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
@@ -994,6 +999,8 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
                     "position_sizing_mode": "fixed_margin",
                     "fixed_margin_pct": 10.0,
                     "fixed_leverage": 20.0,
+                    "risk_per_trade_pct": 8.0,
+                    "max_same_dir_risk_pct": 25.0,
                     "btc_trend_guard_enabled": False,
                     "macro_blackout_enabled": False,
                 },
@@ -1088,12 +1095,18 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
         "vwap": 101.0,
         "taker_buy_pct": 60.0,
     }
+    # Same-family (MEAN_REVERSION) signals deduplicate to 1 (no artificial double-counting)
     sig_rsi = dict(sig_boll, strategy="RSI_WICK_REVERSAL", strategy_cn="RSI超卖放量针反转", confidence=84, tag="RSI超卖+针", reason="放量探底针")
-    merged = summarize_symbol_confluence([sig_boll, sig_rsi])
+    merged_same = summarize_symbol_confluence([sig_boll, sig_rsi])
+    assert merged_same is not None and merged_same["confluence_count"] == 1
+
+    # Distinct orthogonal families (MEAN_REVERSION + ORDERFLOW_REVERSAL) produce true 2-family confluence
+    sig_sfp = dict(sig_boll, strategy="SFP_LIQUIDITY_SWEEP", strategy_cn="SFP扫荡反转", confidence=84, tag="Bull-SFP", reason="流动性扫荡收回")
+    merged = summarize_symbol_confluence([sig_boll, sig_sfp])
     assert merged is not None
     assert merged["confluence_count"] == 2
-    assert merged["confidence"] >= 89
-    assert "2战法共振" in merged["strategy_cn"]
+    assert merged["confidence"] >= 87
+    assert "2正交战法共振" in merged["strategy_cn"]
 
     # Equal opposite directions cancel out (whipsaw filter)
     sig_short = dict(sig_boll, action="OPEN_SHORT", side="SHORT", strategy="MACD_ZERO_CROSS", strategy_cn="MACD死叉")
@@ -1140,6 +1153,8 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
                     "position_sizing_mode": "fixed_margin",
                     "fixed_margin_pct": 10.0,
                     "fixed_leverage": 20.0,
+                    "risk_per_trade_pct": 8.0,
+                    "max_same_dir_risk_pct": 25.0,
                     "btc_trend_guard_enabled": False,
                     "macro_blackout_enabled": False,
                 },
@@ -1187,7 +1202,8 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
         assert res_strict["status"] == "no_confluence"
         assert len(ai_calls) == 1  # unchanged
 
-        # Case C: smart_tiered + 2 RESONATING strategies (BOLL + RSI_WICK) -> Tier 1 instant auto-direct execution (NO AI delay)!
+        # Case C: smart_tiered + 2 SAME-FAMILY strategies (BOLL + RSI_WICK, both MEAN_REVERSION) ->
+        # 5.2 Orthogonal dedup collapses correlated triggers to 1, so it MUST still delegate to AI (no fake confluence)!
         cm.update({"trading": {"indicator_execution_mode": "smart_tiered"}})
 
         async def fake_klines_dual(sym: str, interval: str = "1h", limit: int = 60):
@@ -1195,10 +1211,8 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
 
         eng.market.get_klines = fake_klines_dual
         res_t1 = await eng.run_indicator_strategy_scan(force=True)
-        assert res_t1["status"] == "executed"
-        assert res_t1["risk_passed"] is True
-        assert "2战法共振" in res_t1["strategy"]
-        assert len(ai_calls) == 1  # still 1 — Tier 1 executed directly with 0 LLM tokens!
+        assert res_t1["status"] == "delegated_to_ai"
+        assert len(ai_calls) == 2
         await eng.stop()
 
     asyncio.run(_run())
@@ -1385,6 +1399,7 @@ def test_security_and_reliability_hardening_6_fixes(tmp_path: Path):
     s.risk.position_sizing_mode = "fixed_margin"
     s.risk.fixed_margin_pct = 10.0
     s.risk.fixed_leverage = 8.0
+    s.risk.risk_per_trade_pct = 5.0
     s.risk.min_rr_ratio = 1.5
     acc = {"daily_start_equity": 100.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
     btc_dec = {
@@ -1974,6 +1989,7 @@ def test_chandelier_ratchet_carver_vol_scaling_time_stop_and_config_roundtrip(tm
     s_vol.risk.position_sizing_mode = "fixed_margin"
     s_vol.risk.fixed_margin_pct = 10.0
     s_vol.risk.fixed_leverage = 20.0
+    s_vol.risk.risk_per_trade_pct = 8.0
     s_vol.risk.volatility_auto_deleverage = True
     s_vol.risk.max_sl_distance_pct = 15.0
     s_vol.risk.max_same_dir_risk_pct = 30.0
@@ -2838,6 +2854,82 @@ def test_batch2_llm_guardrails_schema_models_and_news_layer():
         await svc.close()
 
     asyncio.run(_test_news_freshness())
+
+
+def test_batch3_phase5_conservative_defaults_risk_cap_and_paper_friction(tmp_path: Path):
+    from scripts.backtest_real_binance import wilson_ci
+
+    # 5.4 Default AppSettings is paper + conservative (1.5% risk, 3x max leverage)
+    s_def = AppSettings()
+    assert s_def.trading.mode == "paper"
+    assert s_def.risk.preset == "conservative"
+    assert s_def.risk.risk_per_trade_pct == 1.5
+    assert s_def.risk.max_leverage == 3.0
+
+    # 5.4 fixed_margin enforces single-trade risk cap
+    re = RiskEngine()
+    s_fm = AppSettings()
+    s_fm.risk.position_sizing_mode = "fixed_margin"
+    s_fm.risk.fixed_margin_pct = 10.0
+    s_fm.risk.fixed_leverage = 10.0
+    s_fm.risk.risk_per_trade_pct = 2.0
+    acc = {"daily_start_equity": 1000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    big_sl_dec = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "entry_price": 100.0,
+        "stop_loss": 96.0,  # 4% SL * 10x * 10% = 4% equity risk > 2% cap -> rejected!
+        "take_profit_1": 108.0,
+        "take_profit_2": 116.0,
+    }
+    aud_cap = re.audit_decision(s_fm, big_sl_dec, acc, 1000.0, 1000.0, [], [], 100.0, 1.5)
+    assert aud_cap.approved is False and "单笔止损风险超限" in aud_cap.rejection_reason
+
+    # 5.1 Wilson CI helper sanity check
+    lo, hi = wilson_ci(60, 100)
+    assert 49.0 <= lo < 60.0 < hi <= 70.0
+
+    # 5.5 PaperBroker gap-through SL fill, liquidation simulation, and unrealized-loss deduction
+    async def _test_paper_friction():
+        tdb = Database(tmp_path / "friction.db")
+        await tdb.init()
+        await tdb.ensure_account("paper", 1000.0)
+        broker = PaperBroker(tdb)
+        s = AppSettings()
+        await broker.execute_order(
+            s,
+            {
+                "action": "OPEN_LONG",
+                "symbol": "ETHUSDT",
+                "side": "LONG",
+                "order_type": "MARKET",
+                "strategy": "SFP_LIQUIDITY_SWEEP",
+                "regime": "RANGING",
+                "entry_price": 100.0,
+                "stop_loss": 95.0,
+                "tp1_price": 110.0,
+                "tp2_price": 120.0,
+                "quantity": 10.0,
+                "notional_usdt": 1000.0,
+                "margin_usdt": 100.0,
+                "leverage": 10.0,
+                "risk_usdt": 50.0,
+                "rr_ratio": 3.0,
+            },
+            current_price=100.0,
+        )
+        # Drop to 97 (unrealized -30) -> available_balance deducts both margin (100) and floating loss (-30)
+        await broker.process_market_ticks(s, {"ETHUSDT": 97.0})
+        summary = await broker.get_account_summary(s)
+        assert summary["available_balance"] < 875.0
+
+        # Gap crash to 89 (< isolated liquidation price 91.0 at 10x) -> liquidated!
+        evs_liq = await broker.process_market_ticks(s, {"ETHUSDT": 89.0})
+        assert any("强平" in e["message"] for e in evs_liq)
+        assert len(await tdb.get_open_positions("paper")) == 0
+
+    asyncio.run(_test_paper_friction())
 
 
 

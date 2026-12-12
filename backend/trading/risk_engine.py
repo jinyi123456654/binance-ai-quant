@@ -550,6 +550,20 @@ class RiskEngine:
                 margin_required = available_balance * 0.90
             notional = margin_required * leverage
             projected_trade_risk_usdt = min(margin_required, notional * effective_sl_frac)
+            # 5.4 Hard single-trade risk cap in fixed_margin mode (same ceiling as risk_based)
+            projected_trade_risk_pct = projected_trade_risk_usdt / max(equity, 1e-9) * 100.0
+            if not add_check(
+                "单笔最大风险硬顶",
+                projected_trade_risk_pct <= risk.risk_per_trade_pct + 0.05,
+                f"预计单笔风险 {projected_trade_risk_pct:.2f}% / 硬顶 {risk.risk_per_trade_pct:.1f}%",
+            ):
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason=(
+                        f"固定保证金单笔止损风险超限 ({projected_trade_risk_pct:.2f}% > {risk.risk_per_trade_pct:.1f}%)，已直接拒绝"
+                    ),
+                )
         else:
             target_risk_usdt = equity * (risk.risk_per_trade_pct / 100.0)
             raw_notional = target_risk_usdt / max(effective_sl_frac, 1e-6)
