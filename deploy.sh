@@ -42,9 +42,9 @@ mkdir -p data/charts
 
 echo "[3/4] 正在构建并后台启动 24/7 量化交易容器（首次构建约 2~3 分钟）..."
 if $SUDO docker compose version >/dev/null 2>&1; then
-  $SUDO docker compose up -d --build
+  $SUDO env BIND_HOST="$BIND_HOST" docker compose up -d --build
 else
-  $SUDO docker-compose up -d --build
+  $SUDO env BIND_HOST="$BIND_HOST" docker-compose up -d --build
 fi
 
 echo "[4/4] 等待服务启动自检..."
