@@ -268,7 +268,8 @@ class TradingCommittee:
             model=llm_cfg.routes["news_macro"].model,
         )
         live_hub.set_node("risk_challenger", "idle", "排队中 · 等待前三路分析师提交报告", model=llm_cfg.routes["risk_challenger"].model)
-        live_hub.set_node("chief_trader", "idle", "排队中 · 等待完整投委会材料", model=llm_cfg.routes["chief_trader"].model)
+        live_hub.set_node("chief_trader", "idle", "排队中 · 等待完整投委会材料", detail="", duration_ms=0,
+                          model=llm_cfg.routes["chief_trader"].model)
 
         # Step 1: Collect multi-timeframe OHLCV, derivatives, dual K-line charts, and news concurrently
         async def prep_symbol(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -547,13 +548,20 @@ class TradingCommittee:
 
             # Step 4: Agent 5 — Chief Trader / Portfolio Manager
             t_chief = time.perf_counter()
-            live_hub.set_node(
-                "chief_trader",
-                "working",
-                "大总管正在综合 4 份报告 + 历史复盘记忆，匹配策略并拍板点位...",
-                model=chief_route.model,
-                log_level="INFO",
-            )
+            chief_mode = llm_cfg.chief_speed_for(chief_route)
+            speed_label = {"default": "原模式", "balanced": "均衡", "fast": "快速"}[chief_mode]
+            deadline = t0 + settings.trading.committee_timeout_seconds
+
+            def report_attempt(target: str, kind: str, seconds: float) -> None:
+                now = time.perf_counter()
+                label = speed_label if target.startswith("deepseek/") else "默认"
+                live_hub.set_node(
+                    "chief_trader", "working",
+                    f"大总管 · {label} · {kind} {target}",
+                    detail=f"本次最多 {seconds:.1f}s · 发起时全轮剩余 {max(0.0, deadline-now):.1f}s",
+                    model=target, duration_ms=int((now - t_chief) * 1000), log_level="INFO",
+                )
+
             precise_levels = {
                 sym: {
                     "current_price": b["tf_1h"]["price"],
@@ -620,6 +628,7 @@ class TradingCommittee:
                 recent_lessons=filtered_lessons,
                 risk_rules=settings.risk.model_dump(),
                 ai_aggression=settings.trading.ai_aggression,
+                compact=chief_mode != "default",
             )
             chief_res = await self.client.call_json(
                 llm_cfg,
@@ -629,6 +638,8 @@ class TradingCommittee:
                 response_schema=ChiefDecisionSchema,
                 role="chief_trader",
                 daily_token_budget=settings.trading.daily_token_budget,
+                committee_deadline=deadline,
+                on_attempt=report_attempt,
             )
             _acc_usage("chief_trader", chief_res)
             chief_decision = dict(chief_res["data"])

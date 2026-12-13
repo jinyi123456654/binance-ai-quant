@@ -506,6 +506,15 @@
 
                 <div class="section-divider">5 智能体独立模型路由</div>
                 <div class="routes-grid" id="agent-routes-grid"></div>
+                <div class="field">
+                  <label for="deepseek_chief_mode">大总管 · DeepSeek 响应速度</label>
+                  <select id="deepseek_chief_mode" aria-describedby="chief-speed-help">
+                    <option value="default">原模式 · 保留模型默认思考强度</option>
+                    <option value="balanced">均衡 · 保留思考，降低推理强度</option>
+                    <option value="fast">快速 · 关闭额外思考</option>
+                  </select>
+                  <p class="muted" id="chief-speed-help">仅用于第 5 项直连 DeepSeek Pro 或 Flash。均衡和快速模式会给 Pro 的备用模型预留时间，可能改变决策并产生额外调用费用。请先在模拟盘验证。</p>
+                </div>
 
                 <div class="form-footer">
                   <button type="submit" class="btn btn-primary">保存模型配置</button>
@@ -740,6 +749,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261213_execution3"></script>
+  <script src="/static/app.js?v=20261213_chief1"></script>
 </body>
 </html>

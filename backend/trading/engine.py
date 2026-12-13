@@ -1389,7 +1389,7 @@ class TradingEngine:
                         "committee": comm_res,
                         "session_id": None,
                         "skipped_reason": reason,
-                        "summary": f"雷达({uni_size}币)与指标扫描已完成，但 AI 投委会未启动：{reason}",
+                        "summary": f"雷达({uni_size}币)与指标扫描已完成，{comm_res.get('execution_summary') or reason}",
                     }
                 return {
                     "status": "committee_completed",
@@ -1418,7 +1418,7 @@ class TradingEngine:
                     "committee": comm_res,
                     "session_id": None,
                     "skipped_reason": reason,
-                    "summary": f"雷达({uni_size}币)与指标扫描已完成，但 AI 投委会未启动：{reason}",
+                    "summary": f"雷达({uni_size}币)与指标扫描已完成，{comm_res.get('execution_summary') or reason}",
                 }
             return {
                 "status": "committee_completed",
@@ -1705,7 +1705,7 @@ class TradingEngine:
                 "summary": f"持仓体检完成（{brief}）",
             }
 
-    async def _committee_skipped(self, reason: str, trigger_type: str) -> dict[str, Any]:
+    async def _committee_skipped(self, reason: str, trigger_type: str, *, timed_out: bool = False) -> dict[str, Any]:
         """Normalized, loudly-reported committee skip.
 
         Previously skips (token-budget熔断, ledger failure, timeout, score gate)
@@ -1715,14 +1715,16 @@ class TradingEngine:
         and the live telemetry stream with its reason.
         """
         logger.warning("Committee skipped (%s): %s", trigger_type, reason)
-        await self.db.log_event("WARN", "COMMITTEE", f"AI 投委会未启动（{trigger_type}）：{reason}")
-        live_hub.emit("chief_trader", f"AI 投委会未启动：{reason}"[:160], level="WARN")
+        status = "AI 投委会已超时" if timed_out else "AI 投委会未启动"
+        summary = f"{status}：{reason}"
+        await self.db.log_event("WARN", "COMMITTEE", f"{status}（{trigger_type}）：{reason}")
+        live_hub.emit("chief_trader", summary[:160], level="WARN")
         return {
             "skipped": True,
             "reason": reason,
             "session_id": None,
             "action": "HOLD",
-            "execution_summary": f"AI 投委会未启动：{reason}",
+            "execution_summary": summary,
         }
 
     async def run_committee_cycle(
@@ -1805,8 +1807,18 @@ class TradingEngine:
                     timeout=float(settings.trading.committee_timeout_seconds),
                 )
             except asyncio.TimeoutError:
-                err_msg = f"AI 投委会执行超过 {settings.trading.committee_timeout_seconds}s 时限，已安全中止(HOLD)"
-                return await self._committee_skipped(err_msg, trigger_type)
+                limit = settings.trading.committee_timeout_seconds
+                working = []
+                for nid in ("technical_vision", "derivatives_flow", "news_macro", "risk_challenger", "chief_trader"):
+                    node = live_hub.nodes[nid]
+                    if node["status"] == "working":
+                        working.append(node["name"])
+                        live_hub.set_node(nid, "error", f"会诊超过 {limit}s，已中止 (HOLD)",
+                                          detail=node.get("task") or "", duration_ms=0)
+                live_hub.set_phase("MONITORING")
+                stage = "、".join(working) or "会诊准备"
+                err_msg = f"全轮 {limit}s 用尽，{stage}未完成，本轮观望 (HOLD)"
+                return await self._committee_skipped(err_msg, trigger_type, timed_out=True)
             except LLMCallError as exc:
                 await self.db.log_event("ERROR", "LLM", str(exc))
                 raise

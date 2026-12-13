@@ -12,7 +12,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -177,6 +177,12 @@ DEFAULT_MAX_OUTPUT_TOKENS = 1200
 DEFAULT_CALL_TIMEOUT_SECONDS = 45.0
 
 
+def _pro_primary_budget(remaining: float, per_call: float) -> float:
+    """Reserve 12-18s for Flash if Pro can still have at least 24s."""
+    reserve = min(18.0, remaining / 3) if remaining >= 36.0 else 0.0
+    return max(0.0, min(per_call, remaining - reserve))
+
+
 class UnifiedLLMClient:
     """Routes agent calls to Gemini, DeepSeek, or OpenRouter with multimodal K-line PNG support."""
 
@@ -311,6 +317,8 @@ class UnifiedLLMClient:
         daily_token_budget: int | None = None,
         max_output_tokens: int | None = None,
         timeout_seconds: float | None = None,
+        committee_deadline: float | None = None,
+        on_attempt: Callable[[str, str, float], None] | None = None,
     ) -> dict[str, Any]:
         """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation.
 
@@ -329,6 +337,7 @@ class UnifiedLLMClient:
         model = route.model
         eff_max_tokens = max_output_tokens or ROLE_MAX_OUTPUT_TOKENS.get(role, DEFAULT_MAX_OUTPUT_TOKENS)
         eff_timeout = timeout_seconds or ROLE_TIMEOUT_SECONDS.get(role, DEFAULT_CALL_TIMEOUT_SECONDS)
+        chief_mode = llm_cfg.chief_speed_for(route) if role == "chief_trader" else "default"
 
         if provider not in ("gemini", "deepseek", "openrouter"):
             raise LLMCallError(f"未知 LLM provider: {provider}/{model}（role={role}），拒绝调用")
@@ -412,6 +421,7 @@ class UnifiedLLMClient:
                     temperature=route.temperature,
                     image_b64=None,
                     max_output_tokens=max_tokens or eff_max_tokens,
+                    chief_mode=chief_mode,
                 )
             elif cur_provider == "openrouter":
                 raw_text, usage = await self._call_openai_compat(
@@ -437,12 +447,34 @@ class UnifiedLLMClient:
 
         last_err_desc = "UnknownError"
         async with self._sem:
+            # Account for analyst work, queueing and any retry on the same primary.
+            # The enclosing committee timeout remains authoritative for all calls.
+            pro_deadline = None
+            if committee_deadline is not None and chief_mode != "default" and model == "deepseek-v4-pro":
+                now = time.perf_counter()
+                pro_deadline = now + _pro_primary_budget(committee_deadline - now, eff_timeout)
+
             for idx, (cur_provider, cur_model) in enumerate(candidate_targets):
+                cutoff = pro_deadline if idx == 0 and pro_deadline is not None else committee_deadline
+
+                def remaining_timeout() -> float:
+                    if cutoff is None:
+                        return eff_timeout
+                    return max(0.0, min(eff_timeout, cutoff - time.perf_counter()))
+
                 max_attempts = 2 if idx == 0 else 1
                 for attempt in range(max_attempts):
+                    timeout = remaining_timeout()
+                    if timeout <= 0:
+                        if committee_deadline is not None and time.perf_counter() >= committee_deadline:
+                            raise asyncio.TimeoutError()
+                        break
+                    if on_attempt:
+                        kind = "重试" if attempt else ("备用" if idx else "主模型")
+                        on_attempt(f"{cur_provider}/{cur_model}", kind, timeout)
                     try:
                         raw_text, usage, vision_degraded = await asyncio.wait_for(
-                            _invoke_once(cur_provider, cur_model, user_prompt), timeout=eff_timeout
+                            _invoke_once(cur_provider, cur_model, user_prompt), timeout=timeout
                         )
                         parsed = extract_json_object(raw_text)
 
@@ -465,8 +497,12 @@ class UnifiedLLMClient:
                                     "请严格按系统提示的合法 JSON 对象重新输出，不要夹带多余文字。"
                                 )
                                 try:
+                                    retry_timeout = remaining_timeout()
+                                    if on_attempt:
+                                        on_attempt(f"{cur_provider}/{cur_model}", "格式纠错", retry_timeout)
                                     raw_retry, usage_retry, retry_vision_degraded = await asyncio.wait_for(
-                                        _invoke_once(cur_provider, cur_model, retry_prompt, max_tokens=min(eff_max_tokens * 2, 4000)), timeout=eff_timeout
+                                        _invoke_once(cur_provider, cur_model, retry_prompt, max_tokens=min(eff_max_tokens * 2, 4000)),
+                                        timeout=retry_timeout,
                                     )
                                     vision_degraded = vision_degraded or retry_vision_degraded
                                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -563,7 +599,7 @@ class UnifiedLLMClient:
                         if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)) or not is_transient:
                             break
                         if attempt + 1 < max_attempts:
-                            await asyncio.sleep(2.0)
+                            await asyncio.sleep(min(2.0, remaining_timeout()))
                             continue
 
         raise LLMCallError(f"{provider}/{model} 及全部备用模型均调用失败: {last_err_desc}")
@@ -625,6 +661,7 @@ class UnifiedLLMClient:
         image_b64: str | None = None,
         extra_headers: dict[str, str] | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
+        chief_mode: str = "default",
     ) -> tuple[str, dict[str, int]]:
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -652,6 +689,12 @@ class UnifiedLLMClient:
         if "reasoner" not in model.lower():
             payload["temperature"] = temperature
             payload["response_format"] = {"type": "json_object"}
+        if chief_mode == "balanced":
+            payload.pop("temperature", None)
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "low"
+        elif chief_mode == "fast":
+            payload["thinking"] = {"type": "disabled"}
 
         resp = await self._client.post(base_url, headers=headers, json=payload)
         if resp.status_code != 200:

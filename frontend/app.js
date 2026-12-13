@@ -934,6 +934,7 @@ function hydrateSettingsForms(s) {
   setSecretBadge("badge-gemini-key", l.gemini_api_key_configured, l.gemini_api_key);
   setSecretBadge("badge-deepseek-key", l.deepseek_api_key_configured, l.deepseek_api_key);
   setSecretBadge("badge-openrouter-key", l.openrouter_api_key_configured, l.openrouter_api_key);
+  document.getElementById("deepseek_chief_mode").value = l.deepseek_chief_mode || "balanced";
   renderAgentRoutes(l.routes);
 
   // Trading form
@@ -1300,6 +1301,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const llmPatch = {
       profile: document.getElementById("llm_profile").value,
       vision_enabled: document.getElementById("vision_enabled").checked,
+      deepseek_chief_mode: document.getElementById("deepseek_chief_mode").value,
       routes,
     };
     const gk = document.getElementById("gemini_api_key").value.trim();

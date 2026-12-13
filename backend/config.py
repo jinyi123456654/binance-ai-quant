@@ -349,6 +349,8 @@ class LLMConfig(BaseModel):
     deepseek_api_key: str = ""
     openrouter_api_key: str = ""
     vision_enabled: bool = True
+    # Existing installations on this release default to low effort for the DeepSeek chief only.
+    deepseek_chief_mode: Literal["default", "balanced", "fast"] = "balanced"
     routes: dict[str, AgentModelRoute] = Field(
         default_factory=lambda: {
             "technical_vision": AgentModelRoute(provider="gemini", model="gemini-2.5-flash-lite", temperature=0.2),
@@ -358,6 +360,11 @@ class LLMConfig(BaseModel):
             "chief_trader": AgentModelRoute(provider="gemini", model="gemini-2.5-flash", temperature=0.15),
         }
     )
+
+    def chief_speed_for(self, route: AgentModelRoute) -> str:
+        if route.provider == "deepseek" and route.model in {"deepseek-v4-pro", "deepseek-flash"}:
+            return self.deepseek_chief_mode
+        return "default"
 
 
 LLM_PROFILES: dict[str, dict[str, dict[str, Any]]] = {

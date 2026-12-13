@@ -275,6 +275,7 @@ def build_chief_user_prompt(
     recent_lessons: list[dict[str, Any]],
     risk_rules: dict[str, Any],
     ai_aggression: str = "active",
+    compact: bool = False,
 ) -> str:
     sizing_mode = risk_rules.get("position_sizing_mode", "risk_based")
     fixed_lev = float(risk_rules.get("fixed_leverage", 20.0))
@@ -347,4 +348,6 @@ def build_chief_user_prompt(
         "agent3_news_macro": news_report,
         "agent4_risk_challenger": challenger_report,
     }
+    if compact:
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return json.dumps(payload, ensure_ascii=False, indent=2)
