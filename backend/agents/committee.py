@@ -105,6 +105,88 @@ def apply_degraded_veto(
     return decision, bool(decision["veto_blocked"])
 
 
+def build_gate_attribution(
+    chief_decision: dict[str, Any],
+    tech_reports: dict[str, Any],
+    deriv_reports: dict[str, Any],
+    news_report: dict[str, Any],
+    challenger_report: dict[str, Any],
+    degraded_roles: list[str],
+    veto_blocked: bool,
+    precise_levels: dict[str, Any] | None = None,
+    min_rr_ratio: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic per-session gate attribution (observability only).
+
+    HOLD sessions previously showed only 'risk passed' (RiskEngine approves
+    HOLD trivially), so nobody could tell whether a hard veto, a degraded
+    agent, or the chief's own discretion blocked entry. This records which
+    gate was actually binding, cross-checking the chief's self-reported
+    hold_reason_code against code-level veto state. Changes no thresholds.
+    """
+    action = str(chief_decision.get("action", "HOLD")).upper().strip()
+    news_regime = str((news_report or {}).get("macro_regime", "")).upper().strip()
+    challenger_level = str((challenger_report or {}).get("overall_risk_level", "")).upper().strip()
+    hard_veto = bool(
+        degraded_roles
+        or news_regime in ("HIGH_RISK", "BLACKOUT")
+        or challenger_level == "EXTREME"
+    )
+    if action in ("OPEN_LONG", "OPEN_SHORT"):
+        primary = "NONE_ENTRY_ATTEMPTED"
+    elif veto_blocked or degraded_roles:
+        primary = "DEGRADED_FAIL_CLOSED"
+    elif news_regime in ("HIGH_RISK", "BLACKOUT"):
+        primary = "NEWS_HIGH_RISK_VETO"
+    elif challenger_level == "EXTREME":
+        primary = "CHALLENGER_EXTREME_VETO"
+    elif str(chief_decision.get("hold_reason_code") or "").strip():
+        primary = f"CHIEF_{str(chief_decision['hold_reason_code']).upper().strip()}"
+    else:
+        primary = "CHIEF_DISCRETIONARY_HOLD"
+
+    def _bias_counts(reports: dict[str, Any], key: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for r in (reports or {}).values():
+            if isinstance(r, dict):
+                b = str(r.get(key, "NEUTRAL")).upper().strip() or "NEUTRAL"
+                counts[b] = counts.get(b, 0) + 1
+        return counts
+
+    tech_scores = [
+        int(r["tech_score"])
+        for r in (tech_reports or {}).values()
+        if isinstance(r, dict) and isinstance(r.get("tech_score"), (int, float))
+    ]
+    squeeze_syms = [
+        sym
+        for sym, lv in (precise_levels or {}).items()
+        if isinstance(lv, dict) and lv.get("squeeze_on") and not lv.get("squeeze_release")
+    ]
+    try:
+        confidence = int(chief_decision.get("confidence") or 0)
+    except (TypeError, ValueError):
+        confidence = 0
+    return {
+        "primary_blocker": primary,
+        "hard_veto_present": hard_veto,
+        "action": action,
+        "news_macro_regime": news_regime or None,
+        "challenger_risk_level": challenger_level or None,
+        "degraded_roles": list(degraded_roles),
+        "veto_blocked": bool(veto_blocked),
+        "chief_hold_reason_code": str(chief_decision.get("hold_reason_code") or "") or None,
+        "chief_confidence": confidence,
+        "chief_market_regime": chief_decision.get("market_regime"),
+        "selected_strategy": chief_decision.get("selected_strategy"),
+        "tech_bias_counts": _bias_counts(tech_reports, "bias"),
+        "max_tech_score": max(tech_scores) if tech_scores else None,
+        "flow_bias_counts": _bias_counts(deriv_reports, "flow_bias"),
+        "squeeze_unresolved_symbols": squeeze_syms,
+        "min_rr_ratio": min_rr_ratio,
+    }
+
+
 class TradingCommittee:
     """Runs the 5-agent multi-disciplinary investment committee for shortlisted candidates."""
 
@@ -572,6 +654,31 @@ class TradingCommittee:
                 tech_reports, deriv_reports, news_report, challenger_report, chief_decision
             )
             chief_decision, veto_blocked = apply_degraded_veto(chief_decision, degraded_roles)
+            gate_attribution = build_gate_attribution(
+                chief_decision,
+                tech_reports,
+                deriv_reports,
+                news_report,
+                challenger_report,
+                degraded_roles,
+                veto_blocked,
+                precise_levels=precise_levels,
+                min_rr_ratio=float(settings.risk.min_rr_ratio),
+            )
+            chief_decision["gate_attribution"] = gate_attribution
+            logger.info(
+                "GATE_ATTRIBUTION primary_blocker=%s hard_veto=%s action=%s news=%s challenger=%s "
+                "degraded=%s confidence=%s regime=%s squeeze_unresolved=%s",
+                gate_attribution["primary_blocker"],
+                gate_attribution["hard_veto_present"],
+                gate_attribution["action"],
+                gate_attribution["news_macro_regime"],
+                gate_attribution["challenger_risk_level"],
+                gate_attribution["degraded_roles"],
+                gate_attribution["chief_confidence"],
+                gate_attribution["chief_market_regime"],
+                gate_attribution["squeeze_unresolved_symbols"],
+            )
             if degraded_roles:
                 logger.error(
                     "DEGRADED AGENTS %s veto_blocked=%s action=%s symbol=%s",
@@ -615,6 +722,7 @@ class TradingCommittee:
             "latency_ms": latency_ms,
             "degraded_roles": degraded_roles,
             "veto_blocked": veto_blocked,
+            "gate_attribution": chief_decision.get("gate_attribution"),
         }
 
     def _synthesize_demo_session(

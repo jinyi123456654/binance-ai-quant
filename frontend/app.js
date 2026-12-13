@@ -833,7 +833,7 @@ function renderSessionDetail(s) {
       </div>
       <div class="agent-grid">
         <div class="agent-card">
-          <div class="agent-role">1. 视觉技术与点位分析师 <span class="agent-model-tag">${esc(models.technical_vision || "")}</span></div>
+          <div class="agent-role">1. 视觉技术与点位分析师 <span class="agent-model-tag">${esc(models.technical_vision || "")}</span>${techFocus.degraded || techFocus.parse_error ? ' <span class="bear">⚠ 解析失败已降级（非真实报告）</span>' : ""}</div>
           <div class="agent-body">
             <strong>方向偏向：</strong>${esc(techFocus.bias || "--")} (评分 ${techFocus.tech_score ?? "--"})<br/>
             <strong>K线视觉形态：</strong>${esc(techFocus.chart_pattern || "--")}<br/>
@@ -859,7 +859,7 @@ function renderSessionDetail(s) {
           </div>
         </div>
         <div class="agent-card">
-          <div class="agent-role">4. 风险挑刺员（魔鬼代言人） <span class="agent-model-tag">${esc(models.risk_challenger || "")}</span></div>
+          <div class="agent-role">4. 风险挑刺员（魔鬼代言人） <span class="agent-model-tag">${esc(models.risk_challenger || "")}</span>${chal.degraded || chal.parse_error ? ' <span class="bear">⚠ 解析失败默认EXTREME（非真实评级）</span>' : ""}</div>
           <div class="agent-body">
             <strong>风险评级：</strong><span class="bear">${esc(chal.overall_risk_level || "--")}</span><br/>
             <strong>核心隐患：</strong>${(chal.top_threats || []).map((t) => `• ${esc(t)}`).join("<br/>") || "--"}<br/>

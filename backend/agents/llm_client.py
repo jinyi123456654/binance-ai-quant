@@ -118,9 +118,14 @@ class LLMCallError(RuntimeError):
 
 def extract_json_object(text: str) -> dict[str, Any]:
     """Robustly parse a JSON object from LLM output, handling markdown fences and leading text."""
-    cleaned = text.strip()
+    cleaned = (text or "").strip()
     if not cleaned:
-        return {}
+        # Empty content is a parse failure, NOT a valid empty report: schema
+        # defaults (tech NEUTRAL/50 blank, challenger EXTREME blank) must
+        # never silently masquerade as a real verdict. Reasoning models
+        # return empty content when max_tokens is consumed by reasoning.
+        logger.error("LLM EMPTY OUTPUT: content blank (likely reasoning ate max_tokens / finish_reason=length)")
+        return {"raw_text": "", "parse_error": True, "empty_output": True}
 
     # Strip ```json ... ``` fences
     fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, flags=re.DOTALL)
@@ -152,10 +157,13 @@ def extract_json_object(text: str) -> dict[str, Any]:
 # models can emit thousands of tokens for a small JSON report. Caps are
 # generous vs schema size; chief (reasoning) gets the largest budget.
 ROLE_MAX_OUTPUT_TOKENS = {
-    "technical_vision": 1200,
-    "derivatives_flow": 900,
-    "news_macro": 900,
-    "risk_challenger": 1200,
+    # Tech/challenger raised 1200->2000: reasoning models (deepseek-flash)
+    # consumed the whole cap in reasoning_content and returned empty content,
+    # which schema defaults turned into blank NEUTRAL/50 + blank EXTREME.
+    "technical_vision": 2000,
+    "derivatives_flow": 1200,
+    "news_macro": 1200,
+    "risk_challenger": 2000,
     "chief_trader": 2500,
 }
 ROLE_TIMEOUT_SECONDS = {
@@ -369,7 +377,7 @@ class UnifiedLLMClient:
             if self.has_key_for(llm_cfg, "deepseek"):
                 candidate_targets.append(("deepseek", "deepseek-flash"))
 
-        async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str) -> tuple[str, dict[str, int], bool]:
+        async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str, max_tokens: int | None = None) -> tuple[str, dict[str, int], bool]:
             # Vision fallback honesty (P1): if the image is dropped (text-only
             # DeepSeek failover, or vision disabled while caller supplied one),
             # strip EVERY chart-attached claim from system+user prompts and use
@@ -391,7 +399,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
-                    max_output_tokens=eff_max_tokens,
+                    max_output_tokens=max_tokens or eff_max_tokens,
                 )
             elif cur_provider == "deepseek":
                 raw_text, usage = await self._call_openai_compat(
@@ -402,7 +410,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=None,
-                    max_output_tokens=eff_max_tokens,
+                    max_output_tokens=max_tokens or eff_max_tokens,
                 )
             elif cur_provider == "openrouter":
                 raw_text, usage = await self._call_openai_compat(
@@ -413,7 +421,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
-                    max_output_tokens=eff_max_tokens,
+                    max_output_tokens=max_tokens or eff_max_tokens,
                     extra_headers={
                         "HTTP-Referer": "https://github.com/binance-ai-quant",
                         "X-Title": "Binance AI Quant Multi-Agent",
@@ -454,7 +462,7 @@ class UnifiedLLMClient:
                                 )
                                 try:
                                     raw_retry, usage_retry, retry_vision_degraded = await asyncio.wait_for(
-                                        _invoke_once(cur_provider, cur_model, retry_prompt), timeout=eff_timeout
+                                        _invoke_once(cur_provider, cur_model, retry_prompt, max_tokens=min(eff_max_tokens * 2, 4000)), timeout=eff_timeout
                                     )
                                     vision_degraded = vision_degraded or retry_vision_degraded
                                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -474,6 +482,10 @@ class UnifiedLLMClient:
                                 fallback_obj["validation_error"] = val_err_msg
                                 if "summary" in fallback_obj:
                                     fallback_obj["summary"] = f"模型输出解析失败，已安全降级为无报告 ({val_err_msg[:80]})"
+                                if "top_threats" in fallback_obj and not fallback_obj["top_threats"]:
+                                    fallback_obj["top_threats"] = [f"挑刺员输出解析失败，fail-closed 默认 EXTREME（非真实评级）: {val_err_msg[:80]}"]
+                                if "recommended_caution" in fallback_obj and not fallback_obj["recommended_caution"]:
+                                    fallback_obj["recommended_caution"] = "解析失败降级：本轮禁止开仓，请查日志 LLM EMPTY/TRUNCATED/DEGRADED"
                                 if "reasoning" in fallback_obj:
                                     fallback_obj["reasoning"] = f"模型输出解析失败，fail-closed 强制观望 HOLD ({val_err_msg[:80]})"
                                 if "market_pulse" in fallback_obj:  # guardian: no decisions = no action
@@ -638,8 +650,19 @@ class UnifiedLLMClient:
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
         body = resp.json()
-        msg = body["choices"][0]["message"]
+        choice = body["choices"][0]
+        msg = choice["message"]
         text = msg.get("content") or ""
+        finish_reason = choice.get("finish_reason")
+        if not text.strip() or finish_reason == "length":
+            logger.error(
+                "LLM TRUNCATED/EMPTY model=%s finish_reason=%s content_len=%d reasoning_len=%d max_tokens=%d",
+                model,
+                finish_reason,
+                len(text),
+                len(msg.get("reasoning_content") or ""),
+                max_output_tokens,
+            )
         u = body.get("usage", {})
         usage = {
             "prompt_tokens": int(u.get("prompt_tokens", 0)),
