@@ -14,7 +14,9 @@ from backend.config import SYSTEM_PROFILES, config_manager
 
 
 def main() -> int:
-    profile_id = sys.argv[1] if len(sys.argv) > 1 else "pro_steady_10x"
+    # No-arg default: conservative equal-risk (risk_based) profile, never the
+    # fixed-margin 10x profile. Higher-leverage profiles require explicit naming.
+    profile_id = sys.argv[1] if len(sys.argv) > 1 else "pro_high_rr_riskbased"
     if profile_id not in SYSTEM_PROFILES:
         print(f"未知方案: {profile_id}，可选: {', '.join(SYSTEM_PROFILES.keys())}")
         return 1

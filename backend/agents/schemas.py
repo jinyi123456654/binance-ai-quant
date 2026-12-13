@@ -85,7 +85,9 @@ class DerivativesReportSchema(BaseModel):
 
 
 class NewsReportSchema(BaseModel):
-    macro_regime: Literal["NORMAL", "CAUTION", "HIGH_RISK", "RISK_ON", "NEUTRAL", "RISK_OFF", "HIGH_UNCERTAINTY"] = "NORMAL"
+    # Fail-closed (P0-3): a missing/unparseable news verdict is HIGH_RISK (entry veto),
+    # never NORMAL. Only an explicit, valid model output may clear the veto.
+    macro_regime: Literal["NORMAL", "CAUTION", "HIGH_RISK", "RISK_ON", "NEUTRAL", "RISK_OFF", "HIGH_UNCERTAINTY"] = "HIGH_RISK"
     sentiment_score: int = 0
     coin_catalysts: dict[str, Any] = Field(default_factory=dict)
     event_risk_warning: str = ""
@@ -94,9 +96,9 @@ class NewsReportSchema(BaseModel):
     @field_validator("macro_regime", mode="before")
     @classmethod
     def _norm_mr(cls, v: Any) -> str:
-        s = str(v or "NORMAL").upper().strip()
+        s = str(v or "HIGH_RISK").upper().strip()
         allowed = ("NORMAL", "CAUTION", "HIGH_RISK", "RISK_ON", "NEUTRAL", "RISK_OFF", "HIGH_UNCERTAINTY")
-        return s if s in allowed else "CAUTION"
+        return s if s in allowed else "HIGH_RISK"
 
     @field_validator("sentiment_score", mode="before")
     @classmethod
@@ -105,7 +107,9 @@ class NewsReportSchema(BaseModel):
 
 
 class ChallengerReportSchema(BaseModel):
-    overall_risk_level: Literal["LOW", "MEDIUM", "HIGH", "EXTREME"] = "HIGH"
+    # Fail-closed (P0-3): a missing/unparseable challenger verdict is EXTREME
+    # (code-level entry veto in RiskEngine), never merely HIGH.
+    overall_risk_level: Literal["LOW", "MEDIUM", "HIGH", "EXTREME"] = "EXTREME"
     top_threats: list[str] = Field(default_factory=list)
     per_symbol_objections: dict[str, Any] = Field(default_factory=dict)
     recommended_caution: str = ""
@@ -113,8 +117,8 @@ class ChallengerReportSchema(BaseModel):
     @field_validator("overall_risk_level", mode="before")
     @classmethod
     def _norm_rl(cls, v: Any) -> str:
-        s = str(v or "HIGH").upper().strip()
-        return s if s in ("LOW", "MEDIUM", "HIGH", "EXTREME") else "HIGH"
+        s = str(v or "EXTREME").upper().strip()
+        return s if s in ("LOW", "MEDIUM", "HIGH", "EXTREME") else "EXTREME"
 
 
 class ChiefDecisionSchema(BaseModel):
@@ -152,3 +156,89 @@ class ChiefDecisionSchema(BaseModel):
     @classmethod
     def _norm_conf(cls, v: Any) -> int:
         return _coerce_int(v, 0, 0, 100)
+
+
+class GuardianDecisionSchema(BaseModel):
+    """One Position Guardian decision. Garbage action -> HOLD (never CLOSE_NOW/reverse)."""
+
+    symbol: str = ""
+    action: Literal["HOLD", "CLOSE_NOW", "TIGHTEN_SL", "FLIP_REVERSE"] = "HOLD"
+    confidence: int = 0
+    new_stop_loss: float | None = None
+    reverse_stop_loss: float | None = None
+    reverse_tp1: float | None = None
+    reverse_tp2: float | None = None
+    reason: str = ""
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _norm_sym(cls, v: Any) -> str:
+        return str(v or "").upper().strip()
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _norm_guard_action(cls, v: Any) -> str:
+        s = str(v or "HOLD").upper().strip()
+        return s if s in ("HOLD", "CLOSE_NOW", "TIGHTEN_SL", "FLIP_REVERSE") else "HOLD"
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_guard_conf(cls, v: Any) -> int:
+        return _coerce_int(v, 0, 0, 100)
+
+    @field_validator("new_stop_loss", "reverse_stop_loss", "reverse_tp1", "reverse_tp2", mode="before")
+    @classmethod
+    def _norm_guard_px(cls, v: Any) -> float | None:
+        if v is None or v == "":
+            return None
+        val = _coerce_float(v, 0.0)
+        return val if val > 0 else None
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _norm_reason(cls, v: Any) -> str:
+        return str(v or "")[:200]
+
+
+class GuardianReportSchema(BaseModel):
+    """Position Guardian output. Parse failure -> empty decisions (no action taken)."""
+
+    market_pulse: str = ""
+    decisions: list[GuardianDecisionSchema] = Field(default_factory=list)
+
+    @field_validator("market_pulse", mode="before")
+    @classmethod
+    def _norm_pulse(cls, v: Any) -> str:
+        return str(v or "")[:300]
+
+    @field_validator("decisions", mode="before")
+    @classmethod
+    def _norm_decisions(cls, v: Any) -> list[Any]:
+        # Non-list garbage must not become actions; non-dict entries are dropped
+        # here and re-filled as HOLD per open position by PositionGuardian.
+        if not isinstance(v, list):
+            return []
+        return [d for d in v if isinstance(d, dict)]
+
+
+class ReviewCoachSchema(BaseModel):
+    """Post-trade review output. Defaults are EMPTY: garbage must not inject a rule
+    into the Chief Trader's lesson memory (no fabricated actionable_rule)."""
+
+    root_cause: str = ""
+    what_worked: str = ""
+    mistake_or_risk: str = ""
+    actionable_rule: str = ""
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("root_cause", "what_worked", "mistake_or_risk", "actionable_rule", mode="before")
+    @classmethod
+    def _norm_text(cls, v: Any) -> str:
+        return str(v or "").strip()[:300]
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _norm_tags(cls, v: Any) -> list[str]:
+        if not isinstance(v, list):
+            return []
+        return [str(t).strip()[:40] for t in v if str(t).strip()][:5]

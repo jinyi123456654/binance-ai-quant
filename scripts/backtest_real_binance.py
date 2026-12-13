@@ -285,7 +285,7 @@ def backtest_symbol(
                 sub15 = df_15m.iloc[max(0, t - 239) : t + 1]
                 sub1h = df_1h.iloc[max(0, h_end - 240) : h_end]
                 sub4h = df_4h.iloc[max(0, f_end - 120) : f_end]
-                sigs = detect_indicator_signals(symbol, sub15, sub1h, df_4h=sub4h, require_real_taker=True)
+                sigs = detect_indicator_signals(symbol, sub15, sub1h, df_4h=sub4h, require_real_taker=True, enforce_freshness=False)  # historical replay: freshness gate is live-only
                 top = summarize_symbol_confluence(sigs)
                 if top is not None:
                     pending = top

@@ -9,7 +9,10 @@ Features:
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -29,6 +32,14 @@ class BinanceFuturesBroker:
     def __init__(self, database: Database) -> None:
         self.db = database
         self._last_orphan_sweep_ts: float = 0.0
+        # Symbols with an order intent whose exchange state is unknown; new
+        # entries for these symbols are refused until recovery resolves them.
+        self._unresolved_symbols: set[str] = set()
+
+    def block_symbols(self, symbols: Any) -> None:
+        for sym in symbols or []:
+            if sym:
+                self._unresolved_symbols.add(str(sym).upper())
 
     def _create_exchange(self, settings: AppSettings, mode: str) -> ccxt.binanceusdm:
         if mode == "testnet":
@@ -65,6 +76,206 @@ class BinanceFuturesBroker:
     def _to_ccxt_symbol(self, binance_sym: str) -> str:
         base = binance_sym.replace("USDT", "")
         return f"{base}/USDT:USDT"
+
+    @staticmethod
+    def _derived_client_id(purpose: str, symbol: str, ref: Any) -> str:
+        """Deterministic Binance-valid clientOrderId (<=36 chars) for SL/TP/close
+        orders, derived from symbol + purpose + entry intent / position ref so a
+        retry reuses the exact same id instead of stacking duplicate orders."""
+        sym_clean = re.sub(r"[^A-Za-z0-9]", "", str(symbol).upper())[:10]
+        digest = hashlib.sha1(f"{purpose}:{symbol}:{ref}".encode()).hexdigest()[:12]
+        return f"baq_{purpose}_{sym_clean}_{digest}"[:36]
+
+    @staticmethod
+    def _sl_breached(side: str, sl_px: float, ref_price: float) -> bool:
+        """True when current price has already crossed the original stop-loss."""
+        if ref_price <= 0 or sl_px <= 0:
+            return False
+        return ref_price <= sl_px if side == "LONG" else ref_price >= sl_px
+
+    async def _alert_critical(self, settings: AppSettings | None, title: str, lines: list[str]) -> None:
+        """High-priority alert via the existing notifier + durable DB record.
+        Alerting failures are logged, never allowed to mask the real error."""
+        message = "；".join(lines)
+        logger.error("CRITICAL %s: %s", title, message)
+        try:
+            await self.db.log_event("CRITICAL", "EXECUTION", f"{title}: {message}")
+        except Exception as exc:
+            logger.error("Failed to persist critical event %s: %s", title, exc)
+        if settings is None:
+            return
+        try:
+            from backend.notify.notifier import notifier
+
+            await notifier.send_alert(settings.notify, title, lines, color="red")
+        except Exception as exc:
+            logger.error("Critical alert dispatch failed for %s: %s", title, exc)
+
+    async def _fetch_order_by_client_id(
+        self,
+        exchange: ccxt.binanceusdm,
+        ccxt_sym: str,
+        client_order_id: str,
+        conditional: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Query exchange by clientOrderId after a submit exception/timeout.
+
+        Returns (order, definitive_not_found). (None, False) means the state is
+        UNKNOWN (network/API error) and must be treated fail-closed, never as
+        'order does not exist'."""
+        if not hasattr(exchange, "fetch_order"):
+            return None, False
+        params: dict[str, Any] = {"origClientOrderId": client_order_id}
+        if conditional:
+            params["trigger"] = True
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                order = await exchange.fetch_order("", ccxt_sym, params=params)
+                if isinstance(order, dict) and (order.get("id") or order.get("status")):
+                    return order, False
+                return None, False
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                if "-2013" in msg or "order does not exist" in msg or "unknown order" in msg:
+                    return None, True
+                if attempt < 2:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+        logger.warning("fetch_order by clientOrderId %s unknown state: %s", client_order_id, last_exc)
+        return None, False
+
+    async def _place_sl_order(
+        self,
+        exchange: ccxt.binanceusdm,
+        ccxt_sym: str,
+        side: str,
+        qty: float,
+        sl_px: float,
+        ref: Any,
+        attempts: int = 3,
+    ) -> dict[str, Any]:
+        """Place STOP_MARKET at exactly sl_px (never widened), retrying the SAME
+        price with the SAME deterministic clientOrderId. If a retry hits a
+        duplicate-id error because the first attempt actually landed, confirm
+        via clientOrderId query instead of stacking a second SL."""
+        close_side = "sell" if side == "LONG" else "buy"
+        binance_sym = ccxt_sym.split("/")[0] + "USDT"
+        client_id = self._derived_client_id("sl", binance_sym, ref)
+        last_err: Exception | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                return await exchange.create_order(
+                    ccxt_sym,
+                    "STOP_MARKET",
+                    close_side,
+                    qty,
+                    None,
+                    params={
+                        "stopPrice": sl_px,
+                        "closePosition": True,
+                        "workingType": "MARK_PRICE",
+                        "newClientOrderId": client_id,
+                    },
+                )
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "STOP_MARKET attempt %d failed for %s @ %s (same price retry): %s",
+                    attempt + 1,
+                    ccxt_sym,
+                    sl_px,
+                    exc,
+                )
+                existing, _ = await self._fetch_order_by_client_id(
+                    exchange, ccxt_sym, client_id, conditional=True
+                )
+                if existing is not None and str(existing.get("status", "")).lower() == "open":
+                    return existing
+        raise last_err or RuntimeError("无法在币安挂上硬止损单")
+
+    async def _emergency_close_position(
+        self,
+        exchange: ccxt.binanceusdm,
+        ccxt_sym: str,
+        side: str,
+        qty: float,
+        ref: Any,
+    ) -> bool:
+        """Market-close a naked/breached position. Cancels regular (entry) orders
+        first but leaves conditional SL/TP in place until the close is confirmed,
+        so a failed close never strips the last protection. Returns True only
+        when the close is confirmed; False means the position may still be open."""
+        close_side = "sell" if side == "LONG" else "buy"
+        binance_sym = ccxt_sym.split("/")[0] + "USDT"
+        client_id = self._derived_client_id("emc", binance_sym, ref)
+        try:
+            await exchange.cancel_all_orders(ccxt_sym)
+        except Exception as exc:
+            logger.debug("cancel_all_orders(regular) before emergency close %s: %s", ccxt_sym, exc)
+        closed = False
+        try:
+            await exchange.create_order(
+                ccxt_sym,
+                "market",
+                close_side,
+                qty,
+                params={"reduceOnly": True, "newClientOrderId": client_id},
+            )
+            closed = True
+        except Exception as exc:
+            logger.error("Emergency close order failed for %s: %s", ccxt_sym, exc)
+            existing, _ = await self._fetch_order_by_client_id(exchange, ccxt_sym, client_id)
+            if existing is not None and (
+                float(existing.get("filled") or 0.0) > 0
+                or str(existing.get("status", "")).lower() == "closed"
+            ):
+                closed = True
+        if closed and hasattr(exchange, "fetch_positions"):
+            try:
+                remaining = await exchange.fetch_positions([ccxt_sym])
+                if any(abs(float(p.get("contracts") or 0.0)) > 0 for p in remaining or []):
+                    logger.error("Emergency close for %s unconfirmed: position still open", ccxt_sym)
+                    closed = False
+            except Exception as exc:
+                logger.error("Emergency close verification failed for %s: %s", ccxt_sym, exc)
+                closed = False
+        if closed:
+            await self._cancel_all_symbol_orders(exchange, ccxt_sym)
+        return closed
+
+    async def _fetch_live_positions(
+        self, exchange: ccxt.binanceusdm
+    ) -> dict[str, dict[str, Any]] | None:
+        """Live position map, or None on fetch failure. Callers MUST skip all
+        reconciliation actions on None (an exception is never an empty book)."""
+        try:
+            ex_positions = await exchange.fetch_positions()
+        except Exception as exc:
+            logger.error("fetch_positions failed, skipping reconciliation: %s", exc)
+            return None
+        live_map: dict[str, dict[str, Any]] = {}
+        for ep in ex_positions or []:
+            if abs(float(ep.get("contracts") or 0.0)) > 0:
+                raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
+                if raw_sym:
+                    live_map[raw_sym] = ep
+        return live_map
+
+    async def _fetch_live_positions_confirmed(
+        self, exchange: ccxt.binanceusdm, db_open_count: int
+    ) -> dict[str, dict[str, Any]] | None:
+        """_fetch_live_positions plus a sanity confirmation: if DB has open
+        positions but the exchange returns empty, fetch a second time before
+        anyone cancels orders or marks positions closed."""
+        live_map = await self._fetch_live_positions(exchange)
+        if live_map is not None and not live_map and db_open_count > 0:
+            logger.warning(
+                "Exchange returned empty positions while DB has %d open; confirming with second fetch",
+                db_open_count,
+            )
+            live_map = await self._fetch_live_positions(exchange)
+        return live_map
 
     async def test_connection(self, settings: AppSettings, mode: str) -> dict[str, Any]:
         """Verify API key, IP whitelist, futures permission, position mode, and USDT balance."""
@@ -183,6 +394,12 @@ class BinanceFuturesBroker:
                     exchange, mode, sized_order["symbol"], reason="AI 大总管主动平仓", settings=settings
                 )
 
+            if str(sized_order["symbol"]).upper() in self._unresolved_symbols:
+                raise RuntimeError(
+                    f"{sized_order['symbol']} 存在状态未决的下单意图（交易所状态未知），"
+                    "拒绝新开仓直至启动恢复/对账确认其最终状态"
+                )
+
             side = sized_order["side"]
             ccxt_side = "buy" if side == "LONG" else "sell"
             lev = int(max(1, round(sized_order["leverage"])))
@@ -194,25 +411,18 @@ class BinanceFuturesBroker:
                 msg_low = str(margin_exc).lower()
                 if "-4046" not in msg_low and "no need to change margin type" not in msg_low:
                     raise RuntimeError(f"{sized_order['symbol']} 切换逐仓模式失败，拒绝在未知保证金模式下开单: {margin_exc}") from margin_exc
-            actual_lev = lev
+            # Leverage fail-closed: never place an order at an unknown leverage
+            # (no silent fallback to a different leverage than risk sizing used).
             try:
                 await exchange.set_leverage(lev, ccxt_sym)
-            except Exception as exc:
-                logger.warning("set_leverage(%s) warning for %s: %s", lev, ccxt_sym, exc)
-                for fallback_lev in (15, 10, 5):
-                    if fallback_lev < lev:
-                        try:
-                            await exchange.set_leverage(fallback_lev, ccxt_sym)
-                            actual_lev = fallback_lev
-                            break
-                        except Exception:
-                            continue
+            except Exception as lev_exc:
+                msg_low = str(lev_exc).lower()
+                if "no need" not in msg_low and "not modified" not in msg_low:
+                    raise RuntimeError(
+                        f"{sized_order['symbol']} 设置杠杆 {lev}x 失败，拒绝在未知杠杆下开单: {lev_exc}"
+                    ) from lev_exc
 
-            raw_qty = sized_order["quantity"]
-            if actual_lev < lev and sized_order.get("sizing_mode") == "fixed_margin":
-                raw_qty = raw_qty * (actual_lev / lev)
-            lev = actual_lev
-            qty = float(exchange.amount_to_precision(ccxt_sym, raw_qty))
+            qty = float(exchange.amount_to_precision(ccxt_sym, sized_order["quantity"]))
             if qty <= 0:
                 raise RuntimeError(f"计算后的下单数量 {qty} 小于币安最小下单精度（请检查账户余额是否过小）")
 
@@ -238,7 +448,7 @@ class BinanceFuturesBroker:
             dec_tag = str(decision_id) if decision_id is not None else str(int(time.time() // 60))
             sym_clean = "".join(ch for ch in sized_order["symbol"] if ch.isalnum())[:12]
             client_order_id = f"baq_{mode[0]}_{sym_clean}_{side[0]}_{dec_tag}"[:36]
-            await self.db.create_order_intent(
+            inserted = await self.db.create_order_intent(
                 client_order_id=client_order_id,
                 mode=mode,
                 symbol=sized_order["symbol"],
@@ -251,13 +461,35 @@ class BinanceFuturesBroker:
                     "tp1_price": tp1_px,
                     "tp2_price": tp2_px,
                     "leverage": lev,
+                    "strategy": sized_order.get("strategy"),
+                    "regime": sized_order.get("regime"),
+                    "notional_usdt": sized_order.get("notional_usdt"),
+                    "margin_usdt": sized_order.get("margin_usdt"),
+                    "risk_usdt": sized_order.get("risk_usdt"),
+                    "rr_ratio": sized_order.get("rr_ratio"),
+                    "decision_id": decision_id,
                 },
             )
+            if not inserted:
+                # Same deterministic intent already exists: a previous attempt may
+                # have reached the exchange. Never resubmit blindly (duplicate
+                # position risk); recovery reconciliation owns its resolution.
+                existing = await self.db.get_order_intent(client_order_id)
+                status = (existing or {}).get("status", "UNKNOWN")
+                if status not in ("FAILED",):
+                    self._unresolved_symbols.add(str(sized_order["symbol"]).upper())
+                raise RuntimeError(
+                    f"下单意图 {client_order_id} 已存在（状态 {status}），拒绝重复提交；"
+                    "请等待启动恢复/对账确认交易所最终状态"
+                )
 
-            # Check whether to execute immediately (MARKET) or rest a LIMIT entry
+            # Submit entry. On ANY exception/timeout the order may still have
+            # reached Binance, so reconcile by clientOrderId before deciding:
+            # filled -> proceed to SL + DB record; definitively absent -> FAILED;
+            # unknown -> UNKNOWN_SUBMIT + block symbol (never mark FAILED blindly).
+            limit_px = float(exchange.price_to_precision(ccxt_sym, sized_order["entry_price"]))
             try:
                 if sized_order["order_type"] == "LIMIT":
-                    limit_px = float(exchange.price_to_precision(ccxt_sym, sized_order["entry_price"]))
                     main_order = await exchange.create_order(
                         ccxt_sym,
                         "limit",
@@ -266,47 +498,6 @@ class BinanceFuturesBroker:
                         limit_px,
                         params={"newClientOrderId": client_order_id},
                     )
-                    order_status = str(main_order.get("status", "")).lower()
-                    if order_status != "closed":
-                        now = datetime.now(timezone.utc)
-                        expires = now + timedelta(hours=settings.trading.limit_order_expiry_hours)
-                        ex_oid = str(main_order.get("id", ""))
-                        await self.db.update_order_intent(client_order_id, "PENDING_LIMIT", exchange_order_id=ex_oid)
-                        oid = await self.db.create_pending_order(
-                            {
-                                "mode": mode,
-                                "symbol": sized_order["symbol"],
-                                "side": side,
-                                "strategy": sized_order["strategy"],
-                                "regime": sized_order["regime"],
-                                "order_type": "LIMIT",
-                                "status": "PENDING",
-                                "limit_price": limit_px,
-                                "quantity": qty,
-                                "notional_usdt": sized_order["notional_usdt"],
-                                "margin_usdt": sized_order["margin_usdt"],
-                                "leverage": lev,
-                                "stop_loss": sl_px,
-                                "tp1_price": tp1_px,
-                                "tp2_price": tp2_px,
-                                "risk_usdt": sized_order["risk_usdt"],
-                                "rr_ratio": sized_order["rr_ratio"],
-                                "decision_id": decision_id,
-                                "exchange_order_id": ex_oid,
-                                "created_at": now.isoformat(),
-                                "expires_at": expires.isoformat(),
-                                "updated_at": now.isoformat(),
-                            }
-                        )
-                        return {
-                            "status": "pending_limit",
-                            "order_id": oid,
-                            "exchange_order_id": ex_oid,
-                            "client_order_id": client_order_id,
-                            "summary": f"[{mode.upper()}] 已在币安挂 {sized_order['symbol']} {side} 限价单 @ {limit_px:g}（成交后自动补挂硬止损 SL={sl_px:g}）",
-                        }
-                    fill_px = float(main_order.get("average") or main_order.get("price") or limit_px)
-                    filled_qty = float(main_order.get("filled") or 0.0) or qty
                 else:
                     main_order = await exchange.create_order(
                         ccxt_sym,
@@ -315,33 +506,188 @@ class BinanceFuturesBroker:
                         qty,
                         params={"newClientOrderId": client_order_id},
                     )
-                    fill_px = float(main_order.get("average") or main_order.get("price") or sized_order["entry_price"])
-                    filled_qty = float(main_order.get("filled") or 0.0) or qty
-                qty = filled_qty
-                await self.db.update_order_intent(
-                    client_order_id, "FILLED_ATTACHING_SL", exchange_order_id=str(main_order.get("id", ""))
-                )
             except Exception as ord_exc:
-                await self.db.update_order_intent(client_order_id, "FAILED", error_msg=str(ord_exc)[:300])
-                raise
+                recovered, not_found = await self._fetch_order_by_client_id(
+                    exchange, ccxt_sym, client_order_id
+                )
+                if recovered is None and not_found:
+                    await self.db.update_order_intent(client_order_id, "FAILED", error_msg=str(ord_exc)[:300])
+                    raise
+                if recovered is None:
+                    await self.db.update_order_intent(
+                        client_order_id, "UNKNOWN_SUBMIT", error_msg=str(ord_exc)[:300]
+                    )
+                    self._unresolved_symbols.add(str(sized_order["symbol"]).upper())
+                    await self._alert_critical(
+                        settings,
+                        f"下单状态未知 | {sized_order['symbol']}",
+                        [
+                            f"[{mode.upper()}] {sized_order['symbol']} {side} 下单异常且按 clientOrderId "
+                            f"{client_order_id} 查询交易所状态未知，已标记 UNKNOWN_SUBMIT 并禁止该币种新开仓，"
+                            f"请立即人工核查币安持仓/挂单。原始错误: {ord_exc}",
+                        ],
+                    )
+                    raise RuntimeError(
+                        f"{sized_order['symbol']} 下单异常且交易所状态未知（意图 {client_order_id}），"
+                        "已禁止该币种新开仓，请人工核查"
+                    ) from ord_exc
+                logger.warning(
+                    "Entry submit raised (%s) but order %s exists on exchange; reconciling instead of failing",
+                    ord_exc,
+                    client_order_id,
+                )
+                main_order = recovered
+
+            order_status = str(main_order.get("status", "")).lower()
+            filled_now = float(main_order.get("filled") or 0.0)
+            if order_status in ("canceled", "cancelled", "expired", "rejected") and filled_now <= 0:
+                await self.db.update_order_intent(
+                    client_order_id,
+                    "FAILED",
+                    exchange_order_id=str(main_order.get("id", "")),
+                    error_msg=f"exchange order {order_status}",
+                )
+                raise RuntimeError(f"{sized_order['symbol']} 交易所订单状态为 {order_status}，未成交")
+            if sized_order["order_type"] == "LIMIT" and order_status != "closed" and filled_now <= 0:
+                now = datetime.now(timezone.utc)
+                expires = now + timedelta(hours=settings.trading.limit_order_expiry_hours)
+                ex_oid = str(main_order.get("id", ""))
+                await self.db.update_order_intent(client_order_id, "PENDING_LIMIT", exchange_order_id=ex_oid)
+                oid = await self.db.create_pending_order(
+                    {
+                        "mode": mode,
+                        "symbol": sized_order["symbol"],
+                        "side": side,
+                        "strategy": sized_order["strategy"],
+                        "regime": sized_order["regime"],
+                        "order_type": "LIMIT",
+                        "status": "PENDING",
+                        "limit_price": limit_px,
+                        "quantity": qty,
+                        "notional_usdt": sized_order["notional_usdt"],
+                        "margin_usdt": sized_order["margin_usdt"],
+                        "leverage": lev,
+                        "stop_loss": sl_px,
+                        "tp1_price": tp1_px,
+                        "tp2_price": tp2_px,
+                        "risk_usdt": sized_order["risk_usdt"],
+                        "rr_ratio": sized_order["rr_ratio"],
+                        "decision_id": decision_id,
+                        "exchange_order_id": ex_oid,
+                        "created_at": now.isoformat(),
+                        "expires_at": expires.isoformat(),
+                        "updated_at": now.isoformat(),
+                    }
+                )
+                return {
+                    "status": "pending_limit",
+                    "order_id": oid,
+                    "exchange_order_id": ex_oid,
+                    "client_order_id": client_order_id,
+                    "summary": f"[{mode.upper()}] 已在币安挂 {sized_order['symbol']} {side} 限价单 @ {limit_px:g}（成交后自动补挂硬止损 SL={sl_px:g}）",
+                }
+            if order_status != "closed" and filled_now <= 0:
+                # e.g. MARKET order still open with zero fill: state not final.
+                await self.db.update_order_intent(
+                    client_order_id,
+                    "UNKNOWN_SUBMIT",
+                    exchange_order_id=str(main_order.get("id", "")),
+                    error_msg=f"order status {order_status} with zero fill",
+                )
+                self._unresolved_symbols.add(str(sized_order["symbol"]).upper())
+                raise RuntimeError(
+                    f"{sized_order['symbol']} 订单状态 {order_status} 且零成交，状态未决，已禁止该币种新开仓"
+                )
+            if order_status != "closed" and filled_now > 0:
+                # Partially filled: cancel the unfilled remainder, protect filled qty.
+                try:
+                    await exchange.cancel_order(str(main_order.get("id", "")), ccxt_sym)
+                except Exception as cancel_exc:
+                    logger.warning("Cancel unfilled remainder for %s: %s", ccxt_sym, cancel_exc)
+            fill_px = float(
+                main_order.get("average")
+                or main_order.get("price")
+                or (limit_px if sized_order["order_type"] == "LIMIT" else sized_order["entry_price"])
+            )
+            qty = filled_now if filled_now > 0 else qty
+            await self.db.update_order_intent(
+                client_order_id, "FILLED_ATTACHING_SL", exchange_order_id=str(main_order.get("id", ""))
+            )
 
             # Immediately place exchange-side hard SL + TP1/TP2 conditional orders;
             # ZERO-TOLERANCE NAKED GUARD: if hard SL cannot be attached after retries, immediately close position!
             try:
                 sl_id, tp_id, sl_px = await self._attach_sl_tp_orders(
-                    exchange, settings, ccxt_sym, side, qty, sl_px, tp1_px, tp2_px, ref_price=fill_px
+                    exchange,
+                    settings,
+                    ccxt_sym,
+                    side,
+                    qty,
+                    sl_px,
+                    tp1_px,
+                    tp2_px,
+                    ref_price=fill_px,
+                    ref_id=client_order_id,
                 )
             except Exception as sl_exc:
                 logger.error("CRITICAL: Hard SL attach failed on %s (%s); closing naked position immediately!", ccxt_sym, sl_exc)
+                closed = await self._emergency_close_position(
+                    exchange, ccxt_sym, side, qty, ref=client_order_id
+                )
+                if closed:
+                    await self.db.update_order_intent(client_order_id, "SL_FAILED_EMERGENCY_CLOSED", error_msg=str(sl_exc)[:300])
+                    raise RuntimeError(f"币安端硬止损挂单失败，为防裸奔已自动紧急市价平仓撤离: {sl_exc}") from sl_exc
+                # Emergency close ALSO failed: position is still naked on the
+                # exchange. Record it in DB so watchdog keeps tracking it, alert
+                # at high priority, and report honestly (no fake success).
+                await self.db.update_order_intent(
+                    client_order_id, "SL_FAILED_EMERGENCY_CLOSE_FAILED", error_msg=str(sl_exc)[:300]
+                )
                 try:
-                    close_side = "sell" if side == "LONG" else "buy"
-                    await self._cancel_all_symbol_orders(exchange, ccxt_sym)
-                    await exchange.create_order(ccxt_sym, "market", close_side, qty, params={"reduceOnly": True})
-                    await self._cancel_all_symbol_orders(exchange, ccxt_sym)
-                except Exception as close_exc:
-                    logger.error("Emergency close after SL attach failure also errored: %s", close_exc)
-                await self.db.update_order_intent(client_order_id, "SL_FAILED_EMERGENCY_CLOSED", error_msg=str(sl_exc)[:300])
-                raise RuntimeError(f"币安端硬止损挂单失败，为防 20x 裸奔已自动紧急市价平仓撤离: {sl_exc}") from sl_exc
+                    await self.db.create_position(
+                        {
+                            "mode": mode,
+                            "symbol": sized_order["symbol"],
+                            "side": side,
+                            "strategy": sized_order["strategy"],
+                            "regime": sized_order["regime"],
+                            "status": "OPEN",
+                            "entry_price": fill_px,
+                            "mark_price": fill_px,
+                            "peak_price": fill_px,
+                            "quantity": qty,
+                            "remaining_qty": qty,
+                            "notional_usdt": round(qty * fill_px, 2),
+                            "margin_usdt": round(qty * fill_px / lev, 2),
+                            "leverage": lev,
+                            "stop_loss": sl_px,
+                            "initial_stop_loss": sl_px,
+                            "tp1_price": tp1_px,
+                            "tp2_price": tp2_px,
+                            "risk_usdt": sized_order["risk_usdt"],
+                            "rr_ratio": sized_order["rr_ratio"],
+                            "decision_id": decision_id,
+                            "exchange_order_id": str(main_order.get("id", "")),
+                            "exchange_sl_id": "",
+                            "exchange_tp_id": "",
+                            "opened_at": utc_now_iso(),
+                        }
+                    )
+                except Exception as db_exc:
+                    logger.error("Failed to record naked position for %s: %s", ccxt_sym, db_exc)
+                await self._alert_critical(
+                    settings,
+                    f"紧急平仓失败·裸仓 | {sized_order['symbol']}",
+                    [
+                        f"[{mode.upper()}] {sized_order['symbol']} {side} qty={qty:g} @ {fill_px:g} "
+                        f"硬止损挂单失败且紧急平仓也失败，仓位仍在币安裸奔（无止损保护），请立即人工平仓/补挂止损！"
+                        f"止损错误: {sl_exc}",
+                    ],
+                )
+                raise RuntimeError(
+                    f"币安端硬止损挂单失败且紧急平仓也失败，{sized_order['symbol']} 仓位仍在交易所裸奔，"
+                    f"已记录入库并告警，请立即人工处理: {sl_exc}"
+                ) from sl_exc
 
             await self.db.update_order_intent(client_order_id, "FILLED_PROTECTED")
             pos_id = await self.db.create_position(
@@ -424,7 +770,10 @@ class BinanceFuturesBroker:
                         seen_ids.add(oid)
                     merged.append(o)
             except Exception as exc:
-                logger.debug("fetch_open_orders(%s, %s) note: %s", ccxt_sym, params, exc)
+                # Fail-closed: a partial/empty view must never look like "no SL
+                # on exchange" to the watchdog. Callers skip/abort on raise.
+                logger.error("fetch_open_orders(%s, %s) failed, aborting order view: %s", ccxt_sym, params, exc)
+                raise
         return merged
 
     @staticmethod
@@ -446,13 +795,11 @@ class BinanceFuturesBroker:
     ) -> list[dict[str, Any]]:
         """Find and cancel all hanging conditional/reduceOnly orders on symbols that currently have ZERO open position."""
         if live_map is None:
-            ex_positions = await exchange.fetch_positions()
-            live_map = {}
-            for ep in ex_positions:
-                if abs(float(ep.get("contracts") or 0.0)) > 0:
-                    raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
-                    if raw_sym:
-                        live_map[raw_sym] = ep
+            # Propagate fetch failure: never sweep based on an assumed-empty book.
+            fetched = await self._fetch_live_positions(exchange)
+            if fetched is None:
+                raise RuntimeError("拉取币安持仓失败，拒绝基于未知持仓状态清理残留挂单")
+            live_map = fetched
 
         active_syms = set(live_map.keys())
         cleaned_syms: dict[str, int] = {}
@@ -529,20 +876,16 @@ class BinanceFuturesBroker:
         side: str,
         desired_sl: float,
         ref_price: float,
-        allow_emergency_widen: bool = False,
     ) -> float:
-        """Guarantee SL sits strictly on the safe side of ref_price; refuse silent >0.5% widening unless emergency."""
-        px = desired_sl
-        if ref_price > 0:
-            if side == "LONG" and px >= ref_price * 0.996:
-                if not allow_emergency_widen and (px - ref_price * 0.995) / max(ref_price, 1e-9) > 0.005:
-                    raise RuntimeError(f"止损价 {px:g} 已贴近/高于现价 {ref_price:g}，拒绝静默放宽止损")
-                px = ref_price * (0.985 if allow_emergency_widen else 0.995)
-            elif side == "SHORT" and px <= ref_price * 1.004:
-                if not allow_emergency_widen and (ref_price * 1.005 - px) / max(ref_price, 1e-9) > 0.005:
-                    raise RuntimeError(f"止损价 {px:g} 已贴近/低于现价 {ref_price:g}，拒绝静默放宽止损")
-                px = ref_price * (1.015 if allow_emergency_widen else 1.005)
-        return float(exchange.price_to_precision(ccxt_sym, px))
+        """Return the desired SL exactly as specified; NEVER silently widen it.
+
+        If price has already breached the stop, raise so the caller closes the
+        position instead of parking a wider stop beyond current price."""
+        if self._sl_breached(side, desired_sl, ref_price):
+            raise RuntimeError(
+                f"现价 {ref_price:g} 已越过原止损 {desired_sl:g}（{side}），拒绝放宽止损，应立即平仓"
+            )
+        return float(exchange.price_to_precision(ccxt_sym, desired_sl))
 
     async def _attach_sl_tp_orders(
         self,
@@ -555,37 +898,17 @@ class BinanceFuturesBroker:
         tp1_px: float,
         tp2_px: float,
         ref_price: float = 0.0,
+        ref_id: Any = "",
     ) -> tuple[str, str, float]:
         close_side = "sell" if side == "LONG" else "buy"
+        binance_sym = ccxt_sym.split("/")[0] + "USDT"
+        # Raises if fill/mark already breached the stop -> caller emergency-closes.
         actual_sl = self._safe_sl_price(exchange, ccxt_sym, side, sl_px, ref_price)
 
-        # Hard Stop-Loss (closePosition=True) with 2-attempt safe retry
-        sl_order = None
-        last_err: Exception | None = None
-        for attempt in range(2):
-            try:
-                sl_order = await exchange.create_order(
-                    ccxt_sym,
-                    "STOP_MARKET",
-                    close_side,
-                    qty,
-                    None,
-                    params={"stopPrice": actual_sl, "closePosition": True, "workingType": "MARK_PRICE"},
-                )
-                break
-            except Exception as exc:
-                last_err = exc
-                logger.warning("STOP_MARKET attempt %d failed for %s @ %s: %s", attempt + 1, ccxt_sym, actual_sl, exc)
-                try:
-                    tk = await exchange.fetch_ticker(ccxt_sym)
-                    live_ref = float(tk.get("last") or tk.get("mark") or ref_price or 0.0)
-                except Exception:
-                    live_ref = ref_price
-                if live_ref > 0:
-                    fallback_raw = live_ref * (0.982 if side == "LONG" else 1.018)
-                    actual_sl = float(exchange.price_to_precision(ccxt_sym, fallback_raw))
-        if sl_order is None:
-            raise last_err or RuntimeError("无法在币安挂上硬止损单")
+        # Hard Stop-Loss (closePosition=True): retry SAME price, never widen.
+        sl_order = await self._place_sl_order(
+            exchange, ccxt_sym, side, qty, actual_sl, ref=ref_id or binance_sym, attempts=3
+        )
 
         tp1_id = ""
         tp1_qty = float(exchange.amount_to_precision(ccxt_sym, qty * settings.risk.tp1_close_ratio))
@@ -597,7 +920,12 @@ class BinanceFuturesBroker:
                     close_side,
                     tp1_qty,
                     None,
-                    params={"stopPrice": tp1_px, "reduceOnly": True, "workingType": "MARK_PRICE"},
+                    params={
+                        "stopPrice": tp1_px,
+                        "reduceOnly": True,
+                        "workingType": "MARK_PRICE",
+                        "newClientOrderId": self._derived_client_id("tp1", binance_sym, ref_id or binance_sym),
+                    },
                 )
                 tp1_id = str(tp1_order.get("id", ""))
             except Exception as exc:
@@ -610,7 +938,12 @@ class BinanceFuturesBroker:
                 close_side,
                 qty,
                 None,
-                params={"stopPrice": tp2_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                params={
+                    "stopPrice": tp2_px,
+                    "closePosition": True,
+                    "workingType": "MARK_PRICE",
+                    "newClientOrderId": self._derived_client_id("tp2", binance_sym, ref_id or binance_sym),
+                },
             )
         except Exception as exc:
             logger.warning("TP2 conditional order warning for %s: %s", ccxt_sym, exc)
@@ -718,24 +1051,73 @@ class BinanceFuturesBroker:
                             float(order["tp1_price"]),
                             float(order["tp2_price"]),
                             ref_price=fill_px,
+                            ref_id=f"pending:{order['id']}",
                         )
                     except Exception as sl_exc:
                         logger.error("Limit fill SL attach failed on %s (%s); closing naked position!", ccxt_sym, sl_exc)
-                        try:
-                            close_side = "sell" if order["side"] == "LONG" else "buy"
-                            await self._cancel_all_symbol_orders(exchange, ccxt_sym)
-                            await exchange.create_order(ccxt_sym, "market", close_side, filled_qty, params={"reduceOnly": True})
-                            await self._cancel_all_symbol_orders(exchange, ccxt_sym)
-                        except Exception:
-                            pass
-                        await self.db.update_pending_order(order["id"], status="CANCELLED")
-                        events.append(
-                            {
-                                "type": "order_sl_emergency_close",
-                                "symbol": order["symbol"],
-                                "message": f"[{mode.upper()}] {order['symbol']} 限价单成交但硬止损补挂失败，为防裸奔已自动紧急平仓",
-                            }
+                        closed = await self._emergency_close_position(
+                            exchange, ccxt_sym, order["side"], filled_qty, ref=f"pending:{order['id']}"
                         )
+                        if closed:
+                            await self.db.update_pending_order(order["id"], status="CANCELLED")
+                            events.append(
+                                {
+                                    "type": "order_sl_emergency_close",
+                                    "symbol": order["symbol"],
+                                    "message": f"[{mode.upper()}] {order['symbol']} 限价单成交但硬止损补挂失败，为防裸奔已自动紧急平仓",
+                                }
+                            )
+                        else:
+                            # Still naked on exchange: record position for watchdog
+                            # tracking and report honestly instead of fake success.
+                            await self.db.update_pending_order(order["id"], status="FILLED")
+                            try:
+                                await self.db.create_position(
+                                    {
+                                        "mode": mode,
+                                        "symbol": order["symbol"],
+                                        "side": order["side"],
+                                        "strategy": order["strategy"],
+                                        "regime": order["regime"],
+                                        "status": "OPEN",
+                                        "entry_price": fill_px,
+                                        "mark_price": fill_px,
+                                        "peak_price": fill_px,
+                                        "quantity": filled_qty,
+                                        "remaining_qty": filled_qty,
+                                        "notional_usdt": round(filled_qty * fill_px, 2),
+                                        "margin_usdt": round(filled_qty * fill_px / max(float(order["leverage"]), 1.0), 2),
+                                        "leverage": float(order["leverage"]),
+                                        "stop_loss": float(order["stop_loss"]),
+                                        "initial_stop_loss": float(order["stop_loss"]),
+                                        "tp1_price": float(order["tp1_price"]),
+                                        "tp2_price": float(order["tp2_price"]),
+                                        "risk_usdt": float(order["risk_usdt"]),
+                                        "rr_ratio": float(order["rr_ratio"]),
+                                        "decision_id": order.get("decision_id"),
+                                        "exchange_order_id": ex_id,
+                                        "exchange_sl_id": "",
+                                        "exchange_tp_id": "",
+                                        "opened_at": utc_now_iso(),
+                                    }
+                                )
+                            except Exception as db_exc:
+                                logger.error("Failed to record naked limit-fill position %s: %s", ccxt_sym, db_exc)
+                            await self._alert_critical(
+                                settings,
+                                f"紧急平仓失败·裸仓 | {order['symbol']}",
+                                [
+                                    f"[{mode.upper()}] {order['symbol']} 限价单成交后硬止损补挂失败且紧急平仓也失败，"
+                                    f"仓位仍在币安裸奔，请立即人工平仓/补挂止损！错误: {sl_exc}"
+                                ],
+                            )
+                            events.append(
+                                {
+                                    "type": "order_sl_emergency_close_failed",
+                                    "symbol": order["symbol"],
+                                    "message": f"[{mode.upper()}] {order['symbol']} 限价单成交但硬止损补挂失败且紧急平仓也失败，仓位仍在交易所裸奔，已记录入库并告警，请立即人工处理",
+                                }
+                            )
                         continue
                     await self.db.update_pending_order(order["id"], status="FILLED")
                     await self.db.create_position(
@@ -816,16 +1198,22 @@ class BinanceFuturesBroker:
                         )
 
             # 2. Fetch live Binance positions (used for both open-position reconciliation & orphan order sweep)
+            # P0-6: a fetch exception is NEVER an empty book; skip every
+            # reconciliation action (no order cancels, no DB closes, no sweep).
             open_pos = await self.db.get_open_positions(mode)
             live_map: dict[str, dict[str, Any]] = {}
             if open_pos or need_orphan_sweep:
-                ex_positions = await exchange.fetch_positions()
-                for ep in ex_positions:
-                    contracts = abs(float(ep.get("contracts") or 0.0))
-                    if contracts > 0:
-                        raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
-                        if raw_sym:
-                            live_map[raw_sym] = ep
+                fetched = await self._fetch_live_positions_confirmed(exchange, len(open_pos))
+                if fetched is None:
+                    events.append(
+                        {
+                            "type": "position_fetch_failed",
+                            "symbol": open_pos[0]["symbol"] if open_pos else "",
+                            "message": f"[{mode.upper()}] 拉取币安持仓失败，已跳过本轮对账（不撤单、不标记平仓），等待下轮重试",
+                        }
+                    )
+                    return events
+                live_map = fetched
 
             for pos in open_pos:
                 sym = pos["symbol"]
@@ -904,6 +1292,7 @@ class BinanceFuturesBroker:
                 peak_px = compute_peak_price(pos["side"], float(pos["entry_price"]), pos.get("peak_price"), mark_px)
 
                 # Missing Hard-SL Watchdog (Algo-aware!): verify exactly 1 active STOP_MARKET order protects this live position
+                watchdog_handled_close = False
                 try:
                     open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
@@ -918,31 +1307,119 @@ class BinanceFuturesBroker:
                             }
                         )
                     if not sl_orders and mark_px > 0:
-                        reattach_sl = self._safe_sl_price(
-                            exchange, ccxt_sym, pos["side"], float(pos["stop_loss"]), mark_px, allow_emergency_widen=True
-                        )
-                        new_sl = await exchange.create_order(
-                            ccxt_sym,
-                            "STOP_MARKET",
-                            close_side,
-                            live_qty,
-                            None,
-                            params={"stopPrice": reattach_sl, "closePosition": True, "workingType": "MARK_PRICE"},
-                        )
-                        await self.db.update_position(
-                            pos["id"],
-                            stop_loss=reattach_sl,
-                            exchange_sl_id=str(new_sl.get("id", "")),
-                        )
-                        pos["stop_loss"] = reattach_sl
-                        pos["exchange_sl_id"] = str(new_sl.get("id", ""))
-                        events.append(
-                            {
-                                "type": "sl_reattached",
-                                "symbol": sym,
-                                "message": f"[{mode.upper()}] 安全守护：检测到 {sym} 币安硬止损单缺失，已自动补挂 STOP_MARKET @ {reattach_sl:g}",
-                            }
-                        )
+                        orig_sl = float(pos["stop_loss"])
+                        if self._sl_breached(pos["side"], orig_sl, mark_px):
+                            # Price already crossed the ORIGINAL stop: close now.
+                            # Never park a wider SL beyond current price.
+                            watchdog_handled_close = True
+                            closed = await self._emergency_close_position(
+                                exchange, ccxt_sym, pos["side"], live_qty, ref=f"pos:{pos['id']}"
+                            )
+                            if closed:
+                                await self.db.update_position(
+                                    pos["id"],
+                                    status="CLOSED",
+                                    mark_price=mark_px,
+                                    peak_price=peak_px,
+                                    remaining_qty=0.0,
+                                    unrealized_pnl=0.0,
+                                    close_reason="现价已越过原止损且止损单缺失，看门狗紧急平仓",
+                                    closed_at=utc_now_iso(),
+                                )
+                                live_map.pop(sym, None)
+                                events.append(
+                                    {
+                                        "type": "sl_breach_emergency_close",
+                                        "symbol": sym,
+                                        "position_id": pos["id"],
+                                        "message": f"[{mode.upper()}] 安全守护：{sym} 现价 {mark_px:g} 已越过原止损 {orig_sl:g} 且硬止损单缺失，已紧急市价平仓（未放宽止损）",
+                                    }
+                                )
+                            else:
+                                await self._alert_critical(
+                                    settings,
+                                    f"紧急平仓失败·裸仓 | {sym}",
+                                    [
+                                        f"[{mode.upper()}] {sym} 现价 {mark_px:g} 已越过原止损 {orig_sl:g}、硬止损单缺失，"
+                                        "且紧急平仓也失败，仓位仍在币安裸奔，请立即人工平仓！"
+                                    ],
+                                )
+                                events.append(
+                                    {
+                                        "type": "sl_breach_emergency_close_failed",
+                                        "symbol": sym,
+                                        "position_id": pos["id"],
+                                        "message": f"[{mode.upper()}] {sym} 现价已越过原止损且止损单缺失，紧急平仓也失败，仓位仍在交易所裸奔，已告警请立即人工处理",
+                                    }
+                                )
+                        else:
+                            # Reattach at the ORIGINAL stop price exactly; on
+                            # repeated failure emergency-close instead of widening.
+                            try:
+                                new_sl = await self._place_sl_order(
+                                    exchange,
+                                    ccxt_sym,
+                                    pos["side"],
+                                    live_qty,
+                                    orig_sl,
+                                    ref=f"pos:{pos['id']}:{orig_sl}",
+                                    attempts=3,
+                                )
+                            except Exception as reattach_exc:
+                                watchdog_handled_close = True
+                                closed = await self._emergency_close_position(
+                                    exchange, ccxt_sym, pos["side"], live_qty, ref=f"pos:{pos['id']}"
+                                )
+                                if closed:
+                                    await self.db.update_position(
+                                        pos["id"],
+                                        status="CLOSED",
+                                        mark_price=mark_px,
+                                        peak_price=peak_px,
+                                        remaining_qty=0.0,
+                                        unrealized_pnl=0.0,
+                                        close_reason="硬止损补挂失败，看门狗紧急平仓",
+                                        closed_at=utc_now_iso(),
+                                    )
+                                    live_map.pop(sym, None)
+                                    events.append(
+                                        {
+                                            "type": "sl_reattach_failed_emergency_close",
+                                            "symbol": sym,
+                                            "position_id": pos["id"],
+                                            "message": f"[{mode.upper()}] {sym} 硬止损补挂失败（{reattach_exc}），已紧急市价平仓避免裸奔",
+                                        }
+                                    )
+                                else:
+                                    await self._alert_critical(
+                                        settings,
+                                        f"紧急平仓失败·裸仓 | {sym}",
+                                        [
+                                            f"[{mode.upper()}] {sym} 硬止损补挂失败且紧急平仓也失败，仓位仍在币安裸奔，"
+                                            f"请立即人工平仓/补挂止损！错误: {reattach_exc}"
+                                        ],
+                                    )
+                                    events.append(
+                                        {
+                                            "type": "sl_reattach_failed_emergency_close_failed",
+                                            "symbol": sym,
+                                            "position_id": pos["id"],
+                                            "message": f"[{mode.upper()}] {sym} 硬止损补挂失败且紧急平仓也失败，仓位仍在交易所裸奔，已告警请立即人工处理",
+                                        }
+                                    )
+                            else:
+                                await self.db.update_position(
+                                    pos["id"],
+                                    exchange_sl_id=str(new_sl.get("id", "")),
+                                )
+                                pos["exchange_sl_id"] = str(new_sl.get("id", ""))
+                                events.append(
+                                    {
+                                        "type": "sl_reattached",
+                                        "symbol": sym,
+                                        "message": f"[{mode.upper()}] 安全守护：检测到 {sym} 币安硬止损单缺失，已按原止损价自动补挂 STOP_MARKET @ {orig_sl:g}",
+                                    }
+                                )
                     elif len(sl_orders) > 1:
                         # Auto-deduplicate any stacked duplicate STOP_MARKET orders, keeping our tracked or newest SL
                         tracked_id = str(pos.get("exchange_sl_id") or "")
@@ -972,7 +1449,16 @@ class BinanceFuturesBroker:
                                 }
                             )
                 except Exception as wd_exc:
-                    logger.debug("Missing SL watchdog check skipped for %s: %s", sym, wd_exc)
+                    logger.error("Missing SL watchdog check failed for %s: %s", sym, wd_exc)
+                    events.append(
+                        {
+                            "type": "sl_watchdog_error",
+                            "symbol": sym,
+                            "message": f"[{mode.upper()}] {sym} 硬止损看门狗检查失败（{wd_exc}），本轮未确认止损保护状态，请核查",
+                        }
+                    )
+                if watchdog_handled_close:
+                    continue
 
                 # Detect TP1 partial fill -> move exchange-side SL to breakeven automatically
                 if (
@@ -997,13 +1483,9 @@ class BinanceFuturesBroker:
                         sl_id_str = str(pos.get("exchange_sl_id") or "")
                         if (pos["side"] == "LONG" and be_px > cur_sl) or (pos["side"] == "SHORT" and be_px < cur_sl):
                             await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
-                            new_sl = await exchange.create_order(
-                                ccxt_sym,
-                                "STOP_MARKET",
-                                close_side,
-                                live_qty,
-                                None,
-                                params={"stopPrice": be_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                            new_sl = await self._place_sl_order(
+                                exchange, ccxt_sym, pos["side"], live_qty, be_px,
+                                ref=f"pos:{pos['id']}:be:{be_px}", attempts=2,
                             )
                             sl_id_str = str(new_sl.get("id", ""))
                         await self.db.update_position(
@@ -1027,7 +1509,11 @@ class BinanceFuturesBroker:
                         continue
                     except Exception as exc:
                         logger.warning("Failed to replace SL to breakeven on exchange for %s: %s", sym, exc)
-                        await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px)
+                        await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px, settings=settings, mode=mode, events=events)
+                        refreshed = await self.db.get_position(pos["id"])
+                        if refreshed is None or refreshed["status"] != "OPEN":
+                            live_map.pop(sym, None)
+                            continue
 
                 # Post-TP1 Chuck LeBeau Chandelier Exit Trailing Stop (anchored on peak_price)
                 if pos["tp1_hit"] and settings.risk.trailing_stop_after_tp1 and mark_px > 0:
@@ -1053,13 +1539,9 @@ class BinanceFuturesBroker:
                             close_side = "sell" if pos["side"] == "LONG" else "buy"
                             try:
                                 await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
-                                tr_sl = await exchange.create_order(
-                                    ccxt_sym,
-                                    "STOP_MARKET",
-                                    close_side,
-                                    live_qty,
-                                    None,
-                                    params={"stopPrice": trail_px, "closePosition": True, "workingType": "MARK_PRICE"},
+                                tr_sl = await self._place_sl_order(
+                                    exchange, ccxt_sym, pos["side"], live_qty, trail_px,
+                                    ref=f"pos:{pos['id']}:trail:{trail_px}", attempts=2,
                                 )
                                 await self.db.update_position(
                                     pos["id"],
@@ -1080,7 +1562,11 @@ class BinanceFuturesBroker:
                                 continue
                             except Exception as exc:
                                 logger.warning("Trailing stop update warning for %s: %s", sym, exc)
-                                await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px)
+                                await self._reattach_fallback_sl(exchange, ccxt_sym, pos, close_side, live_qty, cur_sl, mark_px, settings=settings, mode=mode, events=events)
+                                refreshed = await self.db.get_position(pos["id"])
+                                if refreshed is None or refreshed["status"] != "OPEN":
+                                    live_map.pop(sym, None)
+                                    continue
 
                 await self.db.update_position(
                     pos["id"],
@@ -1108,6 +1594,8 @@ class BinanceFuturesBroker:
                 close_side = "sell" if ex_side == "LONG" else "buy"
                 em_sl = entry_px * (0.975 if ex_side == "LONG" else 1.025) if entry_px > 0 else mark_px * (0.975 if ex_side == "LONG" else 1.025)
                 sl_id_adopted = ""
+                adopt_closed = False
+                adopt_close_failed = False
                 try:
                     existing_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
                     existing_sls = [o for o in existing_orders if self._is_sl_order(o, close_side)]
@@ -1115,18 +1603,41 @@ class BinanceFuturesBroker:
                         sl_id_adopted = str(existing_sls[0].get("id") or "")
                         em_sl = float(existing_sls[0].get("stopPrice") or existing_sls[0].get("info", {}).get("stopPrice") or em_sl)
                     elif mark_px > 0:
-                        em_sl = self._safe_sl_price(exchange, ccxt_sym, ex_side, em_sl, mark_px, allow_emergency_widen=True)
-                        sl_ord = await exchange.create_order(
-                            ccxt_sym,
-                            "STOP_MARKET",
-                            close_side,
-                            ex_qty,
-                            None,
-                            params={"stopPrice": em_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+                        if self._sl_breached(ex_side, em_sl, mark_px):
+                            raise RuntimeError(
+                                f"现价 {mark_px:g} 已越过收编止损 {em_sl:g}，拒绝放宽止损"
+                            )
+                        em_sl = float(exchange.price_to_precision(ccxt_sym, em_sl))
+                        sl_ord = await self._place_sl_order(
+                            exchange, ccxt_sym, ex_side, ex_qty, em_sl,
+                            ref=f"adopt:{raw_sym}:{entry_px}:{ex_qty}", attempts=3,
                         )
                         sl_id_adopted = str(sl_ord.get("id", ""))
                 except Exception as adopt_exc:
-                    logger.error("Emergency SL attach for adopted position %s failed: %s", raw_sym, adopt_exc)
+                    logger.error("Emergency SL attach for adopted position %s failed: %s; emergency closing", raw_sym, adopt_exc)
+                    adopt_closed = await self._emergency_close_position(
+                        exchange, ccxt_sym, ex_side, ex_qty, ref=f"adopt:{raw_sym}:{entry_px}"
+                    )
+                    adopt_close_failed = not adopt_closed
+                    if adopt_close_failed:
+                        await self._alert_critical(
+                            settings,
+                            f"紧急平仓失败·裸仓 | {raw_sym}",
+                            [
+                                f"[{mode.upper()}] 交易所未知仓位 {raw_sym} {ex_side} qty={ex_qty:g} 收编补挂止损失败"
+                                f"且紧急平仓也失败，仓位仍在币安裸奔，请立即人工平仓/补挂止损！错误: {adopt_exc}"
+                            ],
+                        )
+                if adopt_closed:
+                    live_map.pop(raw_sym, None)
+                    events.append(
+                        {
+                            "type": "orphan_position_emergency_closed",
+                            "symbol": raw_sym,
+                            "message": f"[{mode.upper()}] 双向对账：发现交易所未知仓位 {raw_sym} {ex_side} qty={ex_qty:g}，补挂止损失败/现价已越止损，已紧急市价平仓（未放宽止损）",
+                        }
+                    )
+                    continue
                 tp1_est = entry_px * (1.04 if ex_side == "LONG" else 0.96)
                 tp2_est = entry_px * (1.08 if ex_side == "LONG" else 0.92)
                 await self.db.create_position(
@@ -1155,9 +1666,13 @@ class BinanceFuturesBroker:
                         "opened_at": utc_now_iso(),
                     }
                 )
-                msg = f"[{mode.upper()}] 双向对账告警：发现交易所未知裸仓 {raw_sym} {ex_side} qty={ex_qty:g} @ {entry_px:g}，已自动收编入库并保护止损 SL={em_sl:g}"
+                if adopt_close_failed:
+                    msg = f"[{mode.upper()}] 双向对账告警：交易所未知裸仓 {raw_sym} {ex_side} qty={ex_qty:g} @ {entry_px:g} 已收编入库，但止损补挂与紧急平仓均失败，仓位仍裸奔，已告警请立即人工处理"
+                    events.append({"type": "orphan_position_adopted_unprotected", "symbol": raw_sym, "message": msg})
+                else:
+                    msg = f"[{mode.upper()}] 双向对账告警：发现交易所未知裸仓 {raw_sym} {ex_side} qty={ex_qty:g} @ {entry_px:g}，已自动收编入库并保护止损 SL={em_sl:g}"
+                    events.append({"type": "orphan_position_adopted", "symbol": raw_sym, "message": msg})
                 logger.error(msg)
-                events.append({"type": "orphan_position_adopted", "symbol": raw_sym, "message": msg})
 
             # 3. Account-wide orphan conditional/reduceOnly order sweep (every 2 minutes & immediately after startup)
             if need_orphan_sweep:
@@ -1177,24 +1692,76 @@ class BinanceFuturesBroker:
         qty: float,
         desired_sl: float,
         mark_px: float,
-    ) -> None:
-        """Best-effort guard ensuring a position never stays without an exchange SL after a failed SL replacement."""
+        settings: AppSettings | None = None,
+        mode: str = "",
+        events: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """Rollback guard after a failed SL replacement: restore the OLD stop at
+        exactly the same price; if price already breached it or reattach keeps
+        failing, emergency-close. Never leaves the position silently unprotected.
+        Returns True when protected (or closed), False when still naked."""
+        sym = pos["symbol"]
         try:
             open_now = await self._fetch_all_open_orders(exchange, ccxt_sym)
             if any(self._is_sl_order(o, close_side) for o in open_now):
-                return
-            fallback_sl = self._safe_sl_price(exchange, ccxt_sym, pos["side"], desired_sl, mark_px)
-            fb_order = await exchange.create_order(
-                ccxt_sym,
-                "STOP_MARKET",
-                close_side,
-                qty,
-                None,
-                params={"stopPrice": fallback_sl, "closePosition": True, "workingType": "MARK_PRICE"},
+                return True
+            if self._sl_breached(pos["side"], desired_sl, mark_px):
+                raise RuntimeError(f"现价 {mark_px:g} 已越过原止损 {desired_sl:g}，拒绝放宽止损")
+            fb_order = await self._place_sl_order(
+                exchange, ccxt_sym, pos["side"], qty, desired_sl,
+                ref=f"pos:{pos['id']}:rollback:{desired_sl}", attempts=3,
             )
             await self.db.update_position(pos["id"], exchange_sl_id=str(fb_order.get("id", "")))
+            if events is not None:
+                events.append(
+                    {
+                        "type": "sl_rollback_restored",
+                        "symbol": sym,
+                        "message": f"[{mode.upper()}] {sym} 止损替换失败，已按原价恢复硬止损 SL={desired_sl:g}",
+                    }
+                )
+            return True
         except Exception as exc:
-            logger.debug("Fallback SL reattach note for %s: %s", ccxt_sym, exc)
+            logger.error("Fallback SL reattach failed for %s (%s); emergency closing", ccxt_sym, exc)
+            closed = await self._emergency_close_position(
+                exchange, ccxt_sym, pos["side"], qty, ref=f"pos:{pos['id']}"
+            )
+            if closed:
+                await self.db.update_position(
+                    pos["id"],
+                    status="CLOSED",
+                    mark_price=mark_px,
+                    remaining_qty=0.0,
+                    unrealized_pnl=0.0,
+                    close_reason="止损替换/恢复失败，紧急平仓",
+                    closed_at=utc_now_iso(),
+                )
+                if events is not None:
+                    events.append(
+                        {
+                            "type": "sl_rollback_failed_emergency_close",
+                            "symbol": sym,
+                            "message": f"[{mode.upper()}] {sym} 止损恢复失败（{exc}），已紧急市价平仓避免裸奔",
+                        }
+                    )
+                return True
+            await self._alert_critical(
+                settings,
+                f"紧急平仓失败·裸仓 | {sym}",
+                [
+                    f"[{mode.upper()}] {sym} 止损恢复失败且紧急平仓也失败，仓位仍在币安裸奔，"
+                    f"请立即人工平仓/补挂止损！错误: {exc}"
+                ],
+            )
+            if events is not None:
+                events.append(
+                    {
+                        "type": "sl_rollback_failed_emergency_close_failed",
+                        "symbol": sym,
+                        "message": f"[{mode.upper()}] {sym} 止损恢复失败且紧急平仓也失败，仓位仍在交易所裸奔，已告警请立即人工处理",
+                    }
+                )
+            return False
 
     async def _cancel_existing_sl_orders(
         self, exchange: ccxt.binanceusdm, ccxt_sym: str, close_side: str, tracked_sl_id: str | None = None
@@ -1219,13 +1786,11 @@ class BinanceFuturesBroker:
         exchange = self._create_exchange(settings, mode)
         try:
             await exchange.load_markets()
-            ex_positions = await exchange.fetch_positions()
-            live_map: dict[str, dict[str, Any]] = {}
-            for ep in ex_positions:
-                if abs(float(ep.get("contracts") or 0.0)) > 0:
-                    raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
-                    if raw_sym:
-                        live_map[raw_sym] = ep
+            db_open = await self.db.get_open_positions(mode)
+            fetched = await self._fetch_live_positions_confirmed(exchange, len(db_open))
+            if fetched is None:
+                raise RuntimeError("拉取币安持仓失败，拒绝基于未知持仓状态清理残留挂单（未做任何撤销）")
+            live_map = fetched
 
             sweep_events = await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map=live_map)
             self._last_orphan_sweep_ts = time.time()
@@ -1293,17 +1858,49 @@ class BinanceFuturesBroker:
         settings: AppSettings | None = None,
     ) -> dict[str, Any]:
         ccxt_sym = self._to_ccxt_symbol(binance_sym)
-        await self._cancel_all_symbol_orders(exchange, ccxt_sym)
+        # Fetch first (exception propagates: never assume flat). Cancel regular
+        # entry orders, but keep conditional SL/TP until the close is confirmed
+        # so a failed close does not strip protection.
         positions = await exchange.fetch_positions([ccxt_sym])
+        db_rows = [r for r in await self.db.get_open_positions(mode) if r["symbol"] == binance_sym]
+        close_ref = f"pos:{db_rows[0]['id']}" if db_rows else f"close:{mode}:{binance_sym}"
+        try:
+            await exchange.cancel_all_orders(ccxt_sym)
+        except Exception as exc:
+            logger.debug("cancel_all_orders(regular) before close %s: %s", ccxt_sym, exc)
         closed_any = False
         fill_px = 0.0
         for p in positions:
             contracts = abs(float(p.get("contracts") or 0.0))
             if contracts > 0:
                 close_side = "sell" if p.get("side") == "long" else "buy"
-                ord_res = await exchange.create_order(
-                    ccxt_sym, "market", close_side, contracts, params={"reduceOnly": True}
-                )
+                client_id = self._derived_client_id("cls", binance_sym, close_ref)
+                try:
+                    ord_res = await exchange.create_order(
+                        ccxt_sym,
+                        "market",
+                        close_side,
+                        contracts,
+                        params={"reduceOnly": True, "newClientOrderId": client_id},
+                    )
+                except Exception as close_exc:
+                    recovered, _ = await self._fetch_order_by_client_id(exchange, ccxt_sym, client_id)
+                    if recovered is None or (
+                        float(recovered.get("filled") or 0.0) <= 0
+                        and str(recovered.get("status", "")).lower() != "closed"
+                    ):
+                        await self._alert_critical(
+                            settings,
+                            f"平仓失败 | {binance_sym}",
+                            [
+                                f"[{mode.upper()}] {binance_sym} 市价平仓失败且按 clientOrderId 查询未确认成交，"
+                                f"仓位可能仍在币安（止损单未撤销），请立即人工核查！错误: {close_exc}"
+                            ],
+                        )
+                        raise RuntimeError(
+                            f"{binance_sym} 平仓失败且未确认成交，仓位可能仍在交易所，已告警请人工核查: {close_exc}"
+                        ) from close_exc
+                    ord_res = recovered
                 fill_px = float(ord_res.get("average") or ord_res.get("price") or p.get("markPrice") or 0.0)
                 closed_any = True
         # Double-sweep BOTH regular & Algo orders after close to guarantee zero leftovers
@@ -1371,11 +1968,17 @@ class BinanceFuturesBroker:
                 )
                 closed_ids.append(int(row["id"]))
                 lesson_ids.append(lid)
+        if closed_any:
+            summary = f"[{mode.upper()}] 已市价平仓并彻底撤销 {binance_sym} 全部普通与条件挂单（{reason}）"
+        elif closed_ids:
+            summary = f"[{mode.upper()}] {binance_sym} 交易所已无持仓，已将本地记录标记平仓并撤销残留挂单（{reason}）"
+        else:
+            summary = f"[{mode.upper()}] {binance_sym} 交易所与本地均无持仓，未执行平仓（{reason}）"
         return {
             "status": "closed" if closed_any else "ignored",
             "position_ids": closed_ids,
             "lesson_ids": lesson_ids,
-            "summary": f"[{mode.upper()}] 已市价平仓并彻底撤销 {binance_sym} 全部普通与条件挂单（{reason}）",
+            "summary": summary,
         }
 
     async def close_symbol_market(
@@ -1391,23 +1994,75 @@ class BinanceFuturesBroker:
     async def update_stop_loss(
         self, settings: AppSettings, mode: str, pos: dict[str, Any], new_sl: float
     ) -> dict[str, Any]:
-        """Replace exchange-side STOP_MARKET order with a strictly tighter stop-loss price."""
+        """Replace exchange-side STOP_MARKET with a strictly tighter stop-loss.
+
+        Never widens. If placing the new SL fails, roll back to the OLD stop at
+        exactly the same price; if rollback also fails, emergency-close. The
+        position is never left silently unprotected."""
         exchange = self._create_exchange(settings, mode)
         try:
             await exchange.load_markets()
             ccxt_sym = self._to_ccxt_symbol(pos["symbol"])
             sl_px = float(exchange.price_to_precision(ccxt_sym, new_sl))
+            old_sl = float(pos["stop_loss"])
+            if (pos["side"] == "LONG" and sl_px < old_sl) or (pos["side"] == "SHORT" and sl_px > old_sl):
+                raise RuntimeError(
+                    f"拒绝放宽止损：{pos['symbol']} 现止损 {old_sl:g}，目标 {sl_px:g} 为更宽止损，未做任何修改"
+                )
+            if sl_px == old_sl:
+                return {
+                    "status": "unchanged",
+                    "stop_loss": sl_px,
+                    "summary": f"[{mode.upper()}] {pos['symbol']} 硬止损已在 {sl_px:g}，无需修改",
+                }
             close_side = "sell" if pos["side"] == "LONG" else "buy"
             qty = float(pos.get("remaining_qty") or pos["quantity"])
             await self._cancel_existing_sl_orders(exchange, ccxt_sym, close_side, pos.get("exchange_sl_id"))
-            sl_order = await exchange.create_order(
-                ccxt_sym,
-                "STOP_MARKET",
-                close_side,
-                qty,
-                None,
-                params={"stopPrice": sl_px, "closePosition": True, "workingType": "MARK_PRICE"},
-            )
+            try:
+                sl_order = await self._place_sl_order(
+                    exchange, ccxt_sym, pos["side"], qty, sl_px,
+                    ref=f"pos:{pos['id']}:upd:{sl_px}", attempts=2,
+                )
+            except Exception as upd_exc:
+                # Rollback: restore old SL at exactly the same price.
+                try:
+                    rb_order = await self._place_sl_order(
+                        exchange, ccxt_sym, pos["side"], qty, old_sl,
+                        ref=f"pos:{pos['id']}:rollback:{old_sl}", attempts=3,
+                    )
+                except Exception as rb_exc:
+                    closed = await self._emergency_close_position(
+                        exchange, ccxt_sym, pos["side"], qty, ref=f"pos:{pos['id']}"
+                    )
+                    if closed:
+                        await self.db.update_position(
+                            pos["id"],
+                            status="CLOSED",
+                            remaining_qty=0.0,
+                            unrealized_pnl=0.0,
+                            close_reason="止损更新与回滚均失败，紧急平仓",
+                            closed_at=utc_now_iso(),
+                        )
+                        raise RuntimeError(
+                            f"{pos['symbol']} 新止损 {sl_px:g} 挂单失败且回滚原止损 {old_sl:g} 也失败，"
+                            f"已紧急市价平仓避免裸奔: {rb_exc}"
+                        ) from rb_exc
+                    await self._alert_critical(
+                        settings,
+                        f"紧急平仓失败·裸仓 | {pos['symbol']}",
+                        [
+                            f"[{mode.upper()}] {pos['symbol']} 止损更新失败、回滚原止损失败、紧急平仓也失败，"
+                            f"仓位仍在币安裸奔，请立即人工平仓/补挂止损！错误: {rb_exc}"
+                        ],
+                    )
+                    raise RuntimeError(
+                        f"{pos['symbol']} 止损更新、回滚与紧急平仓均失败，仓位仍在交易所裸奔，"
+                        f"已告警请立即人工处理: {rb_exc}"
+                    ) from rb_exc
+                await self.db.update_position(pos["id"], exchange_sl_id=str(rb_order.get("id", "")))
+                raise RuntimeError(
+                    f"{pos['symbol']} 新止损 {sl_px:g} 挂单失败，已按原价恢复硬止损 SL={old_sl:g}（仓位仍受保护）: {upd_exc}"
+                ) from upd_exc
             await self.db.update_position(
                 pos["id"],
                 stop_loss=sl_px,
@@ -1424,7 +2079,8 @@ class BinanceFuturesBroker:
     async def cancel_pending_order(
         self, settings: AppSettings, mode: str, order: dict[str, Any]
     ) -> dict[str, Any]:
-        """Cancel a resting limit order on Binance Futures and mark it CANCELLED locally."""
+        """Cancel a resting limit order on Binance and mark it CANCELLED locally
+        only after the cancel is confirmed; otherwise leave it PENDING and raise."""
         exchange = self._create_exchange(settings, mode)
         try:
             await exchange.load_markets()
@@ -1434,7 +2090,29 @@ class BinanceFuturesBroker:
                 try:
                     await exchange.cancel_order(ex_id, ccxt_sym)
                 except Exception as exc:
-                    logger.warning("Binance cancel_order(%s, %s) warning: %s", ex_id, ccxt_sym, exc)
+                    # Confirm actual state before touching local record.
+                    confirmed_gone = False
+                    try:
+                        ex_order = await exchange.fetch_order(ex_id, ccxt_sym)
+                        status = str(ex_order.get("status", "")).lower()
+                        filled = float(ex_order.get("filled") or 0.0)
+                        if status in ("canceled", "cancelled", "expired", "rejected") and filled <= 0:
+                            confirmed_gone = True
+                        elif filled > 0 or status == "closed":
+                            raise RuntimeError(
+                                f"{order['symbol']} 限价单已成交（filled={filled:g}），不能撤销，"
+                                "本地记录保持 PENDING 等待对账补挂止损"
+                            ) from exc
+                    except RuntimeError:
+                        raise
+                    except Exception as fetch_exc:
+                        msg = str(fetch_exc).lower()
+                        if "-2013" in msg or "order does not exist" in msg or "unknown order" in msg:
+                            confirmed_gone = True
+                    if not confirmed_gone:
+                        raise RuntimeError(
+                            f"撤销 {order['symbol']} 限价单失败且未确认交易所状态，本地记录保持 PENDING: {exc}"
+                        ) from exc
             await self.db.update_pending_order(order["id"], status="CANCELLED")
             return {
                 "status": "cancelled",
@@ -1445,26 +2123,428 @@ class BinanceFuturesBroker:
             await exchange.close()
 
     async def emergency_close_all(self, settings: AppSettings, mode: str) -> list[dict[str, Any]]:
+        """Close every exchange position + cancel entry limit orders.
+
+        Per-symbol isolation: one failure never aborts the rest. Failed symbols
+        keep their DB record OPEN and their conditional SL orders untouched, and
+        are reported as explicit error entries (no fake success)."""
         exchange = self._create_exchange(settings, mode)
         results: list[dict[str, Any]] = []
+        failed_syms: set[str] = set()
         try:
             await exchange.load_markets()
-            positions = await exchange.fetch_positions()
-            for p in positions:
-                contracts = abs(float(p.get("contracts") or 0.0))
-                if contracts > 0:
-                    sym = p["symbol"]
-                    close_side = "sell" if p.get("side") == "long" else "buy"
-                    await self._cancel_all_symbol_orders(exchange, sym)
-                    await exchange.create_order(sym, "market", close_side, contracts, params={"reduceOnly": True})
-                    await self._cancel_all_symbol_orders(exchange, sym)
-                    results.append({"symbol": sym, "closed_qty": contracts})
-            # Also sweep any leftover conditional/reduceOnly orders across the entire account
-            await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map={})
+            db_open = await self.db.get_open_positions(mode)
+            live_map = await self._fetch_live_positions_confirmed(exchange, len(db_open))
+            if live_map is None:
+                await self._alert_critical(
+                    settings,
+                    "紧急全平失败·持仓未知",
+                    [f"[{mode.upper()}] 拉取币安持仓失败，无法确认需平仓仓位，未标记任何本地持仓为已平，请立即人工核查币安持仓！"],
+                )
+                results.append({"symbol": "ALL", "closed_qty": 0.0, "error": "fetch_positions failed; position state unknown"})
+                live_map = {}
+                positions_unknown = True
+            else:
+                positions_unknown = False
+
+            # 1. Close positions one by one (entry orders cancelled first inside
+            #    the helper; conditional SL kept until close is confirmed).
+            for raw_sym, ep in list(live_map.items()):
+                contracts = abs(float(ep.get("contracts") or 0.0))
+                if contracts <= 0:
+                    continue
+                ccxt_sym = self._to_ccxt_symbol(raw_sym)
+                side = "LONG" if ep.get("side") == "long" else "SHORT"
+                db_row = next((r for r in db_open if r["symbol"] == raw_sym), None)
+                ref = f"pos:{db_row['id']}" if db_row else f"emall:{mode}:{raw_sym}"
+                try:
+                    closed = await self._emergency_close_position(
+                        exchange, ccxt_sym, side, contracts, ref=ref
+                    )
+                except Exception as exc:
+                    closed = False
+                    logger.error("Emergency close-all failed for %s: %s", raw_sym, exc)
+                if closed:
+                    results.append({"symbol": ccxt_sym, "closed_qty": contracts})
+                else:
+                    failed_syms.add(raw_sym)
+                    results.append(
+                        {
+                            "symbol": ccxt_sym,
+                            "closed_qty": 0.0,
+                            "error": "emergency close unconfirmed; position may still be open",
+                        }
+                    )
+
+            # 2. Cancel entry limit orders: DB pending orders first (confirmed
+            #    per order), then any remaining account-wide non-reduceOnly
+            #    regular open orders.
+            cancelled_order_ids: set[str] = set()
             for o in await self.db.get_pending_orders(mode):
-                await self.db.update_pending_order(o["id"], status="CANCELLED")
-            for row in await self.db.get_open_positions(mode):
-                await self.db.update_position(row["id"], status="CLOSED", close_reason="紧急全平", closed_at=utc_now_iso())
+                ccxt_sym = self._to_ccxt_symbol(o["symbol"])
+                ex_id = str(o.get("exchange_order_id") or "")
+                try:
+                    if ex_id:
+                        await exchange.cancel_order(ex_id, ccxt_sym)
+                        cancelled_order_ids.add(ex_id)
+                    await self.db.update_pending_order(o["id"], status="CANCELLED")
+                    results.append({"symbol": ccxt_sym, "cancelled_pending_order_id": o["id"]})
+                except Exception as exc:
+                    logger.error("Emergency cancel pending order %s failed: %s", o["id"], exc)
+                    results.append(
+                        {
+                            "symbol": ccxt_sym,
+                            "cancelled_pending_order_id": o["id"],
+                            "error": f"cancel entry limit order failed: {exc}",
+                        }
+                    )
+            try:
+                raw_open = await exchange.fapiPrivateGetOpenOrders({})
+                for ro in raw_open if isinstance(raw_open, list) else []:
+                    sym = str(ro.get("symbol") or "").upper()
+                    oid = ro.get("orderId")
+                    if not sym or oid is None or str(oid) in cancelled_order_ids:
+                        continue
+                    is_reduce = str(ro.get("reduceOnly", "")).lower() == "true" or ro.get("reduceOnly") is True
+                    is_close_pos = str(ro.get("closePosition", "")).lower() == "true" or ro.get("closePosition") is True
+                    otype = str(ro.get("type") or "").upper()
+                    if is_reduce or is_close_pos or "STOP" in otype or "TAKE_PROFIT" in otype:
+                        continue  # conditional/exit orders handled by orphan sweep below
+                    try:
+                        await exchange.fapiPrivateDeleteOrder({"symbol": sym, "orderId": oid})
+                        results.append({"symbol": sym, "cancelled_entry_order_id": str(oid)})
+                    except Exception as exc:
+                        logger.error("Emergency cancel entry order %s on %s failed: %s", oid, sym, exc)
+                        results.append(
+                            {"symbol": sym, "cancelled_entry_order_id": str(oid), "error": f"cancel failed: {exc}"}
+                        )
+            except Exception as exc:
+                logger.warning("Account-wide entry-order cancel skipped: %s", exc)
+                results.append({"symbol": "ALL", "error": f"account-wide entry order sweep failed: {exc}"})
+
+            # 3. Sweep leftover conditional/reduceOnly orders, but NEVER on
+            #    symbols whose close failed (their SL is the last protection).
+            if not positions_unknown:
+                remaining_map = {s: live_map[s] for s in failed_syms if s in live_map}
+                try:
+                    await self._sweep_orphan_orders_on_exchange(exchange, mode, live_map=remaining_map)
+                except Exception as exc:
+                    logger.error("Emergency orphan sweep failed: %s", exc)
+                    results.append({"symbol": "ALL", "error": f"orphan order sweep failed: {exc}"})
+
+            # 4. DB bookkeeping only for confirmed outcomes.
+            if not positions_unknown:
+                for row in await self.db.get_open_positions(mode):
+                    if row["symbol"] in failed_syms:
+                        continue
+                    await self.db.update_position(
+                        row["id"], status="CLOSED", close_reason="紧急全平", closed_at=utc_now_iso()
+                    )
+
+            if failed_syms or positions_unknown:
+                await self._alert_critical(
+                    settings,
+                    "紧急全平部分失败",
+                    [
+                        f"[{mode.upper()}] 紧急全平未完全成功，失败/未知币种: "
+                        f"{', '.join(sorted(failed_syms)) or '持仓状态未知'}，相关仓位可能仍在币安，"
+                        "本地记录保持 OPEN、止损单未撤销，请立即人工核查！"
+                    ],
+                )
             return results
         finally:
             await exchange.close()
+
+    # ---- Startup recovery of pending order intents (P0-1) ----
+    RECOVERABLE_INTENT_STATUSES = [
+        "PENDING_SUBMIT",
+        "FILLED_ATTACHING_SL",
+        "PENDING_LIMIT",
+        "UNKNOWN_SUBMIT",
+        "SL_FAILED_EMERGENCY_CLOSE_FAILED",
+    ]
+
+    async def recover_pending_intents(
+        self, settings: AppSettings, mode: str
+    ) -> list[dict[str, Any]]:
+        """Reconcile every non-terminal order intent against the exchange.
+
+        filled -> ensure SL + DB position record; resting limit -> ensure DB
+        pending record; definitively not found -> FAILED; unknown -> alert and
+        block new entries for that symbol until a later recovery resolves it."""
+        intents = await self.db.get_order_intents(
+            mode, limit=200, statuses=self.RECOVERABLE_INTENT_STATUSES
+        )
+        if not intents:
+            return []
+        exchange = self._create_exchange(settings, mode)
+        events: list[dict[str, Any]] = []
+        try:
+            await exchange.load_markets()
+            for intent in intents:
+                try:
+                    ev = await self._recover_one_intent(exchange, settings, mode, intent)
+                except Exception as exc:
+                    logger.error("Intent recovery failed for %s: %s", intent.get("client_order_id"), exc)
+                    self._unresolved_symbols.add(str(intent["symbol"]).upper())
+                    ev = {
+                        "type": "intent_recovery_unknown",
+                        "symbol": intent["symbol"],
+                        "message": f"[{mode.upper()}] 下单意图 {intent['client_order_id']} 恢复对账异常（{exc}），已禁止 {intent['symbol']} 新开仓，请人工核查",
+                    }
+                if ev:
+                    events.append(ev)
+            return events
+        finally:
+            await exchange.close()
+
+    async def _recover_one_intent(
+        self,
+        exchange: ccxt.binanceusdm,
+        settings: AppSettings,
+        mode: str,
+        intent: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        client_order_id = intent["client_order_id"]
+        symbol = intent["symbol"]
+        side = intent["side"]
+        payload = intent.get("payload") or {}
+        ccxt_sym = self._to_ccxt_symbol(symbol)
+        order, not_found = await self._fetch_order_by_client_id(exchange, ccxt_sym, client_order_id)
+
+        if order is None and not_found:
+            if intent["status"] == "SL_FAILED_EMERGENCY_CLOSE_FAILED":
+                # Entry order vanished from query but a naked position was
+                # recorded; do not declare victory without position check.
+                live_map = await self._fetch_live_positions(exchange)
+                if live_map is None or symbol in live_map:
+                    self._unresolved_symbols.add(symbol.upper())
+                    return {
+                        "type": "intent_recovery_unknown",
+                        "symbol": symbol,
+                        "message": f"[{mode.upper()}] 意图 {client_order_id} 入场单查询不到但 {symbol} 持仓状态未确认，已禁止新开仓，请人工核查",
+                    }
+            await self.db.update_order_intent(client_order_id, "FAILED", error_msg="recovery: order not found on exchange")
+            self._unresolved_symbols.discard(symbol.upper())
+            return {
+                "type": "intent_recovery_not_found",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 在币安不存在，已标记 FAILED，{symbol} 可正常开仓",
+            }
+        if order is None:
+            await self.db.update_order_intent(client_order_id, "UNKNOWN_SUBMIT", error_msg="recovery: exchange state unknown")
+            self._unresolved_symbols.add(symbol.upper())
+            return {
+                "type": "intent_recovery_unknown",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 交易所状态未知，已禁止 {symbol} 新开仓并告警，请人工核查币安持仓/挂单",
+            }
+
+        status = str(order.get("status", "")).lower()
+        filled = float(order.get("filled") or 0.0)
+        ex_oid = str(order.get("id", ""))
+        if status in ("canceled", "cancelled", "expired", "rejected") and filled <= 0:
+            await self.db.update_order_intent(client_order_id, "FAILED", exchange_order_id=ex_oid, error_msg=f"recovery: order {status}")
+            self._unresolved_symbols.discard(symbol.upper())
+            return {
+                "type": "intent_recovery_not_found",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 订单已{status}未成交，已标记 FAILED",
+            }
+
+        if filled <= 0 and status != "closed":
+            # Resting limit order: ensure a DB pending record exists for sync.
+            await self.db.update_order_intent(client_order_id, "PENDING_LIMIT", exchange_order_id=ex_oid)
+            pending = await self.db.get_pending_orders(mode)
+            if not any(str(o.get("exchange_order_id") or "") == ex_oid for o in pending):
+                now = datetime.now(timezone.utc)
+                qty = float(payload.get("quantity") or order.get("amount") or 0.0)
+                limit_px = float(payload.get("entry_price") or order.get("price") or 0.0)
+                lev = float(payload.get("leverage") or 1.0)
+                await self.db.create_pending_order(
+                    {
+                        "mode": mode,
+                        "symbol": symbol,
+                        "side": side,
+                        "strategy": payload.get("strategy") or "RECOVERED_INTENT",
+                        "regime": payload.get("regime") or "UNKNOWN",
+                        "order_type": "LIMIT",
+                        "status": "PENDING",
+                        "limit_price": limit_px,
+                        "quantity": qty,
+                        "notional_usdt": float(payload.get("notional_usdt") or round(qty * limit_px, 2)),
+                        "margin_usdt": float(payload.get("margin_usdt") or round(qty * limit_px / max(lev, 1.0), 2)),
+                        "leverage": lev,
+                        "stop_loss": float(payload.get("stop_loss") or 0.0),
+                        "tp1_price": float(payload.get("tp1_price") or 0.0),
+                        "tp2_price": float(payload.get("tp2_price") or 0.0),
+                        "risk_usdt": float(payload.get("risk_usdt") or 0.0),
+                        "rr_ratio": float(payload.get("rr_ratio") or 0.0),
+                        "decision_id": payload.get("decision_id"),
+                        "exchange_order_id": ex_oid,
+                        "created_at": now.isoformat(),
+                        "expires_at": (now + timedelta(hours=settings.trading.limit_order_expiry_hours)).isoformat(),
+                        "updated_at": now.isoformat(),
+                    }
+                )
+            self._unresolved_symbols.discard(symbol.upper())
+            return {
+                "type": "intent_recovery_pending_limit",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 为未成交限价单，已确认/补建本地挂单记录，成交后自动补挂止损",
+            }
+
+        # Filled (fully or partially): ensure SL protection + DB position record.
+        if status != "closed":
+            try:
+                await exchange.cancel_order(ex_oid, ccxt_sym)
+            except Exception as exc:
+                logger.warning("Recovery cancel unfilled remainder %s: %s", client_order_id, exc)
+        fill_px = float(order.get("average") or order.get("price") or payload.get("entry_price") or 0.0)
+        qty = filled if filled > 0 else float(payload.get("quantity") or 0.0)
+        sl_px = float(payload.get("stop_loss") or 0.0)
+        tp1_px = float(payload.get("tp1_price") or 0.0)
+        tp2_px = float(payload.get("tp2_price") or 0.0)
+        lev = float(payload.get("leverage") or 1.0)
+        await self.db.update_order_intent(client_order_id, "FILLED_ATTACHING_SL", exchange_order_id=ex_oid)
+        for pend in await self.db.get_pending_orders(mode):
+            if str(pend.get("exchange_order_id") or "") == ex_oid:
+                await self.db.update_pending_order(pend["id"], status="FILLED")
+
+        open_rows = [r for r in await self.db.get_open_positions(mode) if r["symbol"] == symbol]
+        live_map = await self._fetch_live_positions(exchange)
+        if live_map is None:
+            self._unresolved_symbols.add(symbol.upper())
+            return {
+                "type": "intent_recovery_unknown",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 已成交但拉取持仓失败，无法确认 {symbol} 是否仍持仓，已禁止新开仓等待下轮恢复",
+            }
+        if symbol not in live_map:
+            # Filled and already closed on exchange (e.g. SL hit while down):
+            # do not attach an orphan SL or create a phantom DB position.
+            await self.db.update_order_intent(
+                client_order_id, "FILLED_CLOSED_ON_EXCHANGE", exchange_order_id=ex_oid,
+                error_msg="recovery: filled but no live position on exchange",
+            )
+            self._unresolved_symbols.discard(symbol.upper())
+            return {
+                "type": "intent_recovery_filled_closed",
+                "symbol": symbol,
+                "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 已成交但交易所已无 {symbol} 持仓（疑似已止损/止盈平仓），未补挂孤儿止损、未建幻影持仓记录",
+            }
+        close_side = "sell" if side == "LONG" else "buy"
+        existing_sls: list[dict[str, Any]] = []
+        try:
+            open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
+            existing_sls = [o for o in open_orders if self._is_sl_order(o, close_side)]
+        except Exception:
+            existing_sls = []
+
+        sl_id = str(existing_sls[0].get("id") or "") if existing_sls else ""
+        tp_id = ""
+        if not existing_sls:
+            # Mark price for breach check; fall back to fill price.
+            ref_px = fill_px
+            try:
+                tk = await exchange.fetch_ticker(ccxt_sym)
+                ref_px = float(tk.get("last") or tk.get("mark") or fill_px)
+            except Exception:
+                pass
+            try:
+                sl_id, tp_id, sl_px = await self._attach_sl_tp_orders(
+                    exchange, settings, ccxt_sym, side, qty, sl_px, tp1_px, tp2_px,
+                    ref_price=ref_px, ref_id=client_order_id,
+                )
+            except Exception as sl_exc:
+                closed = await self._emergency_close_position(
+                    exchange, ccxt_sym, side, qty, ref=client_order_id
+                )
+                if closed:
+                    await self.db.update_order_intent(
+                        client_order_id, "SL_FAILED_EMERGENCY_CLOSED", error_msg=str(sl_exc)[:300]
+                    )
+                    for row in open_rows:
+                        await self.db.update_position(
+                            row["id"], status="CLOSED", remaining_qty=0.0, unrealized_pnl=0.0,
+                            close_reason="启动恢复补挂止损失败，紧急平仓", closed_at=utc_now_iso(),
+                        )
+                    self._unresolved_symbols.discard(symbol.upper())
+                    return {
+                        "type": "intent_recovery_emergency_close",
+                        "symbol": symbol,
+                        "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 已成交但补挂止损失败（{sl_exc}），已紧急平仓避免裸奔",
+                    }
+                await self.db.update_order_intent(
+                    client_order_id, "SL_FAILED_EMERGENCY_CLOSE_FAILED", error_msg=str(sl_exc)[:300]
+                )
+                if not open_rows:
+                    await self._create_recovered_position(
+                        mode, symbol, side, payload, fill_px, qty, lev, sl_px, tp1_px, tp2_px, ex_oid, "", ""
+                    )
+                self._unresolved_symbols.add(symbol.upper())
+                return {
+                    "type": "intent_recovery_emergency_close_failed",
+                    "symbol": symbol,
+                    "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 已成交、补挂止损失败且紧急平仓也失败，{symbol} 仓位仍裸奔，已禁止新开仓并告警，请立即人工处理",
+                }
+
+        if not open_rows:
+            await self._create_recovered_position(
+                mode, symbol, side, payload, fill_px, qty, lev, sl_px, tp1_px, tp2_px, ex_oid, sl_id, tp_id
+            )
+        elif sl_id and not open_rows[0].get("exchange_sl_id"):
+            await self.db.update_position(open_rows[0]["id"], exchange_sl_id=sl_id)
+        await self.db.update_order_intent(client_order_id, "FILLED_PROTECTED", exchange_order_id=ex_oid)
+        self._unresolved_symbols.discard(symbol.upper())
+        return {
+            "type": "intent_recovery_protected",
+            "symbol": symbol,
+            "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 已成交，已确认硬止损 SL={sl_px:g} 并补建/确认本地持仓记录",
+        }
+
+    async def _create_recovered_position(
+        self,
+        mode: str,
+        symbol: str,
+        side: str,
+        payload: dict[str, Any],
+        fill_px: float,
+        qty: float,
+        lev: float,
+        sl_px: float,
+        tp1_px: float,
+        tp2_px: float,
+        ex_oid: str,
+        sl_id: str,
+        tp_id: str,
+    ) -> int:
+        return await self.db.create_position(
+            {
+                "mode": mode,
+                "symbol": symbol,
+                "side": side,
+                "strategy": payload.get("strategy") or "RECOVERED_INTENT",
+                "regime": payload.get("regime") or "UNKNOWN",
+                "status": "OPEN",
+                "entry_price": fill_px,
+                "mark_price": fill_px,
+                "peak_price": fill_px,
+                "quantity": qty,
+                "remaining_qty": qty,
+                "notional_usdt": float(payload.get("notional_usdt") or round(qty * fill_px, 2)),
+                "margin_usdt": float(payload.get("margin_usdt") or round(qty * fill_px / max(lev, 1.0), 2)),
+                "leverage": lev,
+                "stop_loss": sl_px,
+                "initial_stop_loss": sl_px,
+                "tp1_price": tp1_px,
+                "tp2_price": tp2_px,
+                "risk_usdt": float(payload.get("risk_usdt") or 0.0),
+                "rr_ratio": float(payload.get("rr_ratio") or 0.0),
+                "decision_id": payload.get("decision_id"),
+                "exchange_order_id": ex_oid,
+                "exchange_sl_id": sl_id,
+                "exchange_tp_id": tp_id,
+                "opened_at": utc_now_iso(),
+            }
+        )

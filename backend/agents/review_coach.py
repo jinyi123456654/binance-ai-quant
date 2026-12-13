@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from backend.agents.llm_client import UnifiedLLMClient, llm_client
+from backend.agents.schemas import ReviewCoachSchema
 from backend.config import AppSettings
 from backend.market.binance_data import BinanceMarketClient
 from backend.market.indicators import summarize_timeframe
@@ -143,16 +145,60 @@ class PostTradeCoach:
         }
 
         route = settings.llm.routes.get("risk_challenger") or settings.llm.routes["chief_trader"]
+        user_prompt = json.dumps(payload, ensure_ascii=False, indent=2)
+        # Pass schema/role/budget when the client supports them (real client does;
+        # legacy test doubles with a 4-arg call_json keep working -- output is
+        # still schema-validated below either way).
+        call_kwargs: dict[str, Any] = {}
+        try:
+            params = inspect.signature(self.client.call_json).parameters
+            if "response_schema" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                call_kwargs = {
+                    "response_schema": ReviewCoachSchema,
+                    "role": "review_coach",
+                    "daily_token_budget": settings.trading.daily_token_budget,
+                }
+        except (TypeError, ValueError):
+            call_kwargs = {}
         res = await self.client.call_json(
-            settings.llm,
-            route,
-            REVIEW_COACH_SYSTEM,
-            json.dumps(payload, ensure_ascii=False, indent=2),
+            settings.llm, route, REVIEW_COACH_SYSTEM, user_prompt, **call_kwargs
         )
-        data = res["data"]
+        raw_data = res["data"] if isinstance(res.get("data"), dict) else {}
+
+        # P1 fail-closed: degraded/parse_error/schema-invalid output, or an empty
+        # actionable_rule, must NOT inject any rule into lesson memory. The old
+        # code fabricated a default rule ("坚持顺势...") on garbage -- removed.
+        degraded = bool(raw_data.get("degraded") or raw_data.get("parse_error"))
+        data: dict[str, Any] = {}
+        if not degraded:
+            try:
+                data = ReviewCoachSchema.model_validate(raw_data).model_dump()
+            except Exception as exc:
+                logger.error("REVIEW COACH SCHEMA INVALID (%s) -- no rule will be injected", exc)
+                degraded = True
+        if degraded or not str(data.get("actionable_rule", "")).strip():
+            logger.error(
+                "REVIEW COACH DEGRADED for %s -- skipping lesson rule injection (skip_lesson_update=True)", sym
+            )
+            return {
+                "summary": (
+                    f"【AI复盘降级·未生成铁律】{sym} {side} {lev:.0f}x"
+                    f"（持仓{_format_duration(hold_mins)}，ROI {roi_pct:+.1f}%，{pnl:+.2f} USDT）"
+                    "｜模型输出解析失败，已 fail-closed 跳过复盘铁律注入，保留原记录"
+                ),
+                "data": {**raw_data, "degraded": True, "actionable_rule": ""},
+                "degraded": True,
+                # Hook for engine owner: honour this flag and do NOT overwrite the
+                # stored lesson with the degraded summary above.
+                "skip_lesson_update": True,
+                "model": f"{res['provider']}/{res['model']}",
+                "token_usage": res.get("usage", {}),
+            }
         root_cause = str(data.get("root_cause", "")).strip() or "盘面结构演变"
         mistake = str(data.get("mistake_or_risk", "")).strip()
-        rule = str(data.get("actionable_rule", "")).strip() or "坚持顺势结构入场并严守止损"
+        rule = str(data.get("actionable_rule", "")).strip()
         tags = data.get("tags") if isinstance(data.get("tags"), list) else []
         tag_str = f" [{'/'.join(str(t) for t in tags[:3])}]" if tags else ""
 
@@ -166,5 +212,8 @@ class PostTradeCoach:
         return {
             "summary": summary,
             "data": data,
+            "degraded": False,
+            "skip_lesson_update": False,
             "model": f"{res['provider']}/{res['model']}",
+            "token_usage": res.get("usage", {}),
         }

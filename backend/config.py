@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -17,6 +20,8 @@ DB_FILE = DATA_DIR / "trading.db"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CHARTS_DIR.mkdir(parents=True, exist_ok=True)
+
+logger = logging.getLogger(__name__)
 
 
 class AgentModelRoute(BaseModel):
@@ -46,6 +51,27 @@ class RiskConfig(BaseModel):
     btc_trend_guard_enabled: bool = True
     symbol_loss_cooldown_hours: float = Field(default=4.0, ge=0.0, le=48.0)
     volatility_auto_deleverage: bool = True
+    # Volatility exposure filter: DEFAULT OFF (code retained for traceability).
+    # Holdout evidence (BTC/ETH trend, 2020-2023, frozen spec): scaling tiers
+    # 0.5/0.7/0.85 gave Calmar 0.918/0.938/0.951 vs baseline 0.965 —
+    # monotonic in scaling strength and all below baseline, so the optimal
+    # scaling is 0 (not scaling). Max DD was unchanged (-20.65%), terminal
+    # equity fell monotonically, and high-vol entries were net profitable
+    # (+128.12U), so scaling only surrendered profit. The in-sample
+    # 2024-2026 improvement (+117U) did not replicate out of sample.
+    # Do not re-enable without new out-of-sample evidence.
+    vol_exposure_filter_enabled: bool = False
+    vol_exposure_percentile: float = Field(default=80.0, ge=50.0, le=99.0)
+    vol_exposure_risk_factor: float = Field(default=0.5, ge=0.1, le=1.0)
+    # Extreme-vol leverage cap: mechanical safety constraint, NOT a
+    # statistically validated optimization and NOT position scaling. Only
+    # binds in extreme states (vol14 >= own 365d 90th percentile) as a
+    # step-wise leverage ceiling, to limit gap-through-stop losses
+    # (tail diagnosis: worst trade -1.492R from gaps). Must never be used
+    # for continuous position-size adjustment.
+    vol_leverage_cap_enabled: bool = True
+    vol_leverage_cap_percentile: float = Field(default=90.0, ge=80.0, le=99.0)
+    vol_leverage_cap_max: float = Field(default=2.0, ge=1.0, le=10.0)
     funding_guard_enabled: bool = True
     macro_blackout_enabled: bool = True
     macro_blackout_minutes: int = Field(default=30, ge=5, le=120)
@@ -452,6 +478,28 @@ def mask_secret(value: str) -> str:
     return f"{value[:4]}****{value[-4:]}"
 
 
+# Pre-afe5b8d RiskConfig defaults were the aggressive preset values below.
+# An existing settings.json still carrying them (preset "aggressive", the old
+# default preset) almost certainly never made an explicit risk choice, so
+# those fields are migrated to the conservative defaults on load. Fields the
+# user changed to any other value, and non-"aggressive" presets (custom /
+# system profiles / extreme), are left untouched and only warned about.
+LEGACY_AGGRESSIVE_RISK_DEFAULTS: dict[str, float] = {
+    "risk_per_trade_pct": 3.0,
+    "max_leverage": 10.0,
+    "max_open_positions": 5,
+    "max_same_dir_risk_pct": 10.0,
+    "daily_loss_limit_pct": 8.0,
+}
+CONSERVATIVE_RISK_VALUES: dict[str, float] = {
+    "risk_per_trade_pct": 1.5,
+    "max_leverage": 3.0,
+    "max_open_positions": 3,
+    "max_same_dir_risk_pct": 4.5,
+    "daily_loss_limit_pct": 4.0,
+}
+
+
 class ConfigManager:
     """Thread-safe configuration loader and saver with environment overrides."""
 
@@ -463,17 +511,75 @@ class ConfigManager:
         import secrets as _secrets
 
         data: dict[str, Any] = {}
-        if self.path.exists():
+        file_existed = self.path.exists()
+        if file_existed:
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
             except Exception:
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
+            self._migrate_legacy_risk_defaults(data)
         settings = AppSettings.model_validate(data)
+        if file_existed:
+            self._warn_non_conservative_risk(settings)
         if not settings.security.auth_secret:
             settings.security.auth_secret = _secrets.token_hex(32)
         self._apply_env_defaults(settings)
         self._save(settings)
         return settings
+
+    def _migrate_legacy_risk_defaults(self, data: dict[str, Any]) -> None:
+        risk = data.get("risk")
+        if not isinstance(risk, dict):
+            return
+        # Only the old default preset (or a missing preset) is eligible;
+        # explicit custom/profile/extreme choices are never rewritten.
+        if risk.get("preset") not in (None, "aggressive"):
+            return
+        migrated: dict[str, tuple[Any, Any]] = {}
+        for field, legacy_val in LEGACY_AGGRESSIVE_RISK_DEFAULTS.items():
+            val = risk.get(field)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val == legacy_val:
+                migrated[field] = (val, CONSERVATIVE_RISK_VALUES[field])
+        if not migrated:
+            return
+        # Timestamped backup of the pre-migration file before any rewrite.
+        backup = self.path.with_name(
+            f"{self.path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+        )
+        try:
+            shutil.copy2(self.path, backup)
+        except OSError as exc:
+            logger.warning("⚠️ 旧风控默认值迁移前备份失败 (%s): %s", backup, exc)
+            backup = None  # type: ignore[assignment]
+        for field, (_old, new_val) in migrated.items():
+            risk[field] = new_val
+        all_conservative = all(
+            risk.get(f, v) == v for f, v in CONSERVATIVE_RISK_VALUES.items()
+        )
+        risk["preset"] = "conservative" if all_conservative else "custom"
+        logger.warning(
+            "⚠️⚠️ 风控配置迁移：settings.json 仍为旧版激进默认值，已迁移 %s；"
+            "原文件备份于 %s。如确需激进参数，请在后台显式重新设置。",
+            ", ".join(f"{f}: {old} -> {new}" for f, (old, new) in migrated.items()),
+            backup,
+        )
+
+    @staticmethod
+    def _warn_non_conservative_risk(settings: AppSettings) -> None:
+        over = {
+            f: getattr(settings.risk, f)
+            for f, cap in CONSERVATIVE_RISK_VALUES.items()
+            if getattr(settings.risk, f) > cap
+        }
+        if over:
+            logger.warning(
+                "⚠️⚠️ 当前风控参数高于保守默认值（未自动修改，请确认是显式选择）: %s"
+                "（保守值: %s）",
+                ", ".join(f"{f}={v}" for f, v in over.items()),
+                ", ".join(f"{f}={v}" for f, v in CONSERVATIVE_RISK_VALUES.items()),
+            )
 
     def _apply_env_defaults(self, s: AppSettings) -> None:
         from backend.auth import hash_password
@@ -495,7 +601,20 @@ class ConfigManager:
             val = os.environ.get(env_key, "").strip()
             if val and not getattr(getattr(s, section), field):
                 setattr(getattr(s, section), field, val)
+        from backend.auth import MIN_PASSWORD_LENGTH
+
         env_pw = os.environ.get("DASHBOARD_PASSWORD", "").strip()
+        if env_pw and len(env_pw) < MIN_PASSWORD_LENGTH:
+            # Short env password is treated as NO password: the dashboard
+            # then only binds localhost (resolve_bind_host). Never hash a
+            # brute-forceable password and call the deployment protected.
+            logger.warning(
+                "⚠️⚠️ SECURITY: 环境变量 DASHBOARD_PASSWORD 长度不足 %d 位，已忽略并视为未设置密码"
+                "（控制台将仅绑定 127.0.0.1）。请设置 >=%d 位强密码后重启。",
+                MIN_PASSWORD_LENGTH,
+                MIN_PASSWORD_LENGTH,
+            )
+            env_pw = ""
         if env_pw and not s.security.dashboard_password_hash:
             s.security.dashboard_password_hash = hash_password(env_pw)
 

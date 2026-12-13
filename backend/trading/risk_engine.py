@@ -2,13 +2,79 @@
 
 from __future__ import annotations
 
+import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from backend.config import AppSettings
 
+logger = logging.getLogger(__name__)
+
 BREAKEVEN_FEE_BUFFER = 0.0018
+
+# P1 confidence gate: entries below this are rejected. Engine call paths today
+# (the only production callers of audit_decision):
+#   1. committee chief decision -- confidence from ChiefDecisionSchema, plus
+#      challenger/news/whitelist audit params and decision_source="committee"
+#      stamped by TradingCommittee;
+#   2. indicator-direct -- engine sets confidence=round(final_score);
+#   3. guardian FLIP reverse -- confidence>=80 enforced in engine.
+# Missing/None confidence on the committee path (identified by those markers)
+# is rejected fail-closed. An explicit indicator-direct decision
+# (indicator_direct=True or an indicator strategy name) outside the committee
+# path is exempt when it carries no score, since it legitimately has a signal
+# score instead of an LLM confidence. A missing confidence with NO path markers
+# at all only occurs in legacy direct calls/unit fixtures -- it is flagged in
+# checks but not blocked (hook: once fixtures/callers all stamp their source,
+# tighten this to reject).
+MIN_ENTRY_CONFIDENCE = 60
+
+# P1 TP-distance cap for RR: TP1/TP2 reward distance counted toward RR is capped
+# at this multiple of SL distance, so RR cannot be gamed by pushing TP2 (or TP1)
+# arbitrarily far. The actual TP prices in the sized order are unchanged.
+MAX_TP_DISTANCE_R_MULTIPLE = 5.0
+
+# P1 per-trade margin cap in risk_based sizing (fixed_margin mode is governed by
+# fixed_margin_pct + the single-trade risk hard cap instead).
+MAX_MARGIN_PCT_EQUITY = 25.0
+
+# Volatility exposure filter: vol14 = stdev of last 14 daily returns
+# (completed UTC days only; callers pass completed daily closes). The latest
+# vol14 is ranked against its own past-365d vol14 distribution. Needs
+# 365 + 14 completed daily closes for a full window; anything less returns
+# None and the filter does not reduce risk (fail-safe, logged by caller).
+VOL_FILTER_WINDOW_DAYS = 365
+VOL_FILTER_VOL_DAYS = 14
+
+
+def vol14_percentile(daily_closes: list[float] | None) -> float | None:
+    """Percentile (0-100) of latest vol14 within its past-365d distribution.
+
+    Returns None when history is insufficient or degenerate. Never raises.
+    """
+    if not daily_closes:
+        return None
+    closes = [float(c) for c in daily_closes if c and float(c) > 0]
+    need = VOL_FILTER_WINDOW_DAYS + VOL_FILTER_VOL_DAYS
+    if len(closes) < need:
+        return None
+    closes = closes[-need:]
+    rets = [closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes))]
+    vols: list[float] = []
+    for end in range(VOL_FILTER_VOL_DAYS, len(rets) + 1):
+        window = rets[end - VOL_FILTER_VOL_DAYS : end]
+        mean = sum(window) / len(window)
+        var = sum((r - mean) ** 2 for r in window) / (len(window) - 1)
+        vols.append(math.sqrt(var))
+    if len(vols) < VOL_FILTER_WINDOW_DAYS:
+        return None
+    vols = vols[-VOL_FILTER_WINDOW_DAYS:]
+    latest = vols[-1]
+    rank = sum(1 for v in vols if v <= latest)
+    return rank / len(vols) * 100.0
+
 
 INDICATOR_STRATEGIES = frozenset(
     {
@@ -122,6 +188,7 @@ class RiskEngine:
         allowed_symbols: list[str] | set[str] | None = None,
         challenger_risk_level: str | None = None,
         news_macro_regime: str | None = None,
+        daily_closes: list[float] | None = None,
     ) -> RiskAuditResult:
         risk = settings.risk
         trading = settings.trading
@@ -297,11 +364,13 @@ class RiskEngine:
                     rejection_reason=f"突发新闻高危否决：macro_regime={nm_reg}，禁止开仓",
                 )
 
-        # 2B. Fail-closed Data Source Gate (block synthetic data always; block non-fapi in live/testnet)
-        if data_source is not None:
-            src = str(data_source).strip().lower()
+        # 2B. Fail-closed Data Source Gate: missing source = unavailable = reject.
+        # Sole exception: explicit demo decision in paper mode on synthetic data.
+        if True:
+            src = str(data_source).strip().lower() if data_source else "unavailable"
             is_live_mode = trading.mode in ("live", "testnet")
-            src_blocked = (src in ("synthetic_demo", "unavailable", "")) or (is_live_mode and src != "binance_fapi")
+            demo_paper = trading.mode == "paper" and bool(decision.get("demo_mode"))
+            src_blocked = (src in ("unavailable", "")) or (src == "synthetic_demo" and not demo_paper) or (is_live_mode and src != "binance_fapi")
             if not add_check(
                 "数据源完整性校验",
                 not src_blocked,
@@ -433,6 +502,58 @@ class RiskEngine:
             if not add_check("极端费率与结算窗口避险", not funding_blocked, fr_desc):
                 return RiskAuditResult(approved=False, checks=checks, rejection_reason=fr_desc)
 
+        # 3D. Confidence gate (P1, fail-closed; after veto checks, before sizing)
+        _conf_raw = decision.get("confidence")
+        _is_committee_path = (
+            challenger_risk_level is not None
+            or news_macro_regime is not None
+            or allowed_symbols is not None
+            or str(decision.get("decision_source", "")).lower() == "committee"
+        )
+        _is_indicator_direct = bool(decision.get("indicator_direct")) or (
+            str(decision.get("selected_strategy") or "").upper().strip() in INDICATOR_STRATEGIES
+        )
+        _conf_val: float | None
+        try:
+            _conf_val = float(_conf_raw) if _conf_raw is not None and _conf_raw != "" else None
+            if _conf_val is not None and _conf_val != _conf_val:  # NaN
+                _conf_val = None
+        except (TypeError, ValueError):
+            _conf_val = None
+        if _conf_val is None:
+            if _is_committee_path:
+                add_check("信心门槛", False, "委员会路径 confidence 缺失/无效，fail-closed 拒绝开仓")
+                return RiskAuditResult(
+                    approved=False,
+                    checks=checks,
+                    rejection_reason="委员会路径 confidence 缺失/无效，fail-closed 拒绝开仓（必须给出 >=60 的信心）",
+                )
+            if _is_indicator_direct:
+                add_check(
+                    "信心门槛",
+                    True,
+                    "指标直驱无 LLM confidence，显式豁免（engine 实际传入 final_score 时仍按分数门控）",
+                )
+            else:
+                # No path markers: legacy direct call / unit fixture only; every
+                # production engine path supplies confidence or committee markers.
+                add_check(
+                    "信心门槛",
+                    True,
+                    "⚠ confidence 缺失且无路径标记（旧式直接调用），未拦截；生产路径均传 confidence/委员会标记",
+                )
+        elif not add_check(
+            "信心门槛",
+            _conf_val >= MIN_ENTRY_CONFIDENCE,
+            f"confidence {_conf_val:g} / 门槛 >= {MIN_ENTRY_CONFIDENCE}",
+        ):
+            return RiskAuditResult(
+                approved=False,
+                checks=checks,
+                rejection_reason=f"confidence {_conf_val:g} < {MIN_ENTRY_CONFIDENCE}，拒绝开仓",
+            )
+
+
         # 4. Price Geometry & Stop-Loss Distance Validation
         order_type = str(decision.get("order_type", "LIMIT")).upper()
         if order_type not in ("MARKET", "LIMIT"):
@@ -483,7 +604,26 @@ class RiskEngine:
         min_sl_pct = atr_1h_pct * risk.min_sl_atr_multiple if atr_1h_pct > 0 else 0.3
         is_fixed_margin = risk.position_sizing_mode == "fixed_margin"
 
-        effective_fixed_lev = float(risk.fixed_leverage)
+        # Vol percentile computed once; used by exposure filter (default off)
+        # and extreme-vol leverage cap (step-wise safety ceiling only).
+        vol_pct: float | None = None
+        if risk.vol_exposure_filter_enabled or risk.vol_leverage_cap_enabled:
+            vol_pct = vol14_percentile(daily_closes)
+        effective_max_lev = float(risk.max_leverage)
+        vol_cap_triggered = (
+            risk.vol_leverage_cap_enabled
+            and vol_pct is not None
+            and vol_pct >= risk.vol_leverage_cap_percentile
+        )
+        if vol_cap_triggered:
+            effective_max_lev = min(effective_max_lev, float(risk.vol_leverage_cap_max))
+            add_check(
+                "极端波动杠杆上限",
+                True,
+                f"vol14 处于自身365日 {vol_pct:.1f} 分位 >= {risk.vol_leverage_cap_percentile:.0f}，"
+                f"杠杆上限阶梯降至 {effective_max_lev:.0f}x（机械性安全约束，防跳空穿止损，非仓位缩放）",
+            )
+        effective_fixed_lev = min(float(risk.fixed_leverage), float(risk.vol_leverage_cap_max)) if vol_cap_triggered else float(risk.fixed_leverage)
         if is_fixed_margin:
             # Continuous Carver volatility scaling: keep fixed margin untouched, smoothly reduce leverage when 1H ATR% > 1.9%
             if risk.volatility_auto_deleverage and atr_1h_pct > 1.9:
@@ -524,9 +664,20 @@ class RiskEngine:
                 )
 
         # 5. Strict Weighted Risk-Reward Ratio Check (never silently push TP2 to force approval)
-        weighted_tp = tp1 * risk.tp1_close_ratio + tp2 * (1.0 - risk.tp1_close_ratio)
-        reward_dist = abs(weighted_tp - entry)
+        # P1: cap each TP leg's counted reward distance at MAX_TP_DISTANCE_R_MULTIPLE
+        # x SL distance. Pushing TP2 (or TP1) far away no longer inflates RR.
         risk_dist = abs(entry - sl)
+        tp_cap_dist = MAX_TP_DISTANCE_R_MULTIPLE * risk_dist
+        tp1_reward = min(abs(tp1 - entry), tp_cap_dist)
+        tp2_reward = min(abs(tp2 - entry), tp_cap_dist)
+        if abs(tp2 - entry) > tp_cap_dist or abs(tp1 - entry) > tp_cap_dist:
+            add_check(
+                "TP距离封顶",
+                True,
+                f"TP1/TP2 计入盈亏比的距离已封顶为 {MAX_TP_DISTANCE_R_MULTIPLE:g} 倍止损距离"
+                f"（TP1 {abs(tp1 - entry):g}->{tp1_reward:g}, TP2 {abs(tp2 - entry):g}->{tp2_reward:g}）",
+            )
+        reward_dist = tp1_reward * risk.tp1_close_ratio + tp2_reward * (1.0 - risk.tp1_close_ratio)
         rr_ratio = round(reward_dist / max(risk_dist, 1e-9), 2)
         if not add_check(
             "最低盈亏比门槛",
@@ -543,9 +694,48 @@ class RiskEngine:
         fee_and_slip_buffer = (trading.taker_fee_rate * 2.0) + (trading.slippage_bps / 10000.0)
         effective_sl_frac = (sl_dist_pct / 100.0) + fee_and_slip_buffer
 
+        # Volatility exposure filter (risk regulator, not alpha): latest
+        # completed-day vol14 at/above its own past-365d percentile threshold
+        # => scale per-trade risk down. Insufficient history => no reduction
+        # (fail-safe). Factor capped at 1.0: never increases risk.
+        vol_factor = 1.0
+        if risk.vol_exposure_filter_enabled:
+            if vol_pct is None:
+                logger.warning(
+                    "波动率降暴露过滤器: %s 日线历史不足 %d 根，未降暴露",
+                    symbol,
+                    VOL_FILTER_WINDOW_DAYS + VOL_FILTER_VOL_DAYS,
+                )
+                add_check(
+                    "波动率降暴露过滤器",
+                    True,
+                    "日线历史不足，未降暴露（fail-safe）",
+                )
+            elif vol_pct >= risk.vol_exposure_percentile:
+                vol_factor = min(1.0, float(risk.vol_exposure_risk_factor))
+                logger.info(
+                    "波动率降暴露过滤器触发: %s vol14分位 %.1f >= %.0f，单笔风险 x%.2f",
+                    symbol,
+                    vol_pct,
+                    risk.vol_exposure_percentile,
+                    vol_factor,
+                )
+                add_check(
+                    "波动率降暴露过滤器",
+                    True,
+                    f"vol14 处于自身365日 {vol_pct:.1f} 分位 >= {risk.vol_exposure_percentile:.0f}，"
+                    f"单笔风险降至 {vol_factor:.0%}（风险调节器，非 alpha）",
+                )
+            else:
+                add_check(
+                    "波动率降暴露过滤器",
+                    True,
+                    f"vol14 处于自身365日 {vol_pct:.1f} 分位 < {risk.vol_exposure_percentile:.0f}，不降暴露",
+                )
+
         if is_fixed_margin:
             leverage = effective_fixed_lev
-            margin_required = equity * (risk.fixed_margin_pct / 100.0)
+            margin_required = equity * (risk.fixed_margin_pct / 100.0) * vol_factor
             if margin_required > available_balance * 0.92:
                 margin_required = available_balance * 0.90
             notional = margin_required * leverage
@@ -565,18 +755,31 @@ class RiskEngine:
                     ),
                 )
         else:
-            target_risk_usdt = equity * (risk.risk_per_trade_pct / 100.0)
+            target_risk_usdt = equity * (risk.risk_per_trade_pct / 100.0) * vol_factor
             raw_notional = target_risk_usdt / max(effective_sl_frac, 1e-6)
-            max_notional_by_leverage = equity * risk.max_leverage
+            max_notional_by_leverage = equity * effective_max_lev
             notional = min(raw_notional, max_notional_by_leverage)
 
             raw_lev = notional / max(equity * 0.25, 1.0)
-            leverage = float(min(risk.max_leverage, max(1.0, round(raw_lev + 0.49))))
+            leverage = float(min(effective_max_lev, max(1.0, round(raw_lev + 0.49))))
             margin_required = notional / leverage
+            # P1 per-trade margin cap: with tight SL + low max_leverage the raw
+            # sizing above could demand most of equity as margin. Cap margin at
+            # MAX_MARGIN_PCT_EQUITY and shrink notional (risk shrinks with it).
+            margin_cap = equity * (MAX_MARGIN_PCT_EQUITY / 100.0)
+            if margin_required > margin_cap:
+                add_check(
+                    "单笔保证金上限",
+                    True,
+                    f"保证金 ${margin_required:,.2f} 超过权益 {MAX_MARGIN_PCT_EQUITY:g}% 上限，"
+                    f"已缩仓至 ${margin_cap:,.2f}",
+                )
+                margin_required = margin_cap
+                notional = margin_required * leverage
             if margin_required > available_balance * 0.90:
                 margin_required = available_balance * 0.85
                 notional = margin_required * leverage
-            projected_trade_risk_usdt = target_risk_usdt
+            projected_trade_risk_usdt = min(target_risk_usdt, notional * effective_sl_frac)
 
         same_dir_risk_usdt = sum(
             float(p.get("risk_usdt") or 0.0) for p in open_positions if p["side"] == side
@@ -630,6 +833,8 @@ class RiskEngine:
             "leverage": leverage,
             "risk_usdt": actual_risk_usdt,
             "rr_ratio": rr_ratio,
+            "vol14_percentile": round(vol_pct, 1) if vol_pct is not None else None,
+            "vol_risk_factor": vol_factor,
         }
         return RiskAuditResult(approved=True, checks=checks, sized_order=sized_order)
 

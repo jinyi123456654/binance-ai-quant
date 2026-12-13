@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import time
 
@@ -18,6 +19,27 @@ def resolve_bind_host(has_password: bool, requested_host: str | None = None) -> 
         return "127.0.0.1"
     host = (requested_host or "").strip()
     return host or "0.0.0.0"
+
+
+def is_localhost_host(host: str | None) -> bool:
+    """True only for loopback binds; unknown/empty/wildcard hosts are NOT localhost (fail-closed)."""
+    h = (host or "").strip().strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def can_clear_password(bind_host: str | None) -> bool:
+    """Password lock may only be cleared when bound to localhost.
+
+    On a non-localhost bind, clearing via API would leave a public dashboard
+    unauthenticated until restart (and forever if the process manager keeps
+    the wide bind), so it is rejected outright.
+    """
+    return is_localhost_host(bind_host)
 
 
 def hash_password(password: str) -> str:
