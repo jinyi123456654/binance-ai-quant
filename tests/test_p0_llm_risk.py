@@ -408,3 +408,63 @@ def test_risk_based_margin_cap():
     assert res.approved is True
     assert res.sized_order["margin_usdt"] <= 1000.0 * MAX_MARGIN_PCT_EQUITY / 100.0 + 0.01
     assert any(c["name"] == "单笔保证金上限" for c in res.checks)
+
+
+# ---------------------------------------------------------------- retired DeepSeek model names
+def test_retired_deepseek_models_migrated_on_load(tmp_path):
+    """deepseek-chat/reasoner retired 2026-07-24; saved settings migrate to live IDs."""
+    from backend.config import ConfigManager
+
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "llm": {"routes": {
+            "technical_vision": {"provider": "deepseek", "model": "deepseek-chat"},
+            "chief_trader": {"provider": "deepseek", "model": "deepseek-reasoner"},
+            "news_macro": {"provider": "gemini", "model": "gemini-2.5-flash-lite"},
+        }},
+    }), encoding="utf-8")
+    mgr = ConfigManager(path=path)
+    routes = mgr.settings.llm.routes
+    assert routes["technical_vision"].model == "deepseek-flash"
+    assert routes["chief_trader"].model == "deepseek-v4-pro"
+    assert routes["news_macro"].model == "gemini-2.5-flash-lite"  # untouched
+    assert list(tmp_path.glob("settings.json.bak-*"))  # backup written
+
+
+def test_validate_deepseek_live_model_names(tmp_path):
+    from backend.agents.llm_client import LLMCallError, UnifiedLLMClient
+
+    async def _run():
+        client = UnifiedLLMClient(budget_path=tmp_path / "budget.json")
+
+        class Resp:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"data": [{"id": "deepseek-flash"}, {"id": "deepseek-v4-pro"}]}
+
+        async def fake_get(url, **_kw):
+            return Resp()
+
+        client._client.get = fake_get
+        cfg = LLMConfig(
+            deepseek_api_key="sk-test",
+            routes={
+                "technical_vision": AgentModelRoute(provider="deepseek", model="deepseek-flash"),
+                "chief_trader": AgentModelRoute(provider="deepseek", model="deepseek-v4-pro"),
+            },
+        )
+        result = await client.validate_configured_models(cfg)
+        assert result["ok"] is True
+
+        # Retired name still fails closed, and the error lists available models.
+        bad = LLMConfig(
+            deepseek_api_key="sk-test",
+            routes={"chief_trader": AgentModelRoute(provider="deepseek", model="deepseek-reasoner")},
+        )
+        with pytest.raises(LLMCallError, match="deepseek-flash"):
+            await client.validate_configured_models(bad)
+        await client.close()
+
+    asyncio.run(_run())

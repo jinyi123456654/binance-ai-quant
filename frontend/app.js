@@ -54,7 +54,7 @@ const AGENT_META = [
 
 const MODEL_SUGGESTIONS = {
   gemini: ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
-  deepseek: ["deepseek-chat", "deepseek-reasoner"],
+  deepseek: ["deepseek-flash", "deepseek-v4-pro"],
   openrouter: [
     "google/gemini-2.5-flash-lite",
     "google/gemini-2.5-flash",
