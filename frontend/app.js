@@ -942,6 +942,8 @@ function hydrateSettingsForms(s) {
   if (rInt) rInt.value = t.radar_interval_minutes ?? 15;
   document.getElementById("committee_interval_minutes").value = t.committee_interval_minutes;
   document.getElementById("limit_order_expiry_hours").value = t.limit_order_expiry_hours;
+  const dtb = document.getElementById("daily_token_budget");
+  if (dtb) dtb.value = t.daily_token_budget ?? 0;
   const aggSel = document.getElementById("ai_aggression");
   if (aggSel) aggSel.value = t.ai_aggression || "active";
   const indMode = document.getElementById("indicator_execution_mode");
@@ -1310,6 +1312,7 @@ document.addEventListener("DOMContentLoaded", () => {
       radar_interval_minutes: Number(document.getElementById("radar_interval_minutes")?.value || 15),
       committee_interval_minutes: Number(document.getElementById("committee_interval_minutes").value),
       limit_order_expiry_hours: Number(document.getElementById("limit_order_expiry_hours").value),
+      daily_token_budget: Math.max(0, Number(document.getElementById("daily_token_budget")?.value || 0)),
       ai_aggression: document.getElementById("ai_aggression")?.value || "active",
       indicator_engine_enabled: Boolean(document.getElementById("indicator_engine_enabled")?.checked),
       regime_filter_enabled: Boolean(document.getElementById("regime_filter_enabled")?.checked),
