@@ -1627,7 +1627,12 @@ class TradingEngine:
             except Exception as exc:
                 logger.error("Token budget ledger unreadable, fail-closed: %s", exc)
                 return await self._committee_skipped("Token 预算账本读取失败，fail-closed 跳过本轮 AI 会诊", trigger_type)
-            if not demo_mode and self._daily_tokens_used >= settings.trading.daily_token_budget:
+            # daily_token_budget <= 0 means uncapped (usage still recorded).
+            if (
+                not demo_mode
+                and settings.trading.daily_token_budget > 0
+                and self._daily_tokens_used >= settings.trading.daily_token_budget
+            ):
                 msg = f"今日 LLM Token 消耗已达上限 ({self._daily_tokens_used}/{settings.trading.daily_token_budget})，自动熔断跳过本轮 AI 会诊"
                 logger.warning(msg)
                 return await self._committee_skipped(msg, trigger_type)

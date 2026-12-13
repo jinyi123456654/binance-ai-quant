@@ -406,7 +406,9 @@ class TradingConfig(BaseModel):
     radar_interval_minutes: int = Field(default=15, ge=5, le=60)
     committee_interval_minutes: int = Field(default=30, ge=10, le=240)
     ai_aggression: Literal["conservative", "balanced", "active"] = "balanced"
-    daily_token_budget: int = Field(default=300_000, ge=10_000, le=5_000_000)
+    # 0 = 不封顶（用户 2026-12-13 明确要求）；>0 时为每日 Token 熔断上限。
+    # 用量账本仍照常记录，只是不再熔断。旧默认值 300_000 在加载时自动迁移为 0。
+    daily_token_budget: int = Field(default=0, ge=0, le=100_000_000)
     committee_min_radar_score: float = Field(default=62.0, ge=0.0, le=100.0)
     committee_timeout_seconds: int = Field(default=90, ge=20, le=300)
     indicator_engine_enabled: bool = True
@@ -521,6 +523,7 @@ class ConfigManager:
                 data = {}
             self._migrate_legacy_risk_defaults(data)
             self._migrate_retired_deepseek_models(data)
+            self._migrate_token_budget_uncapped(data)
         settings = AppSettings.model_validate(data)
         if file_existed:
             self._warn_non_conservative_risk(settings)
@@ -607,6 +610,37 @@ class ConfigManager:
             "⚠️ DeepSeek 模型名迁移：deepseek-chat/reasoner 已于 2026-07-24 退役，"
             "已迁移 %s；原文件备份于 %s。",
             ", ".join(migrated),
+            backup,
+        )
+
+    # Daily token budget is uncapped by default (0 = unlimited) per user
+    # decision 2026-12-13. Saved settings still carrying exactly the old
+    # default 300_000 almost certainly never made an explicit choice, so
+    # migrate that exact value to 0 on load with a backup. Any other value
+    # is an explicit cap and is left untouched. Usage accounting continues
+    # regardless; only the circuit breaker is disabled at 0.
+    LEGACY_TOKEN_BUDGET_DEFAULT = 300_000
+
+    def _migrate_token_budget_uncapped(self, data: dict[str, Any]) -> None:
+        trading = data.get("trading")
+        if not isinstance(trading, dict):
+            return
+        val = trading.get("daily_token_budget")
+        if isinstance(val, bool) or val != self.LEGACY_TOKEN_BUDGET_DEFAULT:
+            return
+        backup = self.path.with_name(
+            f"{self.path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+        )
+        try:
+            shutil.copy2(self.path, backup)
+        except OSError as exc:
+            logger.warning("⚠️ Token 预算迁移前备份失败 (%s): %s", backup, exc)
+            backup = None  # type: ignore[assignment]
+        trading["daily_token_budget"] = 0
+        logger.warning(
+            "⚠️ 每日 Token 预算迁移：旧默认值 %d 已改为 0（不封顶，用量仍记录）；"
+            "原文件备份于 %s。如需封顶，请在后台显式设置正数。",
+            self.LEGACY_TOKEN_BUDGET_DEFAULT,
             backup,
         )
 

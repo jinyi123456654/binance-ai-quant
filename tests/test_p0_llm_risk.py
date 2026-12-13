@@ -149,7 +149,8 @@ def _guardian_with_fake_client(fake_data):
     class FakeClient:
         async def call_json(self, cfg, route, sys_p, user_p, **kw):
             assert kw.get("role") == "position_guardian"
-            assert kw.get("daily_token_budget")  # guardian spend counts toward budget
+            # guardian spend counts toward budget accounting (0 = uncapped, still passed)
+            assert kw.get("daily_token_budget") is not None
             return {"data": fake_data, "provider": "fake", "model": "fake", "usage": {"total_tokens": 7}}
 
     return PositionGuardian(market=None, client=FakeClient())
