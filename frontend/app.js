@@ -1097,7 +1097,7 @@ async function runFullCycle() {
   try {
     const res = await api("/api/actions/full-cycle", { method: "POST" });
     const r = res.result || {};
-    showToast(r.summary || "全流程巡检完成", Boolean(r.llm_error));
+    showToast(r.summary || "全流程巡检完成", Boolean(r.llm_error || r.skipped_reason));
     if (r.session_id) STATE.selectedSessionId = r.session_id;
     await refreshDashboard();
     if (r.session_id) await loadSessions();

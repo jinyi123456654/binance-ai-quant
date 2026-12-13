@@ -1268,6 +1268,19 @@ class TradingEngine:
                 }
             if st == "delegated_to_ai":
                 comm_res = ind_res.get("committee_result") or {}
+                if comm_res.get("skipped"):
+                    reason = comm_res.get("reason") or "未知原因"
+                    return {
+                        "status": "committee_skipped",
+                        "stage": "indicator_ai_confirm",
+                        "universe_size": uni_size,
+                        "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                        "indicator": ind_res,
+                        "committee": comm_res,
+                        "session_id": None,
+                        "skipped_reason": reason,
+                        "summary": f"雷达({uni_size}币)与指标扫描已完成，但 AI 投委会未启动：{reason}",
+                    }
                 return {
                     "status": "committee_completed",
                     "stage": "indicator_ai_confirm",
@@ -1282,6 +1295,19 @@ class TradingEngine:
         # Step 3: Fall through seamlessly to 5-Agent AI Vision Committee using the fresh radar scan
         try:
             comm_res = await self.run_committee_cycle(trigger_type="manual_full", precomputed_scan=scan)
+            if comm_res.get("skipped"):
+                reason = comm_res.get("reason") or "未知原因"
+                return {
+                    "status": "committee_skipped",
+                    "stage": "full_committee",
+                    "universe_size": uni_size,
+                    "radar": {"universe_size": uni_size, "btc_price": scan.get("btc_price", 0.0)},
+                    "indicator": ind_res,
+                    "committee": comm_res,
+                    "session_id": None,
+                    "skipped_reason": reason,
+                    "summary": f"雷达({uni_size}币)与指标扫描已完成，但 AI 投委会未启动：{reason}",
+                }
             return {
                 "status": "committee_completed",
                 "stage": "full_committee",
@@ -1554,6 +1580,26 @@ class TradingEngine:
                 "summary": f"持仓体检完成（{brief}）",
             }
 
+    async def _committee_skipped(self, reason: str, trigger_type: str) -> dict[str, Any]:
+        """Normalized, loudly-reported committee skip.
+
+        Previously skips (token-budget熔断, ledger failure, timeout, score gate)
+        returned a bare {"skipped": True} that run_full_cycle swallowed into a
+        "全流程完成 #None" summary with agents still showing 待命 — indistinguishable
+        from the committee never starting. Every skip now lands in the event log
+        and the live telemetry stream with its reason.
+        """
+        logger.warning("Committee skipped (%s): %s", trigger_type, reason)
+        await self.db.log_event("WARN", "COMMITTEE", f"AI 投委会未启动（{trigger_type}）：{reason}")
+        live_hub.emit("chief_trader", f"AI 投委会未启动：{reason}"[:160], level="WARN")
+        return {
+            "skipped": True,
+            "reason": reason,
+            "session_id": None,
+            "action": "HOLD",
+            "execution_summary": f"AI 投委会未启动：{reason}",
+        }
+
     async def run_committee_cycle(
         self,
         trigger_type: str = "manual",
@@ -1561,10 +1607,13 @@ class TradingEngine:
         precomputed_scan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run full pipeline: L1 Radar -> 5-Agent Vision Committee -> Hard Risk Audit -> Broker Execution -> Notify."""
+        if self._committee_lock.locked():
+            live_hub.emit("chief_trader", f"投委会忙碌中（上一轮未结束），{trigger_type} 触发已排队等待", level="WARN")
+            await self.db.log_event("WARN", "COMMITTEE", f"投委会忙碌，{trigger_type} 触发排队等待上一轮结束")
         async with self._committee_lock:
             if trigger_type in ("scheduled_1h", "alert_wakeup") and (time.time() - self._last_committee_ts) < 300:
                 logger.info("Skipping duplicate %s committee run (last run < 5m ago)", trigger_type)
-                return {"skipped": True, "reason": "刚刚完成一轮 AI 会诊，自动跳过重复触发"}
+                return await self._committee_skipped("刚刚完成一轮 AI 会诊，自动跳过重复触发", trigger_type)
             settings = self.cfg_mgr.settings
             mode = settings.trading.mode
             if demo_mode and mode != "paper":
@@ -1577,11 +1626,11 @@ class TradingEngine:
                 self._daily_tokens_used = int(self.committee.client.daily_token_usage().get("total_tokens") or 0)
             except Exception as exc:
                 logger.error("Token budget ledger unreadable, fail-closed: %s", exc)
-                return {"skipped": True, "reason": "Token 预算账本读取失败，fail-closed 跳过本轮 AI 会诊"}
+                return await self._committee_skipped("Token 预算账本读取失败，fail-closed 跳过本轮 AI 会诊", trigger_type)
             if not demo_mode and self._daily_tokens_used >= settings.trading.daily_token_budget:
                 msg = f"今日 LLM Token 消耗已达上限 ({self._daily_tokens_used}/{settings.trading.daily_token_budget})，自动熔断跳过本轮 AI 会诊"
                 logger.warning(msg)
-                return {"skipped": True, "reason": msg}
+                return await self._committee_skipped(msg, trigger_type)
 
             scan = precomputed_scan or await self.run_radar_scan()
             open_positions = await self.db.get_open_positions(mode)
@@ -1593,10 +1642,10 @@ class TradingEngine:
                 and not open_positions
                 and top_score < settings.trading.committee_min_radar_score
             ):
-                return {
-                    "skipped": True,
-                    "reason": f"雷达最高分 {top_score:.1f} < 门槛 {settings.trading.committee_min_radar_score:.1f}，节省 Token 跳过定时会诊",
-                }
+                return await self._committee_skipped(
+                    f"雷达最高分 {top_score:.1f} < 门槛 {settings.trading.committee_min_radar_score:.1f}，节省 Token 跳过定时会诊",
+                    trigger_type,
+                )
 
             btc_context = {
                 "btc_price": scan["btc_price"],
@@ -1624,8 +1673,7 @@ class TradingEngine:
                 )
             except asyncio.TimeoutError:
                 err_msg = f"AI 投委会执行超过 {settings.trading.committee_timeout_seconds}s 时限，已安全中止(HOLD)"
-                await self.db.log_event("WARN", "LLM", err_msg)
-                return {"skipped": True, "reason": err_msg}
+                return await self._committee_skipped(err_msg, trigger_type)
             except LLMCallError as exc:
                 await self.db.log_event("ERROR", "LLM", str(exc))
                 raise
