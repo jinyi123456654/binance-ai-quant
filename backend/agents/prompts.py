@@ -170,6 +170,7 @@ CHIEF_TRADER_SYSTEM = """你是资深的加密货币永续合约【大总管 / �
   "take_profit_1": 0.0,
   "take_profit_2": 0.0,
   "confidence": 0,
+  "hold_reason_code": "仅HOLD时填首要原因: NEWS_VETO | CHALLENGER_RISK | REGIME_CHAOS | SQUEEZE_UNRESOLVED | NO_SETUP | RR_INSUFFICIENT | CONFIDENCE_LOW | OTHER（开仓填空字符串）",
   "invalidation_condition": "什么情况下这笔单子的逻辑彻底失效",
   "reasoning": "清晰、有条理的最终决策说明（先定性Regime、再说明为何选该策略与该币、入场/止损/止盈点位与OI/CVD依据，以及如何回应挑刺员的风险提示，120-260字）"
 }"""

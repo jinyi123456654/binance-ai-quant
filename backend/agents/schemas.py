@@ -121,10 +121,31 @@ class ChallengerReportSchema(BaseModel):
         return s if s in ("LOW", "MEDIUM", "HIGH", "EXTREME") else "EXTREME"
 
 
+HOLD_REASON_CODES = (
+    "NEWS_VETO",
+    "CHALLENGER_RISK",
+    "REGIME_CHAOS",
+    "SQUEEZE_UNRESOLVED",
+    "NO_SETUP",
+    "RR_INSUFFICIENT",
+    "CONFIDENCE_LOW",
+    "OTHER",
+)
+
+
 class ChiefDecisionSchema(BaseModel):
     market_regime: str = "RANGING"
     selected_strategy: str = "DEFENSIVE_HOLD"
     action: Literal["OPEN_LONG", "OPEN_SHORT", "CLOSE_POSITION", "HOLD"] = "HOLD"
+    # Gate attribution: chief's self-reported primary HOLD reason ("" on entry).
+    # Cross-checked deterministically in committee.build_gate_attribution.
+    hold_reason_code: str = ""
+
+    @field_validator("hold_reason_code", mode="before")
+    @classmethod
+    def _norm_hold_reason(cls, v: Any) -> str:
+        s = str(v or "").upper().strip()
+        return s if s in HOLD_REASON_CODES else ""
     symbol: str = ""
     order_type: Literal["LIMIT", "MARKET"] = "LIMIT"
     entry_price: float = 0.0
