@@ -64,7 +64,10 @@ TECHNICAL_VISION_SYSTEM = """你是加密货币永续合约的【视觉技术与
   "tech_score": 0,
   "summary": "简明扼要的技术面结论(60-120字)"
 }
-注意：tech_score 为 0-100 整数（50为中性，>70明显偏多或结构占优，<30极差或强空头）。"""
+注意：tech_score 为 0-100 整数（50为中性，>70明显偏多或结构占优，<30极差或强空头）。
+只输出一个完整的 JSON 对象，从 { 开始，到 } 结束。不要 Markdown、推理过程或附加文字。
+保留示例中全部 13 个字段，symbol 必须照抄输入的完整交易对。枚举只选一项，数值字段不得带单位或区间。
+没有合适的入场区时请写“暂无”，不要编造点位。"""
 
 # Explicit no-chart variant used when vision is disabled / unavailable up front.
 TECHNICAL_TEXT_ONLY_SYSTEM = strip_chart_claims(TECHNICAL_VISION_SYSTEM, "")[0]
@@ -185,7 +188,7 @@ def build_technical_user_prompt(symbol: str, tf_4h: dict[str, Any], tf_1h: dict[
         "timeframe_1h": tf_1h,
         "timeframe_15m": tf_15m,
     }
-    return json.dumps(payload, ensure_ascii=False, indent=2)
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_derivatives_user_prompt(

@@ -364,12 +364,14 @@ class TradingCommittee:
         challenger_route = llm_cfg.routes["risk_challenger"]
         chief_route = llm_cfg.routes["chief_trader"]
 
+        tech_inputs: dict[str, dict[str, Any]] = {}
+
         async def run_tech_all() -> dict[str, Any]:
             t_s = time.perf_counter()
             live_hub.set_node(
                 "technical_vision",
                 "working",
-                f"正在识图研判 {sym_str} 4H+1H 形态与支撑压力位...",
+                f"正在分析 {sym_str} 多周期形态与支撑压力位...",
                 model=tech_route.model,
             )
             results: dict[str, Any] = {}
@@ -377,7 +379,7 @@ class TradingCommittee:
 
             async def _one_tech(sym: str) -> tuple[str, dict[str, Any], str]:
                 b = sym_bundles[sym]
-                live_hub.emit("technical_vision", f"正在看图分析 {sym}（现价 {b['tf_1h']['price']}）")
+                live_hub.emit("technical_vision", f"正在分析 {sym}（现价 {b['tf_1h']['price']}）")
                 prompt = build_technical_user_prompt(
                     sym, b["tf_4h"], b["tf_1h"], b["tf_15m"], has_image=llm_cfg.vision_enabled
                 )
@@ -389,16 +391,27 @@ class TradingCommittee:
                     image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
                     response_schema=TechnicalReportSchema,
                     role="technical_vision",
+                    expected_symbol=sym,
                     daily_token_budget=settings.trading.daily_token_budget,
                 )
                 _acc_usage("technical_vision", res)
                 rep = dict(res["data"])
-                if res.get("vision_degraded"):
+                retry_reason = res.get("technical_retry_reason")
+                if _is_degraded(rep):
+                    live_hub.emit("technical_vision", f"{sym} 技术报告不可用，禁止开仓 · {rep.get('validation_error')}", level="ERROR")
+                elif retry_reason:
+                    live_hub.emit("technical_vision", f"{sym} 首次{retry_reason}，重试校验通过", level="INFO")
+                tech_inputs[sym] = {
+                    "model_used": f"{res['provider']}/{res['model']}",
+                    "image_sent": res.get("image_sent", False),
+                    "retry_reason": retry_reason or "",
+                }
+                if res.get("vision_degraded") and not _is_degraded(rep):
                     rep["vision_degraded"] = True
                     rep["decision_note"] = "无图决策(视觉模型降级为纯文本)"
                     # P1 downgrade: no-chart report cannot carry full-strength score.
                     try:
-                        rep["tech_score"] = min(int(rep.get("tech_score") or 50), VISION_DEGRADED_TECH_SCORE_CAP)
+                        rep["tech_score"] = min(int(rep.get("tech_score", 50)), VISION_DEGRADED_TECH_SCORE_CAP)
                     except (TypeError, ValueError):
                         rep["tech_score"] = 50
                 return sym, rep, f"{res['provider']}/{res['model']}"
@@ -407,15 +420,19 @@ class TradingCommittee:
             # up to 4 sequential vision calls on the critical path).
             for sym, rep, used_m in await asyncio.gather(*(_one_tech(sym) for sym in symbols)):
                 results[sym] = rep
-            top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('bias','--')}({r.get('tech_score','-')})" for s, r in results.items())
+            failed = [s for s, report in results.items() if _is_degraded(report)]
+            top_line = " | ".join(
+                f"{s}:无有效报告" if _is_degraded(r) else f"{s}:{r.get('bias','--')}({r.get('tech_score','-')})"
+                for s, r in results.items()
+            )
             live_hub.set_node(
                 "technical_vision",
-                "done",
-                "K 线视觉与点位研判完成",
+                "error" if failed else "done",
+                f"{len(failed)} 份技术报告不可用，禁止开仓" if failed else "多周期技术与点位研判完成",
                 detail=top_line,
                 model=used_m,
                 duration_ms=int((time.perf_counter() - t_s) * 1000),
-                log_level="INFO",
+                log_level="ERROR" if failed else "INFO",
             )
             return results
 
@@ -723,6 +740,9 @@ class TradingCommittee:
             live_hub.set_phase("MONITORING")
             raise
 
+        # Attach display metadata only after all downstream model calls are done.
+        for sym, report in tech_reports.items():
+            report.update(tech_inputs.get(sym, {}))
         latency_ms = int((time.perf_counter() - t0) * 1000)
         return {
             "candidate_symbols": symbols,

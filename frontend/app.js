@@ -758,6 +758,36 @@ window.selectSession = function (id) {
   renderSessions();
 };
 
+function technicalInputLabel(report) {
+  if (report?.image_sent === true) return "已发送 K 线图";
+  if (report?.image_sent === false || report?.vision_degraded) return "仅发送指标";
+  return "K 线参考图";
+}
+
+function renderTechnicalReport(tech, focusSym, model) {
+  const report = tech[focusSym];
+  const failed = !report || report.degraded || report.parse_error;
+  const warnings = Object.entries(tech)
+    .filter(([sym, r]) => sym !== focusSym && (r?.degraded || r?.parse_error))
+    .map(([sym, r]) => `<div class="bear">${esc(sym)} 无有效报告 · ${esc(r.validation_error || "解析失败")}</div>`)
+    .join("");
+  return `
+    <div class="agent-role">1. 技术与点位分析师
+      <span class="agent-model-tag">${esc(report?.model_used || model || "")}</span>
+      ${failed ? '<span class="bear">⚠ 无有效报告</span>' : ""}
+    </div>
+    <div class="agent-body">
+      ${failed ? `<strong>${esc(focusSym)}：</strong>${esc(report?.validation_error || report?.summary || "未收到该币种报告")}<br/>
+        <span class="bear">本轮无有效技术评分，禁止新开仓。</span>` : `
+        <strong>方向偏向：</strong>${esc(report.bias || "--")} (评分 ${esc(String(report.tech_score ?? "--"))})<br/>
+        <strong>技术形态：</strong>${esc(report.chart_pattern || "--")}<br/>
+        <strong>理想入场区：</strong>${esc(report.ideal_entry_zone || "--")}<br/>
+        <strong>结论：</strong>${esc(report.summary || "--")}`}
+      ${report?.retry_reason ? `<div class="muted">首次${esc(report.retry_reason)} · ${failed ? "重试未通过" : "重试校验通过"}</div>` : ""}
+      ${warnings}
+    </div>`;
+}
+
 function renderSessionDetail(s) {
   const box = document.getElementById("session-detail");
   if (!s) return;
@@ -778,14 +808,14 @@ function renderSessionDetail(s) {
     <div class="chart-thumb" onclick="openChartModal('${esc(url)}')">
       <img src="${esc(url)}" alt="${esc(sym)} 4H+1H 双周期 K 线图" loading="lazy" />
       <div class="chart-caption">
-        <span class="mono"><strong>${esc(sym)}</strong> · 4H + 1H 视觉输入图</span>
+        <span class="mono"><strong>${esc(sym)}</strong> · ${technicalInputLabel(tech[sym])}</span>
         <span>点击放大查看</span>
       </div>
     </div>`
     )
     .join("");
 
-  const techFocus = tech[focusSym] || Object.values(tech)[0] || {};
+  const techModels = [...new Set(Object.values(tech).map(r => r?.model_used).filter(Boolean))];
   const derivFocus = deriv[focusSym] || Object.values(deriv)[0] || {};
 
   const checksHtml = (audit.checks || [])
@@ -823,8 +853,8 @@ function renderSessionDetail(s) {
     ${chartCards ? `
     <div class="panel">
       <div class="panel-header">
-        <h3>Gemini 视觉分析师看到的 K 线原图（4H 大趋势 + 1H 点位/支撑阻力）</h3>
-        <span class="panel-meta mono">${esc(models.technical_vision || "gemini")}</span>
+        <h3>多周期 K 线图（4H 大趋势 + 1H 点位与支撑阻力）</h3>
+        <span class="panel-meta mono">${esc(techModels.join(" · ") || models.technical_vision || "")}</span>
       </div>
       <div class="chart-gallery">${chartCards}</div>
     </div>` : ""}
@@ -836,13 +866,7 @@ function renderSessionDetail(s) {
       </div>
       <div class="agent-grid">
         <div class="agent-card">
-          <div class="agent-role">1. 视觉技术与点位分析师 <span class="agent-model-tag">${esc(models.technical_vision || "")}</span>${techFocus.degraded || techFocus.parse_error ? ' <span class="bear">⚠ 解析失败已降级（非真实报告）</span>' : ""}</div>
-          <div class="agent-body">
-            <strong>方向偏向：</strong>${esc(techFocus.bias || "--")} (评分 ${techFocus.tech_score ?? "--"})<br/>
-            <strong>K线视觉形态：</strong>${esc(techFocus.chart_pattern || "--")}<br/>
-            <strong>理想入场区：</strong>${esc(techFocus.ideal_entry_zone || "--")}<br/>
-            <strong>结论：</strong>${esc(techFocus.summary || "--")}
-          </div>
+          ${renderTechnicalReport(tech, focusSym, models.technical_vision)}
         </div>
         <div class="agent-card">
           <div class="agent-role">2. 合约资金与流通分析师 <span class="agent-model-tag">${esc(models.derivatives_flow || "")}</span></div>
@@ -1075,7 +1099,7 @@ async function runCommittee(demoMode) {
     .map((id) => document.getElementById(id))
     .filter(Boolean);
   btns.forEach((b) => (b.disabled = true));
-  showToast(demoMode ? "正在抓取行情、绘制 4H+1H K 线图并运行 5 智能体演示演练..." : "正在召集 Gemini 多模态投委会看图分析，请稍候 10~25 秒...");
+  showToast(demoMode ? "正在抓取行情、绘制 4H+1H K 线图并运行 5 智能体演示演练..." : "正在运行多智能体会诊，请稍候…");
   try {
     const res = await api("/api/actions/committee", {
       method: "POST",

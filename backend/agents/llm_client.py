@@ -17,6 +17,7 @@ from typing import Any, Callable
 import httpx
 
 from backend.agents.prompts import strip_chart_claims
+from backend.agents.schemas import TechnicalReportSchema
 from backend.config import AgentModelRoute, LLMConfig
 
 logger = logging.getLogger(__name__)
@@ -319,6 +320,7 @@ class UnifiedLLMClient:
         timeout_seconds: float | None = None,
         committee_deadline: float | None = None,
         on_attempt: Callable[[str, str, float], None] | None = None,
+        expected_symbol: str | None = None,
     ) -> dict[str, Any]:
         """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation.
 
@@ -338,6 +340,20 @@ class UnifiedLLMClient:
         eff_max_tokens = max_output_tokens or ROLE_MAX_OUTPUT_TOKENS.get(role, DEFAULT_MAX_OUTPUT_TOKENS)
         eff_timeout = timeout_seconds or ROLE_TIMEOUT_SECONDS.get(role, DEFAULT_CALL_TIMEOUT_SECONDS)
         chief_mode = llm_cfg.chief_speed_for(route) if role == "chief_trader" else "default"
+        technical = role == "technical_vision" and response_schema is TechnicalReportSchema
+
+        def validate_output(raw: str, finish: str | None) -> tuple[dict[str, Any], str]:
+            try:
+                if technical:
+                    return TechnicalReportSchema.read_report(raw, expected_symbol, finish), ""
+                obj = extract_json_object(raw)
+                if response_schema is None:
+                    return obj, ""
+                if obj.get("parse_error"):
+                    return {}, "JSON parse_error: output was not valid JSON"
+                return response_schema.model_validate(obj).model_dump(), ""
+            except ValueError as exc:
+                return {}, str(exc)[:240]
 
         if provider not in ("gemini", "deepseek", "openrouter"):
             raise LLMCallError(f"未知 LLM provider: {provider}/{model}（role={role}），拒绝调用")
@@ -387,12 +403,14 @@ class UnifiedLLMClient:
                 candidate_targets.append(("deepseek", "deepseek-flash"))
 
         response_models = {}
-        async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str, max_tokens: int | None = None) -> tuple[str, dict[str, int], bool]:
-            # Vision fallback honesty (P1): if the image is dropped (text-only
-            # DeepSeek failover, or vision disabled while caller supplied one),
-            # strip EVERY chart-attached claim from system+user prompts and use
-            # the explicit no-chart variant. Committee additionally caps scores.
-            vision_degraded = image_dropped or (cur_provider == "deepseek" and use_image is not None)
+        async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str, max_tokens: int | None = None) -> tuple[str, dict[str, Any], bool]:
+            # Only a directly configured Flash vision analyst gets a DeepSeek
+            # image. Never forward another provider's chart to a text fallback.
+            ds_vision = (technical and provider == cur_provider == "deepseek"
+                         and model == cur_model == "deepseek-flash")
+            vision_degraded = image_dropped or (
+                cur_provider == "deepseek" and use_image is not None and not ds_vision
+            )
             if vision_degraded:
                 eff_system, eff_prompt = strip_chart_claims(system_prompt, prompt_text)
                 logger.warning(
@@ -419,9 +437,10 @@ class UnifiedLLMClient:
                     system_prompt=eff_system,
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
-                    image_b64=None,
+                    image_b64=use_image if ds_vision else None,
                     max_output_tokens=max_tokens or eff_max_tokens,
-                    chief_mode=chief_mode,
+                    thinking_mode=("fast" if technical and cur_model in {"deepseek-flash", "deepseek-v4-pro"}
+                                   else chief_mode),
                 )
             elif cur_provider == "openrouter":
                 raw_text, usage = await self._call_openai_compat(
@@ -476,26 +495,29 @@ class UnifiedLLMClient:
                         raw_text, usage, vision_degraded = await asyncio.wait_for(
                             _invoke_once(cur_provider, cur_model, user_prompt), timeout=timeout
                         )
-                        parsed = extract_json_object(raw_text)
+                        finish = usage.pop("_finish_reason", None)
+                        parsed, val_err_msg = validate_output(raw_text, finish)
+                        first_error = val_err_msg
+                        budget_snapshot = None
 
-                        # 4.6 Output Schema validation + 1 retry with error feedback -> fail-closed degradation
+                        # Retry a rejected answer once. Never splice partial reports together.
                         if response_schema is not None:
-                            valid_ok = False
-                            val_err_msg = ""
-                            if not parsed.get("parse_error"):
-                                try:
-                                    parsed = response_schema.model_validate(parsed).model_dump()
-                                    valid_ok = True
-                                except Exception as v_exc:
-                                    val_err_msg = str(v_exc)[:240]
-                            else:
-                                val_err_msg = "JSON parse_error: output was not valid JSON"
-
-                            if not valid_ok:
+                            if val_err_msg:
+                                if technical:
+                                    # Persist the spent tokens even if the retry gets cancelled.
+                                    budget_snapshot = self.token_budget.record(usage, role=role)
+                                    self.token_budget.check(daily_token_budget, role=role)
+                                    logger.warning("Technical report %s rejected (%s); requesting a fresh JSON object",
+                                                   expected_symbol, val_err_msg)
                                 retry_prompt = (
                                     f"{user_prompt}\n\n【格式纠错重试】你上一次输出未通过严格 JSON Schema 校验（{val_err_msg}），"
                                     "请严格按系统提示的合法 JSON 对象重新输出，不要夹带多余文字。"
                                 )
+                                if technical:
+                                    retry_prompt += (
+                                        f"\n请针对 {expected_symbol or '输入交易对'} 独立重写完整的 13 字段 JSON。"
+                                        "每条描述只写一句，价格用数字，tech_score 用整数，不要代码块和解释。"
+                                    )
                                 try:
                                     retry_timeout = remaining_timeout()
                                     if on_attempt:
@@ -505,18 +527,24 @@ class UnifiedLLMClient:
                                         timeout=retry_timeout,
                                     )
                                     vision_degraded = vision_degraded or retry_vision_degraded
+                                    retry_finish = usage_retry.pop("_finish_reason", None)
+                                    if technical:
+                                        budget_snapshot = self.token_budget.record(usage_retry, role=role)
                                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                                         usage[k] = int(usage.get(k, 0)) + int(usage_retry.get(k, 0))
-                                    parsed_retry = extract_json_object(raw_retry)
-                                    if not parsed_retry.get("parse_error"):
-                                        parsed = response_schema.model_validate(parsed_retry).model_dump()
-                                        valid_ok = True
+                                    parsed, val_err_msg = validate_output(raw_retry, retry_finish)
+                                except LLMCallError:
+                                    raise
+                                except (asyncio.TimeoutError, httpx.TimeoutException):
+                                    val_err_msg = "格式纠错请求超时"
                                 except Exception as r_exc:
-                                    val_err_msg = str(r_exc)[:240]
+                                    val_err_msg = f"格式纠错请求失败 ({type(r_exc).__name__})"
 
-                            if not valid_ok:
-                                # Fail-closed degraded report (defaults to HOLD / HIGH risk / no report)
-                                fallback_obj = response_schema().model_dump()
+                            if val_err_msg:
+                                # Never expose a synthetic NEUTRAL/50 or placeholder prices
+                                # to the other agents as if they were a technical report.
+                                fallback_obj = ({"symbol": expected_symbol or "", "summary": ""}
+                                                if technical else response_schema().model_dump())
                                 fallback_obj["parse_error"] = True
                                 fallback_obj["degraded"] = True
                                 fallback_obj["validation_error"] = val_err_msg
@@ -556,7 +584,8 @@ class UnifiedLLMClient:
                             )
                         # Persist token usage for EVERY role (incl. guardian/review
                         # and degraded outputs -- tokens were spent either way).
-                        budget_snapshot = self.token_budget.record(usage, role=role)
+                        if budget_snapshot is None:
+                            budget_snapshot = self.token_budget.record(usage, role=role)
                         latency_ms = int((time.perf_counter() - t0) * 1000)
                         return {
                             "data": parsed,
@@ -566,6 +595,8 @@ class UnifiedLLMClient:
                             "model": cur_model,
                             "resolved_model": response_models.get((cur_provider, cur_model)),
                             "vision_degraded": vision_degraded,
+                            "image_sent": bool(use_image) and not vision_degraded,
+                            "technical_retry_reason": first_error if technical else "",
                             "role": role,
                             "daily_token_usage": budget_snapshot,
                         }
@@ -579,7 +610,7 @@ class UnifiedLLMClient:
                             exc, (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError)
                         )
                         # Budget-ledger failures are fail-closed, not failover-able.
-                        if isinstance(exc, LLMCallError) and "预算" in err_desc:
+                        if isinstance(exc, LLMCallError) and ("预算" in err_desc or "Token 消耗已达上限" in err_desc):
                             raise
                         is_404 = "404" in err_desc or "NOT_FOUND" in err_desc
                         if is_404:
@@ -613,7 +644,7 @@ class UnifiedLLMClient:
         temperature: float,
         image_b64: str | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    ) -> tuple[str, dict[str, int]]:
+    ) -> tuple[str, dict[str, Any]]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         parts: list[dict[str, Any]] = []
         if image_b64:
@@ -646,6 +677,7 @@ class UnifiedLLMClient:
             "completion_tokens": int(um.get("candidatesTokenCount", 0)),
             "total_tokens": int(um.get("totalTokenCount", 0)),
         }
+        usage["_finish_reason"] = candidates[0].get("finishReason")
         if body.get("modelVersion"):
             usage["_resolved_model"] = body["modelVersion"]
         return text, usage
@@ -661,8 +693,8 @@ class UnifiedLLMClient:
         image_b64: str | None = None,
         extra_headers: dict[str, str] | None = None,
         max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-        chief_mode: str = "default",
-    ) -> tuple[str, dict[str, int]]:
+        thinking_mode: str = "default",
+    ) -> tuple[str, dict[str, Any]]:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -689,11 +721,11 @@ class UnifiedLLMClient:
         if "reasoner" not in model.lower():
             payload["temperature"] = temperature
             payload["response_format"] = {"type": "json_object"}
-        if chief_mode == "balanced":
+        if thinking_mode == "balanced":
             payload.pop("temperature", None)
             payload["thinking"] = {"type": "enabled"}
             payload["reasoning_effort"] = "low"
-        elif chief_mode == "fast":
+        elif thinking_mode == "fast":
             payload["thinking"] = {"type": "disabled"}
 
         resp = await self._client.post(base_url, headers=headers, json=payload)
@@ -719,6 +751,7 @@ class UnifiedLLMClient:
             "completion_tokens": int(u.get("completion_tokens", 0)),
             "total_tokens": int(u.get("total_tokens", 0)),
         }
+        usage["_finish_reason"] = finish_reason
         if body.get("model"):
             usage["_resolved_model"] = body["model"]
         return text, usage

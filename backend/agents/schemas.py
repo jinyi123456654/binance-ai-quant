@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -36,6 +39,57 @@ class TechnicalReportSchema(BaseModel):
     invalidation_price: float = 0.0
     tech_score: int = 50
     summary: str = ""
+
+    @classmethod
+    def read_report(cls, text: str, symbol: str | None, finish: str | None) -> dict[str, Any]:
+        """Validate the actual report before schema defaults can mask missing data."""
+        reason = (finish or "").lower()
+        if reason in {"length", "max_tokens"}:
+            raise ValueError("输出被截断")
+        if reason and reason != "stop":
+            raise ValueError("模型未正常完成")
+        body = (text or "").strip().lstrip("\ufeff").strip()
+        if not body:
+            raise ValueError("模型返回空白")
+        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", body, re.I | re.S)
+        if fenced:
+            body = fenced.group(1)
+
+        def unique_fields(pairs):
+            data = dict(pairs)
+            if len(data) != len(pairs):
+                raise ValueError("JSON 字段重复")
+            return data
+
+        try:
+            data = json.loads(body, object_pairs_hook=unique_fields)
+        except (json.JSONDecodeError, RecursionError):
+            raise ValueError("JSON 格式错误") from None
+        if not isinstance(data, dict) or data.get("parse_error") or data.get("degraded"):
+            raise ValueError("未返回有效的技术报告对象")
+        missing = [key for key in cls.model_fields if key not in data]
+        if missing:
+            raise ValueError("缺少字段 " + ", ".join(missing[:3]))
+        numeric = {"tech_score", "key_support", "key_resistance", "invalidation_price"}
+        for key in cls.model_fields:
+            value = data[key]
+            if key in numeric:
+                try:
+                    number = float(value)
+                except (ValueError, TypeError, OverflowError):
+                    raise ValueError(f"{key} 数值错误") from None
+                if isinstance(value, bool) or not math.isfinite(number) or number < 0:
+                    raise ValueError(f"{key} 数值越界")
+                if key == "tech_score" and (not number.is_integer() or number > 100):
+                    raise ValueError("tech_score 必须是 0 至 100 的整数")
+            elif not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key} 不能为空")
+        data["symbol"] = data["symbol"].strip().upper()
+        if symbol and data["symbol"] != symbol.strip().upper():
+            raise ValueError("报告币种与请求不一致")
+        if data["bias"].strip().upper() not in {"BULLISH", "BEARISH", "NEUTRAL"}:
+            raise ValueError("bias 方向格式错误")
+        return cls.model_validate(data).model_dump()
 
     @field_validator("bias", mode="before")
     @classmethod
