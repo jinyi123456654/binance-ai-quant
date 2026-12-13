@@ -370,10 +370,10 @@ LLM_PROFILES: dict[str, dict[str, dict[str, Any]]] = {
     },
     "gemini_deepseek_hybrid": {
         "technical_vision": {"provider": "gemini", "model": "gemini-2.5-flash-lite", "temperature": 0.2},
-        "derivatives_flow": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
-        "news_macro": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.2},
-        "risk_challenger": {"provider": "deepseek", "model": "deepseek-chat", "temperature": 0.3},
-        "chief_trader": {"provider": "deepseek", "model": "deepseek-reasoner", "temperature": 0.15},
+        "derivatives_flow": {"provider": "deepseek", "model": "deepseek-flash", "temperature": 0.2},
+        "news_macro": {"provider": "deepseek", "model": "deepseek-flash", "temperature": 0.2},
+        "risk_challenger": {"provider": "deepseek", "model": "deepseek-flash", "temperature": 0.3},
+        "chief_trader": {"provider": "deepseek", "model": "deepseek-v4-pro", "temperature": 0.15},
     },
     "openrouter_all": {
         "technical_vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash", "temperature": 0.2},
@@ -520,6 +520,7 @@ class ConfigManager:
             if not isinstance(data, dict):
                 data = {}
             self._migrate_legacy_risk_defaults(data)
+            self._migrate_retired_deepseek_models(data)
         settings = AppSettings.model_validate(data)
         if file_existed:
             self._warn_non_conservative_risk(settings)
@@ -563,6 +564,49 @@ class ConfigManager:
             "⚠️⚠️ 风控配置迁移：settings.json 仍为旧版激进默认值，已迁移 %s；"
             "原文件备份于 %s。如确需激进参数，请在后台显式重新设置。",
             ", ".join(f"{f}: {old} -> {new}" for f, (old, new) in migrated.items()),
+            backup,
+        )
+
+    # DeepSeek retired the deepseek-chat / deepseek-reasoner API names on
+    # 2026-07-24; the live model IDs are deepseek-flash (successor to the
+    # chat alias) and deepseek-v4-pro (stronger tier, successor role of
+    # reasoner). Saved settings still carrying the retired names fail model
+    # validation (fail-closed), so migrate them on load with a backup.
+    RETIRED_DEEPSEEK_MODELS: dict[str, str] = {
+        "deepseek-chat": "deepseek-flash",
+        "deepseek-reasoner": "deepseek-v4-pro",
+        "deepseek-v4-flash": "deepseek-flash",
+    }
+
+    def _migrate_retired_deepseek_models(self, data: dict[str, Any]) -> None:
+        llm = data.get("llm")
+        if not isinstance(llm, dict):
+            return
+        routes = llm.get("routes")
+        if not isinstance(routes, dict):
+            return
+        migrated: list[str] = []
+        for role, rt in routes.items():
+            if not isinstance(rt, dict) or rt.get("provider") != "deepseek":
+                continue
+            new_model = self.RETIRED_DEEPSEEK_MODELS.get(str(rt.get("model", "")).strip())
+            if new_model:
+                migrated.append(f"{role}: {rt['model']} -> {new_model}")
+                rt["model"] = new_model
+        if not migrated:
+            return
+        backup = self.path.with_name(
+            f"{self.path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
+        )
+        try:
+            shutil.copy2(self.path, backup)
+        except OSError as exc:
+            logger.warning("⚠️ DeepSeek 旧模型名迁移前备份失败 (%s): %s", backup, exc)
+            backup = None  # type: ignore[assignment]
+        logger.warning(
+            "⚠️ DeepSeek 模型名迁移：deepseek-chat/reasoner 已于 2026-07-24 退役，"
+            "已迁移 %s；原文件备份于 %s。",
+            ", ".join(migrated),
             backup,
         )
 

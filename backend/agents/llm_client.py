@@ -231,9 +231,14 @@ class UnifiedLLMClient:
                     invalid.append(f"{role}: openrouter/{rt.model}")
 
         if invalid:
+            avail_hint = "; ".join(
+                f"{prov} 可用模型: {', '.join(models[:12])}"
+                for prov, models in checked.items()
+            )
             raise LLMCallError(
                 "模型配置校验失败（模型名不存在/缺 API Key/未知 provider），拒绝静默切换 provider 或模型: "
                 + ", ".join(invalid)
+                + (f"；{avail_hint}" if avail_hint else "")
             )
         return {"ok": True, "checked_providers": list(checked.keys())}
 
@@ -318,15 +323,15 @@ class UnifiedLLMClient:
                 if alt != model:
                     candidate_targets.append(("gemini", alt))
             if self.has_key_for(llm_cfg, "deepseek"):
-                ds_model = "deepseek-reasoner" if "pro" in model else "deepseek-chat"
+                ds_model = "deepseek-v4-pro" if "pro" in model else "deepseek-flash"
                 candidate_targets.append(("deepseek", ds_model))
-                if ds_model != "deepseek-chat":
-                    candidate_targets.append(("deepseek", "deepseek-chat"))
+                if ds_model != "deepseek-flash":
+                    candidate_targets.append(("deepseek", "deepseek-flash"))
             if self.has_key_for(llm_cfg, "openrouter"):
                 candidate_targets.append(("openrouter", "google/gemini-2.5-flash"))
         elif provider == "deepseek":
-            if model != "deepseek-chat":
-                candidate_targets.append(("deepseek", "deepseek-chat"))
+            if model != "deepseek-flash":
+                candidate_targets.append(("deepseek", "deepseek-flash"))
             if self.has_key_for(llm_cfg, "gemini"):
                 candidate_targets.append(("gemini", "gemini-2.5-flash-lite"))
                 candidate_targets.append(("gemini", "gemini-2.5-flash"))
@@ -336,7 +341,7 @@ class UnifiedLLMClient:
             if self.has_key_for(llm_cfg, "gemini"):
                 candidate_targets.append(("gemini", "gemini-2.5-flash-lite"))
             if self.has_key_for(llm_cfg, "deepseek"):
-                candidate_targets.append(("deepseek", "deepseek-chat"))
+                candidate_targets.append(("deepseek", "deepseek-flash"))
 
         async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str) -> tuple[str, dict[str, int], bool]:
             # Vision fallback honesty (P1): if the image is dropped (text-only
