@@ -3,17 +3,113 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import os
 import re
+import threading
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 
+from backend.agents.prompts import strip_chart_claims
 from backend.config import AgentModelRoute, LLMConfig
 
 logger = logging.getLogger(__name__)
+
+
+def _default_budget_path() -> Path:
+    env = os.environ.get("LLM_TOKEN_BUDGET_PATH", "").strip()
+    if env:
+        return Path(env)
+    # <repo>/data/token_budget.json (data/ is gitignored). File-based on purpose:
+    # database.py is owned elsewhere, and this must survive process restarts so a
+    # restart cannot reset the daily budget (P1).
+    return Path(__file__).resolve().parents[2] / "data" / "token_budget.json"
+
+
+class DailyTokenBudgetStore:
+    """Persistent (JSON file) daily token accounting for ALL LLM callers.
+
+    Every successful call_json() records usage here -- committee agents,
+    Position Guardian and Review Coach alike -- so guardian/review spend can no
+    longer bypass the daily budget. Accounting is by UTC date, matching the
+    engine's previous in-memory counter (which reset on restart and only
+    counted committee calls). A corrupt/unreadable store is fail-closed:
+    load/record raise LLMCallError instead of silently resetting to zero.
+    """
+
+    def __init__(self, path: Path | str | None = None) -> None:
+        self.path = Path(path) if path is not None else _default_budget_path()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _today() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    def _load_locked(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"date_utc": self._today(), "total_tokens": 0, "prompt_tokens": 0,
+                    "completion_tokens": 0, "calls": 0, "by_role": {}}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("budget file is not a JSON object")
+        except Exception as exc:
+            logger.error("TOKEN BUDGET STORE CORRUPT at %s: %s -- failing closed, refusing LLM calls", self.path, exc)
+            raise LLMCallError(f"Token 预算账本损坏 ({self.path}): {exc}，fail-closed 拒绝 LLM 调用，请人工检查后删除/修复该文件") from exc
+        if data.get("date_utc") != self._today():
+            return {"date_utc": self._today(), "total_tokens": 0, "prompt_tokens": 0,
+                    "completion_tokens": 0, "calls": 0, "by_role": {}}
+        data.setdefault("by_role", {})
+        return data
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self._load_locked())
+
+    def used_today(self) -> int:
+        return int(self.snapshot().get("total_tokens") or 0)
+
+    def check(self, daily_budget: int | None, role: str = "unknown") -> None:
+        """Raise (fail-closed) if today's persisted usage already hit the budget."""
+        if daily_budget is None or int(daily_budget) <= 0:
+            return
+        used = self.used_today()
+        if used >= int(daily_budget):
+            logger.error(
+                "DAILY TOKEN BUDGET EXHAUSTED: used=%d budget=%d role=%s -- blocking LLM call",
+                used, int(daily_budget), role,
+            )
+            raise LLMCallError(
+                f"今日 LLM Token 消耗已达上限 ({used}/{int(daily_budget)})，fail-closed 熔断拒绝 {role} 调用"
+            )
+
+    def record(self, usage: dict[str, Any], role: str = "unknown") -> dict[str, Any]:
+        total = int(usage.get("total_tokens") or 0)
+        if total <= 0:
+            total = int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+        with self._lock:
+            data = self._load_locked()
+            data["total_tokens"] = int(data.get("total_tokens") or 0) + total
+            data["prompt_tokens"] = int(data.get("prompt_tokens") or 0) + int(usage.get("prompt_tokens") or 0)
+            data["completion_tokens"] = int(data.get("completion_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+            data["calls"] = int(data.get("calls") or 0) + 1
+            by_role = data.setdefault("by_role", {})
+            by_role[role] = int(by_role.get(role) or 0) + total
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(self.path)  # atomic on same filesystem
+            except Exception as exc:
+                logger.error("TOKEN BUDGET PERSIST FAILED at %s: %s -- failing closed", self.path, exc)
+                raise LLMCallError(f"Token 预算账本写入失败 ({self.path}): {exc}，fail-closed 拒绝本次 LLM 结果") from exc
+            return dict(data)
 
 
 class LLMCallError(RuntimeError):
@@ -54,10 +150,17 @@ def extract_json_object(text: str) -> dict[str, Any]:
 class UnifiedLLMClient:
     """Routes agent calls to Gemini, DeepSeek, or OpenRouter with multimodal K-line PNG support."""
 
-    def __init__(self) -> None:
+    def __init__(self, budget_path: Path | str | None = None) -> None:
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(150.0, connect=15.0))
         # Throttle concurrent LLM calls to avoid triggering Google AI Studio 503/429 burst spikes
         self._sem = asyncio.Semaphore(2)
+        self.token_budget = DailyTokenBudgetStore(budget_path)
+        self._validated_fingerprint: str | None = None
+
+    def daily_token_usage(self) -> dict[str, Any]:
+        """Persisted today's usage (all roles). Engine should read this instead of
+        its old in-memory, committee-only, restart-reset counter."""
+        return self.token_budget.snapshot()
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -75,6 +178,14 @@ class UnifiedLLMClient:
         """Verify configured provider model IDs against live provider model lists; fail-closed on missing IDs."""
         checked: dict[str, list[str]] = {}
         invalid: list[str] = []
+
+        # Fail-closed: a route whose provider has no API key is INVALID, not
+        # "skipped" -- otherwise a missing key silently switched provider/model.
+        for role, rt in llm_cfg.routes.items():
+            if rt.provider not in ("gemini", "deepseek", "openrouter"):
+                invalid.append(f"{role}: 未知 provider {rt.provider}/{rt.model}")
+            elif not self.has_key_for(llm_cfg, rt.provider):
+                invalid.append(f"{role}: {rt.provider}/{rt.model} 缺少 {rt.provider.upper()} API Key")
 
         if self.has_key_for(llm_cfg, "gemini"):
             resp = await self._client.get(
@@ -106,9 +217,52 @@ class UnifiedLLMClient:
                 if rt.provider == "deepseek" and rt.model not in avail:
                     invalid.append(f"{role}: deepseek/{rt.model}")
 
+        if self.has_key_for(llm_cfg, "openrouter"):
+            resp = await self._client.get(
+                "https://openrouter.ai/api/v1/models",
+                headers={"Authorization": f"Bearer {llm_cfg.openrouter_api_key.strip()}"},
+            )
+            if resp.status_code != 200:
+                raise LLMCallError(f"OpenRouter 模型列表校验失败 (HTTP {resp.status_code}): {resp.text[:200]}")
+            avail = {str(m.get("id", "")) for m in (resp.json().get("data") or []) if m.get("id")}
+            checked["openrouter"] = sorted(avail)
+            for role, rt in llm_cfg.routes.items():
+                if rt.provider == "openrouter" and rt.model not in avail:
+                    invalid.append(f"{role}: openrouter/{rt.model}")
+
         if invalid:
-            raise LLMCallError(f"配置的模型名在官方接口中不存在，拒绝使用幻觉模型名: {', '.join(invalid)}")
+            raise LLMCallError(
+                "模型配置校验失败（模型名不存在/缺 API Key/未知 provider），拒绝静默切换 provider 或模型: "
+                + ", ".join(invalid)
+            )
         return {"ok": True, "checked_providers": list(checked.keys())}
+
+    def _config_fingerprint(self, llm_cfg: LLMConfig) -> str:
+        routes = sorted((role, rt.provider, rt.model) for role, rt in llm_cfg.routes.items())
+        key_hash = hashlib.sha256(
+            "|".join([llm_cfg.gemini_api_key, llm_cfg.deepseek_api_key, llm_cfg.openrouter_api_key]).encode()
+        ).hexdigest()
+        return hashlib.sha256(repr((routes, key_hash)).encode()).hexdigest()
+
+    async def ensure_models_validated(self, llm_cfg: LLMConfig) -> dict[str, Any]:
+        """Run validate_configured_models() once per distinct config (cached on success).
+
+        Wired from TradingCommittee.convene() startup (non-demo). Failure is logged
+        loudly and re-raised -- never cached, never silently worked around.
+        Hook for engine owner: also call this once at engine startup so guardian/
+        review paths are covered before the first committee run.
+        """
+        fp = self._config_fingerprint(llm_cfg)
+        if self._validated_fingerprint == fp:
+            return {"ok": True, "cached": True}
+        try:
+            result = await self.validate_configured_models(llm_cfg)
+        except Exception as exc:
+            logger.error("MODEL VALIDATION FAILED -- blocking LLM trading until config is fixed: %s", exc)
+            raise
+        self._validated_fingerprint = fp
+        logger.info("Configured LLM models validated: %s", result)
+        return result
 
     async def call_json(
         self,
@@ -118,44 +272,43 @@ class UnifiedLLMClient:
         user_prompt: str,
         image_b64: str | None = None,
         response_schema: Any | None = None,
+        role: str = "unknown",
+        daily_token_budget: int | None = None,
     ) -> dict[str, Any]:
-        """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation."""
+        """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation.
+
+        Fail-closed rules (P1):
+        - Missing API key for the CONFIGURED provider raises; we never silently
+          switch provider/model (the old auto-fallback + legacy fictional-model
+          migration are removed -- fix the config, validate_configured_models
+          will tell you exactly what is wrong).
+        - Daily token budget is checked against the PERSISTED store before the
+          call and usage is recorded after it, for every role (committee,
+          guardian, review coach).
+        Transient 429/503/timeout failover to a backup model remains, and is
+        logged + reported via provider/model in the result (not silent).
+        """
         provider = route.provider
         model = route.model
 
-        # Auto-migrate legacy unverified/fictional IDs to verified official Gemini 2.5 models
-        legacy_gemini_map = {
-            "gemini-2.0-flash": "gemini-2.5-flash-lite",
-            "gemini-3.5-flash-lite": "gemini-2.5-flash-lite",
-            "gemini-3.6-flash": "gemini-2.5-flash",
-            "gemini-3.1-flash-lite": "gemini-2.5-flash-lite",
-            "gemini-3.8-flash": "gemini-2.5-flash",
-            "gemini-4-hydrogen": "gemini-2.5-flash",
-        }
-        if provider == "gemini" and model in legacy_gemini_map:
-            new_model = legacy_gemini_map[model]
-            logger.info("Migrating unverified/legacy Gemini model %s -> %s", model, new_model)
-            model = new_model
-
-        # Automatic fallback if primary provider key isn't configured yet
+        if provider not in ("gemini", "deepseek", "openrouter"):
+            raise LLMCallError(f"未知 LLM provider: {provider}/{model}（role={role}），拒绝调用")
         if not self.has_key_for(llm_cfg, provider):
-            if provider != "gemini" and self.has_key_for(llm_cfg, "gemini"):
-                logger.info("Provider %s key not configured; falling back to Gemini.", provider)
-                provider = "gemini"
-                model = "gemini-2.5-flash-lite"
-            elif provider != "deepseek" and self.has_key_for(llm_cfg, "deepseek"):
-                logger.info("Provider %s key not configured; falling back to DeepSeek.", provider)
-                provider = "deepseek"
-                model = "deepseek-chat"
-            elif provider != "openrouter" and self.has_key_for(llm_cfg, "openrouter"):
-                provider = "openrouter"
-                model = "google/gemini-2.5-flash"
-            else:
-                raise LLMCallError(
-                    f"未配置 {provider.upper()} API Key，请在网页后台「模型与系统设置」中填写 Gemini 或 DeepSeek API Key（或运行免 Key 演示演练）。"
-                )
+            logger.error(
+                "MISSING API KEY for configured provider %s/%s (role=%s) -- refusing silent provider/model switch",
+                provider, model, role,
+            )
+            raise LLMCallError(
+                f"未配置 {provider.upper()} API Key（role={role} 配置为 {provider}/{model}），"
+                "拒绝静默切换到其他 provider/模型；请在「模型与系统设置」中填写该 provider 的 Key 或改路由配置"
+                "（或运行免 Key 演示演练）。"
+            )
+
+        # Budget pre-check against persisted usage (covers guardian/review too).
+        self.token_budget.check(daily_token_budget, role=role)
 
         use_image = image_b64 if llm_cfg.vision_enabled else None
+        image_dropped = bool(image_b64) and use_image is None
         t0 = time.perf_counter()
 
         # Cross-provider failover chain using ONLY verified official model IDs (triggered only on 429/503/timeout)
@@ -186,29 +339,34 @@ class UnifiedLLMClient:
                 candidate_targets.append(("deepseek", "deepseek-chat"))
 
         async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str) -> tuple[str, dict[str, int], bool]:
-            vision_degraded = False
-            eff_prompt = prompt_text
+            # Vision fallback honesty (P1): if the image is dropped (text-only
+            # DeepSeek failover, or vision disabled while caller supplied one),
+            # strip EVERY chart-attached claim from system+user prompts and use
+            # the explicit no-chart variant. Committee additionally caps scores.
+            vision_degraded = image_dropped or (cur_provider == "deepseek" and use_image is not None)
+            if vision_degraded:
+                eff_system, eff_prompt = strip_chart_claims(system_prompt, prompt_text)
+                logger.warning(
+                    "VISION DEGRADED role=%s provider=%s: chart dropped, no-chart prompt variant used",
+                    role, cur_provider,
+                )
+            else:
+                eff_system, eff_prompt = system_prompt, prompt_text
             if cur_provider == "gemini":
                 raw_text, usage = await self._call_gemini(
                     api_key=llm_cfg.gemini_api_key.strip(),
                     model=cur_model,
-                    system_prompt=system_prompt,
+                    system_prompt=eff_system,
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
                 )
             elif cur_provider == "deepseek":
-                if use_image is not None:
-                    vision_degraded = True
-                    eff_prompt = (
-                        "【无图决策提示：视觉模型已降级为纯文本 DeepSeek，本次未附带 K 线图片，请仅依据结构化数值指标研判，禁止声称看到图片】\n"
-                        + prompt_text
-                    )
                 raw_text, usage = await self._call_openai_compat(
                     base_url="https://api.deepseek.com/chat/completions",
                     api_key=llm_cfg.deepseek_api_key.strip(),
                     model=cur_model,
-                    system_prompt=system_prompt,
+                    system_prompt=eff_system,
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=None,
@@ -218,7 +376,7 @@ class UnifiedLLMClient:
                     base_url="https://openrouter.ai/api/v1/chat/completions",
                     api_key=llm_cfg.openrouter_api_key.strip(),
                     model=cur_model,
-                    system_prompt=system_prompt,
+                    system_prompt=eff_system,
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
@@ -259,7 +417,8 @@ class UnifiedLLMClient:
                                     "请严格按系统提示的合法 JSON 对象重新输出，不要夹带多余文字。"
                                 )
                                 try:
-                                    raw_retry, usage_retry, _ = await _invoke_once(cur_provider, cur_model, retry_prompt)
+                                    raw_retry, usage_retry, retry_vision_degraded = await _invoke_once(cur_provider, cur_model, retry_prompt)
+                                    vision_degraded = vision_degraded or retry_vision_degraded
                                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                                         usage[k] = int(usage.get(k, 0)) + int(usage_retry.get(k, 0))
                                     parsed_retry = extract_json_object(raw_retry)
@@ -279,7 +438,23 @@ class UnifiedLLMClient:
                                     fallback_obj["summary"] = f"模型输出解析失败，已安全降级为无报告 ({val_err_msg[:80]})"
                                 if "reasoning" in fallback_obj:
                                     fallback_obj["reasoning"] = f"模型输出解析失败，fail-closed 强制观望 HOLD ({val_err_msg[:80]})"
+                                if "market_pulse" in fallback_obj:  # guardian: no decisions = no action
+                                    fallback_obj["market_pulse"] = f"模型输出解析失败，fail-closed 全部 HOLD ({val_err_msg[:80]})"
+                                    fallback_obj["decisions"] = []
+                                if "actionable_rule" in fallback_obj:  # review coach: never inject a rule
+                                    fallback_obj["actionable_rule"] = ""
+                                # Schema defaults are already fail-closed vetoes
+                                # (challenger=EXTREME, news=HIGH_RISK, chief=HOLD).
+                                logger.error(
+                                    "LLM OUTPUT DEGRADED role=%s provider=%s/%s: %s -- fail-closed defaults applied",
+                                    role, cur_provider, cur_model, val_err_msg[:160],
+                                )
                                 parsed = fallback_obj
+                        elif parsed.get("parse_error"):
+                            # No schema supplied: still flag degraded so callers
+                            # cannot mistake garbage for a real verdict.
+                            parsed["degraded"] = True
+                            logger.error("LLM OUTPUT PARSE_ERROR (no schema) role=%s provider=%s/%s", role, cur_provider, cur_model)
 
                         if idx > 0:
                             logger.info(
@@ -289,6 +464,9 @@ class UnifiedLLMClient:
                                 provider,
                                 model,
                             )
+                        # Persist token usage for EVERY role (incl. guardian/review
+                        # and degraded outputs -- tokens were spent either way).
+                        budget_snapshot = self.token_budget.record(usage, role=role)
                         latency_ms = int((time.perf_counter() - t0) * 1000)
                         return {
                             "data": parsed,
@@ -297,6 +475,8 @@ class UnifiedLLMClient:
                             "provider": cur_provider,
                             "model": cur_model,
                             "vision_degraded": vision_degraded,
+                            "role": role,
+                            "daily_token_usage": budget_snapshot,
                         }
                     except Exception as exc:
                         err_text = str(exc).strip()
@@ -307,6 +487,9 @@ class UnifiedLLMClient:
                         is_net_or_timeout = isinstance(
                             exc, (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError)
                         )
+                        # Budget-ledger failures are fail-closed, not failover-able.
+                        if isinstance(exc, LLMCallError) and "预算" in err_desc:
+                            raise
                         is_404 = "404" in err_desc or "NOT_FOUND" in err_desc
                         if is_404:
                             raise LLMCallError(f"模型名不存在 (HTTP 404): {cur_provider}/{cur_model} — {err_desc[:180]}") from exc

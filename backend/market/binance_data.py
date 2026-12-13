@@ -19,6 +19,31 @@ BINANCE_VISION = "https://data-api.binance.vision"
 OKX_API = "https://www.okx.com"
 
 
+# Data-source trust ranking (higher = more trustworthy). Signal-level source is
+# always the WORST source across every timeframe/request that fed the signal;
+# anything unrecognised is treated as "unavailable" (fail-closed).
+DATA_SOURCE_RANK: dict[str, int] = {
+    "binance_fapi": 40,  # Binance USD-M futures (primary)
+    "binance_vision": 20,  # Binance spot mirror
+    "okx_swap_mirror": 20,  # OKX swap mirror
+    "synthetic_demo": 10,
+    "unavailable": 0,
+}
+
+
+def normalize_data_source(source: Any) -> str:
+    """Normalise a raw source label; unknown/empty/None -> 'unavailable'."""
+    src = str(source or "").strip().lower()
+    return src if src in DATA_SOURCE_RANK else "unavailable"
+
+
+def worst_data_source(*sources: Any) -> str:
+    """Return the least trustworthy source among the inputs (worst wins)."""
+    if not sources:
+        return "unavailable"
+    return min((normalize_data_source(s) for s in sources), key=lambda s: DATA_SOURCE_RANK[s])
+
+
 _INTERVAL_SECONDS = {
     "1m": 60,
     "3m": 180,
@@ -70,7 +95,11 @@ class BinanceMarketClient:
             headers={"User-Agent": "BinanceAIQuant/1.0"},
         )
         self._fapi_blocked_until: float = 0.0
-        self.last_source: str = "binance_fapi"
+        # Informational only (most recent completed request). Never a signal
+        # source: per-request sources travel with the data (df.attrs /
+        # ticker["data_source"] / metrics["source"]). Unknown = unavailable,
+        # never optimistically "binance_fapi".
+        self.last_source: str = "unavailable"
         self._active_futures_symbols_cache: tuple[float, set[str]] = (0.0, set())
 
     async def close(self) -> None:
@@ -127,6 +156,7 @@ class BinanceMarketClient:
         except Exception:
             pass
 
+        self.last_source = "unavailable"
         return set()
 
     async def get_24h_tickers(self) -> dict[str, dict[str, Any]]:
@@ -149,6 +179,7 @@ class BinanceMarketClient:
                             "quote_volume": float(item.get("quoteVolume", 0) or 0),
                             "high_24h": float(item.get("highPrice", 0) or 0),
                             "low_24h": float(item.get("lowPrice", 0) or 0),
+                            "data_source": "binance_fapi",
                         }
                     if out:
                         self.last_source = "binance_fapi"
@@ -172,6 +203,7 @@ class BinanceMarketClient:
                         "quote_volume": float(item.get("quoteVolume", 0) or 0),
                         "high_24h": float(item.get("highPrice", 0) or 0),
                         "low_24h": float(item.get("lowPrice", 0) or 0),
+                        "data_source": "binance_vision",
                     }
                 if out:
                     self.last_source = "binance_vision"
@@ -200,6 +232,7 @@ class BinanceMarketClient:
                         "quote_volume": float(item.get("volCcy24h", 0) or 0) * last,
                         "high_24h": float(item.get("high24h", 0) or last),
                         "low_24h": float(item.get("low24h", 0) or last),
+                        "data_source": "okx_swap_mirror",
                     }
                 if out:
                     self.last_source = "okx_swap_mirror"
@@ -207,6 +240,7 @@ class BinanceMarketClient:
         except Exception as exc:
             logger.warning("OKX SWAP ticker error: %s", exc)
 
+        self.last_source = "unavailable"
         return {}
 
     async def get_klines(
@@ -219,7 +253,7 @@ class BinanceMarketClient:
     ) -> pd.DataFrame:
         """Fetch OHLCV DataFrame indexed by UTC DatetimeIndex. Fail-closed unless allow_synthetic=True."""
         raw: list[Any] = []
-        source_used = ""
+        source_used = "unavailable"
         if self._fapi_available():
             try:
                 resp = await self._client.get(
@@ -229,9 +263,11 @@ class BinanceMarketClient:
                 if resp.status_code == 451:
                     self._mark_fapi_blocked()
                 elif resp.status_code == 200:
-                    raw = resp.json()
-                    source_used = "binance_fapi"
-                    self.last_source = source_used
+                    payload = resp.json()
+                    if isinstance(payload, list) and payload:
+                        raw = payload
+                        source_used = "binance_fapi"
+                        self.last_source = source_used
             except Exception as exc:
                 logger.warning("FAPI klines error (%s %s): %s", symbol, interval, exc)
 
@@ -242,9 +278,11 @@ class BinanceMarketClient:
                     params={"symbol": symbol, "interval": interval, "limit": limit},
                 )
                 if resp.status_code == 200:
-                    raw = resp.json()
-                    source_used = "binance_vision"
-                    self.last_source = source_used
+                    payload = resp.json()
+                    if isinstance(payload, list) and payload:
+                        raw = payload
+                        source_used = "binance_vision"
+                        self.last_source = source_used
             except Exception as exc:
                 logger.warning("Binance Vision klines error (%s %s): %s", symbol, interval, exc)
 

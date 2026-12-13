@@ -74,7 +74,7 @@ def test_risk_engine_position_sizing_and_guardrails():
         pending_orders=[],
         current_price=200.0,
         atr_1h=2.5,
-    )
+    data_source="binance_fapi")
     assert audit.approved is True
     assert audit.sized_order is not None
     assert audit.sized_order["rr_ratio"] == 2.25
@@ -84,25 +84,25 @@ def test_risk_engine_position_sizing_and_guardrails():
 
     # 2. Poor Risk-Reward (< 1.5) -> rejected
     bad_rr = dict(good_decision, take_profit_1=202.0, take_profit_2=203.0)
-    audit_bad_rr = re.audit_decision(settings, bad_rr, acc, 10000.0, 10000.0, [], [], 200.0, 2.5)
+    audit_bad_rr = re.audit_decision(settings, bad_rr, acc, 10000.0, 10000.0, [], [], 200.0, 2.5, data_source="binance_fapi")
     assert audit_bad_rr.approved is False
     assert "盈亏比" in audit_bad_rr.rejection_reason
 
     # 3. Broken geometry (SL above entry on LONG) -> rejected
     bad_geo = dict(good_decision, stop_loss=205.0)
-    audit_bad_geo = re.audit_decision(settings, bad_geo, acc, 10000.0, 10000.0, [], [], 200.0, 2.5)
+    audit_bad_geo = re.audit_decision(settings, bad_geo, acc, 10000.0, 10000.0, [], [], 200.0, 2.5, data_source="binance_fapi")
     assert audit_bad_geo.approved is False
     assert "点位逻辑错误" in audit_bad_geo.rejection_reason
 
     # 4. Daily loss circuit breaker triggered (equity dropped 8.5% >= 8%) -> rejected
-    audit_dd = re.audit_decision(settings, good_decision, acc, 9150.0, 9150.0, [], [], 200.0, 2.5)
+    audit_dd = re.audit_decision(settings, good_decision, acc, 9150.0, 9150.0, [], [], 200.0, 2.5, data_source="binance_fapi")
     assert audit_dd.approved is False
     assert "熔断" in audit_dd.rejection_reason
 
     # 5. Macro blackout window active -> rejected
     audit_macro = re.audit_decision(
         settings, good_decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5, macro_blackout={"active": True}
-    )
+    , data_source="binance_fapi")
     assert audit_macro.approved is False
     assert "宏观" in audit_macro.rejection_reason
 
@@ -111,7 +111,7 @@ def test_risk_engine_position_sizing_and_guardrails():
         {"symbol": "BTCUSDT", "side": "LONG", "risk_usdt": 400.0},
         {"symbol": "ETHUSDT", "side": "LONG", "risk_usdt": 400.0},
     ]
-    audit_exp = re.audit_decision(settings, good_decision, acc, 10000.0, 10000.0, existing_longs, [], 200.0, 2.5)
+    audit_exp = re.audit_decision(settings, good_decision, acc, 10000.0, 10000.0, existing_longs, [], 200.0, 2.5, data_source="binance_fapi")
     assert audit_exp.approved is False
     assert "同方向" in audit_exp.rejection_reason
 
@@ -314,7 +314,7 @@ def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
         "take_profit_1": 103.5,
         "take_profit_2": 106.0,
     }
-    audit = re.audit_decision(settings, dec, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    audit = re.audit_decision(settings, dec, acc, 105.0, 105.0, [], [], 100.0, 1.2, data_source="binance_fapi")
     assert audit.approved is True
     assert audit.sized_order is not None
     assert audit.sized_order["leverage"] == 20.0
@@ -324,13 +324,13 @@ def test_risk_engine_fixed_margin_20x_10pct_and_anti_liquidation():
 
     # 2. Wide 4.5% SL at 20x (> 3.9% max_safe_sl_pct) -> strictly rejected (no silent auto-clamping)
     wide_near = dict(dec, stop_loss=95.5, take_profit_1=106.0, take_profit_2=109.0)
-    audit_clamped = re.audit_decision(settings, wide_near, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    audit_clamped = re.audit_decision(settings, wide_near, acc, 105.0, 105.0, [], [], 100.0, 1.2, data_source="binance_fapi")
     assert audit_clamped.approved is False
     assert "防爆仓" in audit_clamped.rejection_reason
 
     # 3. Way-too-wide 8.0% SL at 20x -> rejected cleanly
     too_wide = dict(dec, stop_loss=92.0, take_profit_1=114.0, take_profit_2=120.0)
-    audit_rej = re.audit_decision(settings, too_wide, acc, 105.0, 105.0, [], [], 100.0, 1.2)
+    audit_rej = re.audit_decision(settings, too_wide, acc, 105.0, 105.0, [], [], 100.0, 1.2, data_source="binance_fapi")
     assert audit_rej.approved is False
     assert "防爆仓" in audit_rej.rejection_reason
 
@@ -370,6 +370,8 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
                     "risk_per_trade_pct": 8.0,
                     "max_same_dir_risk_pct": 25.0,
                     "min_rr_ratio": 1.5,
+                    # Isolate guardian mechanics from extreme-vol leverage cap.
+                    "vol_leverage_cap_enabled": False,
                 },
             }
         )
@@ -408,6 +410,7 @@ def test_position_guardian_anomaly_tighten_close_and_reverse(tmp_path: Path):
                 "btc_5m": {"price": 50000.0, "recent_bar_change_pct": -0.9},
                 "snapshots": {
                     "ETHUSDT": {
+                        "data_source": "binance_fapi",
                         "tf_5m": {"price": 3040.0, "ema20": 3020.0, "vol_ratio": 1.2, "rsi14": 60.0},
                         "tf_15m": {"price": 3040.0, "ema20": 3010.0, "macd_hist": 0.1, "vol_ratio": 1.1},
                         "tf_1h": {"price": 3040.0, "atr14": 25.0, "ema_alignment": "BULL", "rsi14": 58.0, "nearest_support": 2980.0, "nearest_resistance": 3120.0},
@@ -636,7 +639,7 @@ def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
     a_btc = re.audit_decision(
         settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
         btc_guard_context={"bear_shock": True, "bull_shock": False, "summary": "BTC 15m(-1.1%)/1H(-1.6%) 共振急跌"},
-    )
+    data_source="binance_fapi")
     assert a_btc.approved is False
     assert "BTC" in a_btc.rejection_reason
 
@@ -644,7 +647,7 @@ def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
     a_cd = re.audit_decision(
         settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
         symbol_cooldown_info={"active": True, "remaining_minutes": 180},
-    )
+    data_source="binance_fapi")
     assert a_cd.approved is False
     assert "冷静锁" in a_cd.rejection_reason
 
@@ -653,13 +656,13 @@ def test_pro_trader_5_in_1_upgrade_pack(tmp_path: Path):
     a_fr = re.audit_decision(
         settings, base_dec, acc, 105.0, 105.0, [], [], 100.0, 1.5,
         funding_rate_pct=0.06, now_utc=pre_settle,
-    )
+    data_source="binance_fapi")
     assert a_fr.approved is False
     assert "费率" in a_fr.rejection_reason
 
     # 4. High-volatility wild coin (1H ATR = 3.8% >= 3.2%) auto-deleverages 20x -> 10x keeping 10% margin ($10.50)
     wild_dec = dict(base_dec, stop_loss=94.5, take_profit_1=108.5, take_profit_2=114.0)  # 5.5% SL safe under 10x!
-    a_wild = re.audit_decision(settings, wild_dec, acc, 105.0, 105.0, [], [], 100.0, 3.8)
+    a_wild = re.audit_decision(settings, wild_dec, acc, 105.0, 105.0, [], [], 100.0, 3.8, data_source="binance_fapi")
     assert a_wild.approved is True
     assert a_wild.sized_order is not None
     assert a_wild.sized_order["leverage"] == 10.0
@@ -778,7 +781,8 @@ def test_production_hardening_auth_naked_sl_live_cooldown_and_cleanup(tmp_path: 
                 assert unauth.post("/api/auth/login", json={"password": "quant-secret-2026"}).status_code == 200
                 assert unauth.get("/api/dashboard").status_code == 200
 
-            # Clear password cleanly
+            # Clear password cleanly (only allowed on localhost bind, P0-4)
+            app.state.bind_host = "127.0.0.1"
             r_clr = client.post("/api/auth/password", json={"current_password": "quant-secret-2026", "new_password": ""})
             assert r_clr.status_code == 200
             assert r_clr.json()["password_enabled"] is False
@@ -897,7 +901,7 @@ def test_risk_engine_rr_rounding_auto_calibration():
         "take_profit_1": 52100.0,
         "take_profit_2": 53500.0,
     }
-    audit = re.audit_decision(settings, btc_dec, acc, 108.97, 108.97, [], [], 50400.0, 350.0)
+    audit = re.audit_decision(settings, btc_dec, acc, 108.97, 108.97, [], [], 50400.0, 350.0, data_source="binance_fapi")
     # Fail-closed P0 3.4: never silently push TP2 to force approval; reject RR < min_rr_ratio directly
     assert audit.approved is False
     assert "盈亏比不足" in audit.rejection_reason
@@ -912,15 +916,15 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
     from backend.market.indicators import summarize_timeframe
     from backend.trading.engine import TradingEngine
 
-    def make_df(closes: list[float], lows=None, highs=None, opens=None, vols=None, taker_ratio: float = 0.62) -> pd.DataFrame:
+    def make_df(closes: list[float], lows=None, highs=None, opens=None, vols=None, taker_ratio: float = 0.62, end_shift_min: int = 15) -> pd.DataFrame:
         n = len(closes)
-        idx = pd.date_range("2026-12-01", periods=n, freq="15min", tz="UTC")
+        idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(minutes=end_shift_min), periods=n, freq="15min", tz="UTC")
         c = np.array(closes, dtype=float)
         o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
         h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.003
         l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.997
         v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
-        return pd.DataFrame(
+        df = pd.DataFrame(
             {
                 "Open": o,
                 "High": h,
@@ -932,6 +936,8 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
             },
             index=idx,
         )
+        df.attrs["data_source"] = "binance_fapi"
+        return df
 
     # 1. BOLL Deep Lower-Band Reversion (LONG) with strong lower wick + strong taker buy ratio
     boll_closes = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.6]
@@ -939,8 +945,8 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
     boll_lows = [p * 0.997 for p in boll_closes[:-1]] + [92.8]
     boll_highs = [p * 1.003 for p in boll_closes[:-1]] + [94.9]
     df_boll_15m = make_df(boll_closes, lows=boll_lows, highs=boll_highs, opens=boll_opens, taker_ratio=0.64)
-    df_boll_1h = make_df([100.0] * 48 + [98.5, 96.0], taker_ratio=0.58)
-    sigs_boll = detect_indicator_signals("SOLUSDT", df_boll_15m, df_boll_1h)
+    df_boll_1h = make_df([100.0] * 48 + [98.5, 96.0], taker_ratio=0.58, end_shift_min=60)
+    sigs_boll = detect_indicator_signals("SOLUSDT", df_boll_15m, df_boll_1h, df_4h=make_df([100.0] * 60, end_shift_min=240), enforce_freshness=False)
     assert any(s["strategy"] == "BOLL_EXTREME_REVERSION" and s["action"] == "OPEN_LONG" for s in sigs_boll)
     b_sig = next(s for s in sigs_boll if s["strategy"] == "BOLL_EXTREME_REVERSION")
     assert b_sig["taker_buy_pct"] >= 60.0
@@ -959,7 +965,7 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
     vols = [1000.0] * 48 + [1800.0, 2600.0]
     df_macd_15m = make_df(wave, vols=vols, taker_ratio=0.65)
     df_macd_1h = make_df([99.5 + 0.03 * i for i in range(50)], taker_ratio=0.55)
-    sigs_wave = detect_indicator_signals("ETHUSDT", df_macd_15m, df_macd_1h)
+    sigs_wave = detect_indicator_signals("ETHUSDT", df_macd_15m, df_macd_1h, df_4h=make_df([100.0] * 60, end_shift_min=240), enforce_freshness=False)
     assert len(sigs_wave) >= 1
     assert any(
         s["strategy"] in ("MACD_ZERO_CROSS", "MACD_ZERO_BREAKOUT", "SUPERTREND_KDJ") and s["action"] == "OPEN_LONG"
@@ -1020,7 +1026,12 @@ def test_indicator_strategies_boll_macd_supertrend_and_direct_execution(tmp_path
         eng = TradingEngine(cfg_mgr=cm, database=test_db)
 
         async def fake_get_klines(sym: str, interval: str = "1h", limit: int = 60):
-            return df_boll_15m if interval == "15m" else df_boll_1h
+            src = df_boll_15m if interval == "15m" else (df_boll_1h if interval == "1h" else make_df([100.0] * 60, end_shift_min=240))
+            out = src.copy()
+            step = {"15m": "15min", "1h": "1h", "4h": "4h"}[interval]
+            out.index = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(step), periods=len(out), freq=step, tz="UTC")
+            out.attrs["data_source"] = "binance_fapi"
+            return out
 
         async def fake_get_deriv(sym: str):
             return {"funding_rate_pct": -0.01, "oi_change_4h_pct": 3.5, "top_long_short_ratio": 1.05}
@@ -1114,16 +1125,18 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
 
     def make_df(closes: list[float], lows=None, highs=None, opens=None, vols=None, taker_ratio: float = 0.64) -> pd.DataFrame:
         n = len(closes)
-        idx = pd.date_range("2026-12-01", periods=n, freq="15min", tz="UTC")
+        idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(minutes=15), periods=n, freq="15min", tz="UTC")
         c = np.array(closes, dtype=float)
         o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
         h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
         l = np.array(lows, dtype=float) if lows is not None else np.minimum(o, c) * 0.998
         v = np.array(vols, dtype=float) if vols is not None else np.full(n, 1000.0)
-        return pd.DataFrame(
+        df = pd.DataFrame(
             {"Open": o, "High": h, "Low": l, "Close": c, "Volume": v, "quote_volume": v * c, "taker_buy_base": v * taker_ratio},
             index=idx,
         )
+        df.attrs["data_source"] = "binance_fapi"
+        return df
 
     # Single-strategy DF (BOLL deep break with normal 1.0x volume -> ONLY BOLL triggers, NOT RSI_WICK which needs vol >= 1.45x)
     closes_1 = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(45)] + [99.2, 98.2, 96.5, 94.0, 94.5]
@@ -1186,7 +1199,12 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
 
         # Case A: smart_tiered + ONLY 1 strategy -> MUST hand off to 5-Agent AI review (Tier 2), NOT blind-direct!
         async def fake_klines_single(sym: str, interval: str = "1h", limit: int = 60):
-            return df_single_15m if interval == "15m" else df_1h
+            src = df_single_15m if interval == "15m" else df_1h
+            out = src.copy()
+            step = {"15m": "15min", "1h": "1h", "4h": "4h"}[interval]
+            out.index = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(step), periods=len(out), freq=step, tz="UTC")
+            out.attrs["data_source"] = "binance_fapi"
+            return out
 
         eng.market.get_klines = fake_klines_single
         res_t2 = await eng.run_indicator_strategy_scan(force=True)
@@ -1207,7 +1225,12 @@ def test_scheme_c_smart_tiered_confluence_and_ai_handoff(tmp_path: Path):
         cm.update({"trading": {"indicator_execution_mode": "smart_tiered"}})
 
         async def fake_klines_dual(sym: str, interval: str = "1h", limit: int = 60):
-            return df_dual_15m if interval == "15m" else df_1h
+            src = df_dual_15m if interval == "15m" else df_1h
+            out = src.copy()
+            step = {"15m": "15min", "1h": "1h", "4h": "4h"}[interval]
+            out.index = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(step), periods=len(out), freq=step, tz="UTC")
+            out.attrs["data_source"] = "binance_fapi"
+            return out
 
         eng.market.get_klines = fake_klines_dual
         res_t1 = await eng.run_indicator_strategy_scan(force=True)
@@ -1324,7 +1347,7 @@ def test_binance_algo_orphan_order_cleanup_and_high_winrate_filters(tmp_path: Pa
         index=idx,
     )
     # Active sellers dumping (32% buy ratio) -> LONG signal MUST be dropped!
-    assert detect_indicator_signals("SOLUSDT", df_15m_dump_cvd, df_1h_flat) == []
+    assert detect_indicator_signals("SOLUSDT", df_15m_dump_cvd, df_1h_flat, df_4h=df_1h_flat, enforce_freshness=False) == []
 
     # Strong 1H waterfall bear trend (ADX >= 24, price < ema20 < ema50) -> counter-trend LONG MUST be blocked!
     df_15m_good_cvd = df_15m_dump_cvd.copy()
@@ -1334,7 +1357,7 @@ def test_binance_algo_orphan_order_cleanup_and_high_winrate_filters(tmp_path: Pa
         {"Open": h1_crash + 0.5, "High": h1_crash + 0.8, "Low": h1_crash - 0.8, "Close": h1_crash, "Volume": np.full(50, 2000.0)},
         index=idx,
     )
-    assert detect_indicator_signals("SOLUSDT", df_15m_good_cvd, df_1h_crash) == []
+    assert detect_indicator_signals("SOLUSDT", df_15m_good_cvd, df_1h_crash, df_4h=df_1h_crash, enforce_freshness=False) == []
 
 
 def test_turnkey_system_profiles_preserve_secrets_and_apply_atomically(tmp_path: Path):
@@ -1411,13 +1434,13 @@ def test_security_and_reliability_hardening_6_fixes(tmp_path: Path):
         "take_profit_1": 98500.0,
         "take_profit_2": 101000.0,
     }
-    audit_btc = re.audit_decision(s, btc_dec, acc, 100.0, 100.0, [], [], 95000.0, 600.0)
+    audit_btc = re.audit_decision(s, btc_dec, acc, 100.0, 100.0, [], [], 95000.0, 600.0, data_source="binance_fapi")
     assert audit_btc.approved is False
     assert "最小下单额" in audit_btc.rejection_reason
 
     # Same $80 notional on SOLUSDT (min $20) passes cleanly!
     sol_dec = dict(btc_dec, symbol="SOLUSDT", entry_price=150.0, stop_loss=146.0, take_profit_1=157.0, take_profit_2=162.0)
-    audit_sol = re.audit_decision(s, sol_dec, acc, 100.0, 100.0, [], [], 150.0, 2.0)
+    audit_sol = re.audit_decision(s, sol_dec, acc, 100.0, 100.0, [], [], 150.0, 2.0, data_source="binance_fapi")
     assert audit_sol.approved is True
 
     # 2. PositionGuardian does NOT false-alarm on SL progress after TP1 breakeven SL move!
@@ -1687,7 +1710,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
         freq: str = "15min",
     ) -> pd.DataFrame:
         n = len(closes)
-        idx = pd.date_range("2026-12-01", periods=n, freq=freq, tz="UTC")
+        idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(minutes=15), periods=n, freq=freq, tz="UTC")
         c = np.array(closes, dtype=float)
         o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
         h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
@@ -1725,7 +1748,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
         freq="1h",
     )
     assert classify_market_regime(df_chaos_1h, df_sqz_15m) == "HIGH_VOL_CHAOS"
-    assert detect_indicator_signals("SOLUSDT", df_sqz_15m, df_chaos_1h) == []
+    assert detect_indicator_signals("SOLUSDT", df_sqz_15m, df_chaos_1h, df_4h=df_chaos_1h, enforce_freshness=False) == []
 
     re = RiskEngine()
     acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
@@ -1742,7 +1765,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
     }
     chaos_audit = re.audit_decision(
         AppSettings(), chaos_dec, acc, 10000.0, 10000.0, [], [], 100.0, 4.5, regime_context={"regime": "HIGH_VOL_CHAOS"}
-    )
+    , data_source="binance_fapi")
     assert chaos_audit.approved is False
     assert "HIGH_VOL_CHAOS" in chaos_audit.rejection_reason
 
@@ -1755,7 +1778,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
     )
     edf_sqz_15m = enrich_dataframe(df_sqz_15m)
     assert bool(edf_sqz_15m["squeeze_release"].iloc[-1]) is True
-    sigs_sqz = detect_indicator_signals("SOLUSDT", df_sqz_15m, df_sqz_1h)
+    sigs_sqz = detect_indicator_signals("SOLUSDT", df_sqz_15m, df_sqz_1h, df_4h=df_sqz_1h, enforce_freshness=False)
     assert any(s["strategy"] == "SQUEEZE_VCP_BREAKOUT" and s["action"] == "OPEN_LONG" for s in sigs_sqz)
     assert not any(s["strategy"] == "BOLL_EXTREME_REVERSION" and s["action"] == "OPEN_SHORT" for s in sigs_sqz)
 
@@ -1790,7 +1813,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
     df_pb1_15m = build_ohlcv(pb1_c, opens=pb1_o, highs=pb1_h, lows=pb1_l, vols=pb1_v, taker_ratios=pb1_tr)
     edf_pb1 = enrich_dataframe(df_pb1_15m)
     assert _count_pullbacks_since_cross(edf_pb1, "LONG") == 1
-    sigs_pb1 = detect_indicator_signals("SOLUSDT", df_pb1_15m, df_trend_1h)
+    sigs_pb1 = detect_indicator_signals("SOLUSDT", df_pb1_15m, df_trend_1h, df_4h=df_trend_1h, enforce_freshness=False)
     hg_pb1 = [s for s in sigs_pb1 if s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" and s["action"] == "OPEN_LONG"]
     assert len(hg_pb1) == 1
     assert hg_pb1[0]["pullback_idx"] == 1
@@ -1815,7 +1838,7 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
     df_pb3_15m = build_ohlcv(pb3_c, opens=pb3_o, highs=pb3_h, lows=pb3_l, vols=pb3_v, taker_ratios=pb3_tr)
     edf_pb3 = enrich_dataframe(df_pb3_15m)
     assert _count_pullbacks_since_cross(edf_pb3, "LONG") >= 3
-    sigs_pb3 = detect_indicator_signals("SOLUSDT", df_pb3_15m, df_trend_1h)
+    sigs_pb3 = detect_indicator_signals("SOLUSDT", df_pb3_15m, df_trend_1h, df_4h=df_trend_1h, enforce_freshness=False)
     assert not any(s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" for s in sigs_pb3)
 
     # 4. SFP_LIQUIDITY_SWEEP detects causal sweep + taker/CVD confirmation
@@ -1834,13 +1857,13 @@ def test_regime_routing_7_strategies_and_oi_quadrants():
         lows=[99.4] * 60,
         freq="1h",
     )
-    sigs_sfp = detect_indicator_signals("SOLUSDT", df_sfp_15m, df_ranging_1h)
+    sigs_sfp = detect_indicator_signals("SOLUSDT", df_sfp_15m, df_ranging_1h, df_4h=df_ranging_1h, enforce_freshness=False)
     assert any(s["strategy"] == "SFP_LIQUIDITY_SWEEP" and s["action"] == "OPEN_LONG" for s in sigs_sfp)
 
     # Without buyer absorption (active sellers 35%), SFP LONG is blocked
     df_sfp_dump = df_sfp_15m.copy()
     df_sfp_dump["taker_buy_base"] = df_sfp_dump["Volume"] * 0.35
-    sigs_sfp_dump = detect_indicator_signals("SOLUSDT", df_sfp_dump, df_ranging_1h)
+    sigs_sfp_dump = detect_indicator_signals("SOLUSDT", df_sfp_dump, df_ranging_1h, df_4h=df_ranging_1h, enforce_freshness=False)
     assert not any(s["strategy"] == "SFP_LIQUIDITY_SWEEP" for s in sigs_sfp_dump)
 
     # 5. evaluate_binance_coin_intelligence OI 4-quadrant scoring + $20M volume + 15m pre-settlement window
@@ -2008,7 +2031,7 @@ def test_chandelier_ratchet_carver_vol_scaling_time_stop_and_config_roundtrip(tm
             "take_profit_1": 105.0,
             "take_profit_2": 110.0,
         }
-        aud_v = re.audit_decision(s_vol, dec_v, acc_v, 1000.0, 1000.0, [], [], 100.0, atr_val)
+        aud_v = re.audit_decision(s_vol, dec_v, acc_v, 1000.0, 1000.0, [], [], 100.0, atr_val, data_source="binance_fapi")
         assert aud_v.approved is True and aud_v.sized_order is not None
         lev_results.append(aud_v.sized_order["leverage"])
     assert lev_results == [20.0, 15.0, 10.0, 8.0]
@@ -2089,7 +2112,7 @@ def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
 
     def build_df(closes, opens=None, highs=None, lows=None, vols=None, taker_ratios=None, freq="15min"):
         n = len(closes)
-        idx = pd.date_range("2026-12-01", periods=n, freq=freq, tz="UTC")
+        idx = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(minutes=15), periods=n, freq=freq, tz="UTC")
         c = np.array(closes, dtype=float)
         o = np.array(opens, dtype=float) if opens is not None else np.concatenate([[c[0]], c[:-1]])
         h = np.array(highs, dtype=float) if highs is not None else np.maximum(o, c) * 1.002
@@ -2108,7 +2131,7 @@ def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
     l_sqz_dn = [p - 0.8 for p in c_sqz_dn[:90]] + [p - 0.12 for p in c_sqz_dn[90:118]] + [98.0, 96.0]
     df_sqz_dn_15m = build_df(c_sqz_dn, opens=o_sqz_dn, highs=h_sqz_dn, lows=l_sqz_dn, vols=[1000.0] * 118 + [2200.0, 3200.0], taker_ratios=[0.48] * 118 + [0.36, 0.32])
     df_sqz_dn_1h = build_df([100.0] * 55 + [99.9, 99.8, 99.7, 99.6, 99.5], highs=[100.4] * 55 + [100.2] * 5, lows=[99.6] * 55 + [99.4] * 5, freq="1h")
-    sigs_sqz_dn = detect_indicator_signals("SOLUSDT", df_sqz_dn_15m, df_sqz_dn_1h)
+    sigs_sqz_dn = detect_indicator_signals("SOLUSDT", df_sqz_dn_15m, df_sqz_dn_1h, df_4h=df_sqz_dn_1h, enforce_freshness=False)
     assert any(s["strategy"] == "SQUEEZE_VCP_BREAKOUT" and s["action"] == "OPEN_SHORT" for s in sigs_sqz_dn)
 
     bear_1h_c = [120.0 - 0.38 * i for i in range(80)]
@@ -2124,7 +2147,7 @@ def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
     pb_dn_l[-1] = 85.8
     df_pb_dn_15m = build_df(pb_dn_c, opens=pb_dn_o, highs=pb_dn_h, lows=pb_dn_l, vols=[1000.0] * 60 + [1050.0, 1200.0, 1300.0, 1900.0], taker_ratios=[0.42] * 61 + [0.52, 0.45, 0.34])
     assert _count_pullbacks_since_cross(enrich_dataframe(df_pb_dn_15m), "SHORT") == 1
-    sigs_pb_dn = detect_indicator_signals("SOLUSDT", df_pb_dn_15m, df_bear_1h)
+    sigs_pb_dn = detect_indicator_signals("SOLUSDT", df_pb_dn_15m, df_bear_1h, df_4h=df_bear_1h, enforce_freshness=False)
     assert any(s["strategy"] == "HOLY_GRAIL_FIRST_PULLBACK" and s["action"] == "OPEN_SHORT" for s in sigs_pb_dn)
 
     # 3. Alpha Decay Guard + Engine kline limits (240 for 15m/1h, 120 for 4h)
@@ -2184,7 +2207,12 @@ def test_symmetric_shorts_decay_guard_and_kline_limits(tmp_path: Path):
 
         async def fake_klines(sym: str, interval: str = "1h", limit: int = 60):
             fetched_limits.append((interval, limit))
-            return df_b15 if interval == "15m" else (df_b1h if interval == "1h" else df_b4h)
+            src = df_b15 if interval == "15m" else (df_b1h if interval == "1h" else df_b4h)
+            out = src.copy()
+            step = {"15m": "15min", "1h": "1h", "4h": "4h"}[interval]
+            out.index = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("15min") - pd.Timedelta(step), periods=len(out), freq=step, tz="UTC")
+            out.attrs["data_source"] = "binance_fapi"
+            return out
 
         async def fake_deriv(sym: str):
             return {"funding_rate_pct": -0.015, "oi_change_4h_pct": 4.2, "top_long_short_ratio": 1.05}
@@ -2247,7 +2275,7 @@ def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
         current_price=1.1389,
         atr_1h=0.02,
         now_utc=now_utc,
-    )
+    data_source="binance_fapi")
     assert blocked.approved is False
     assert "防手贱早平保护" in blocked.rejection_reason
 
@@ -2256,20 +2284,20 @@ def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
     assert (
         re.audit_decision(
             settings, close_dec, acc, 1000.0, 900.0, [aged_open], [], 1.1389, 0.02, now_utc=now_utc
-        ).approved
+        , data_source="binance_fapi").approved
         is True
     )
     assert (
         re.audit_decision(
             settings, close_dec, acc, 1000.0, 900.0, [fresh_open], [], 1.1600, 0.02, now_utc=now_utc
-        ).approved
+        , data_source="binance_fapi").approved
         is True
     )
     tp1_open = dict(fresh_open, tp1_hit=1)
     assert (
         re.audit_decision(
             settings, close_dec, acc, 1000.0, 900.0, [tp1_open], [], 1.1389, 0.02, now_utc=now_utc
-        ).approved
+        , data_source="binance_fapi").approved
         is True
     )
 
@@ -2347,6 +2375,7 @@ def test_profit_asymmetry_anti_churn_and_guard_discipline(tmp_path: Path):
                 "btc_5m": {"price": 95000.0, "recent_bar_change_pct": -0.1},
                 "snapshots": {
                     "SOLUSDT": {
+                        "data_source": "binance_fapi",
                         "tf_5m": {"price": 99.1, "ema20": 99.8, "vol_ratio": 2.0, "rsi14": 40.0},
                         "tf_15m": {"price": 99.1, "ema20": 99.5, "macd_hist": -0.02, "vol_ratio": 1.1},
                         "tf_1h": {"price": 99.1, "atr14": 1.5},
@@ -2489,7 +2518,7 @@ def test_batch1_p0_security_data_failclosed_and_execution_hardening(tmp_path: Pa
         },
         index=idx,
     )
-    assert detect_indicator_signals("SOLUSDT", no_taker_df, no_taker_df) == []
+    assert detect_indicator_signals("SOLUSDT", no_taker_df, no_taker_df, df_4h=no_taker_df, enforce_freshness=False) == []
 
     # RiskEngine rejects degraded / synthetic data sources
     re = RiskEngine()
@@ -2708,7 +2737,7 @@ def test_batch2_llm_guardrails_schema_models_and_news_layer():
     }
     aud_wl = re.audit_decision(
         settings, dec, acc, 10000.0, 10000.0, [], [], 100.0, 1.5, allowed_symbols=["BTCUSDT", "ETHUSDT"]
-    )
+    , data_source="binance_fapi")
     assert aud_wl.approved is False and "白名单" in aud_wl.rejection_reason
 
     sol_dec = dict(dec, symbol="SOLUSDT")
@@ -2724,7 +2753,7 @@ def test_batch2_llm_guardrails_schema_models_and_news_layer():
         1.5,
         allowed_symbols=["SOLUSDT"],
         challenger_risk_level="EXTREME",
-    )
+    data_source="binance_fapi")
     assert aud_ext.approved is False and "EXTREME" in aud_ext.rejection_reason
 
     aud_news = re.audit_decision(
@@ -2740,7 +2769,7 @@ def test_batch2_llm_guardrails_schema_models_and_news_layer():
         allowed_symbols=["SOLUSDT"],
         challenger_risk_level="LOW",
         news_macro_regime="HIGH_RISK",
-    )
+    data_source="binance_fapi")
     assert aud_news.approved is False and "HIGH_RISK" in aud_news.rejection_reason
 
     # 4.4 Model validation failure + 4.5 Vision downgrade + 4.6 Schema parse_error fail-closed degradation
@@ -2883,7 +2912,7 @@ def test_batch3_phase5_conservative_defaults_risk_cap_and_paper_friction(tmp_pat
         "take_profit_1": 108.0,
         "take_profit_2": 116.0,
     }
-    aud_cap = re.audit_decision(s_fm, big_sl_dec, acc, 1000.0, 1000.0, [], [], 100.0, 1.5)
+    aud_cap = re.audit_decision(s_fm, big_sl_dec, acc, 1000.0, 1000.0, [], [], 100.0, 1.5, data_source="binance_fapi")
     assert aud_cap.approved is False and "单笔止损风险超限" in aud_cap.rejection_reason
 
     # 5.1 Wilson CI helper sanity check
@@ -2947,3 +2976,113 @@ def test_batch3_phase5_conservative_defaults_risk_cap_and_paper_friction(tmp_pat
 
 
 
+
+# --- Volatility exposure filter (risk regulator, not alpha) ---
+
+def _closes_from_returns(rets, start=100.0):
+    closes = [start]
+    for r in rets:
+        closes.append(closes[-1] * (1.0 + r))
+    return closes
+
+
+def _calm_then_volatile_closes():
+    # 365 calm days (alternating +-0.2%) then 14 volatile days (+-3%):
+    # latest vol14 must rank at the top of its own 365d distribution.
+    calm = [0.002 if i % 2 == 0 else -0.002 for i in range(365)]
+    volatile = [0.03 if i % 2 == 0 else -0.03 for i in range(14)]
+    return _closes_from_returns(calm + volatile)
+
+
+def _volatile_then_calm_closes():
+    volatile = [0.03 if i % 2 == 0 else -0.03 for i in range(365)]
+    calm = [0.002 if i % 2 == 0 else -0.002 for i in range(14)]
+    return _closes_from_returns(volatile + calm)
+
+
+def test_vol14_percentile_extremes_and_insufficient_history():
+    from backend.trading.risk_engine import vol14_percentile
+
+    assert vol14_percentile(_calm_then_volatile_closes()) >= 80.0
+    assert vol14_percentile(_volatile_then_calm_closes()) < 80.0
+    assert vol14_percentile([100.0] * 100) is None
+    assert vol14_percentile([]) is None
+    assert vol14_percentile(None) is None
+
+
+def test_vol_exposure_filter_halves_risk_and_failsafe():
+    from backend.config import RiskConfig
+
+    re = RiskEngine()
+    # Default OFF per holdout monotonicity evidence; explicitly enable here
+    # to test the retained code path.
+    assert RiskConfig().vol_exposure_filter_enabled is False
+    assert RiskConfig().vol_leverage_cap_enabled is True
+    settings = AppSettings(risk=RiskConfig(**{**RISK_PRESETS["aggressive"], "vol_exposure_filter_enabled": True, "vol_leverage_cap_enabled": False}))
+    acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    decision = {
+        "action": "OPEN_LONG",
+        "symbol": "SOLUSDT",
+        "order_type": "MARKET",
+        "selected_strategy": "TREND_PULLBACK",
+        "market_regime": "TRENDING_UP",
+        "entry_price": 200.0,
+        "stop_loss": 196.0,
+        "take_profit_1": 206.0,
+        "take_profit_2": 212.0,
+        "confidence": 80,
+    }
+
+    base = re.audit_decision(settings, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                             data_source="binance_fapi", daily_closes=_volatile_then_calm_closes())
+    assert base.approved and base.sized_order["vol_risk_factor"] == 1.0
+
+    high_vol = re.audit_decision(settings, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                                 data_source="binance_fapi", daily_closes=_calm_then_volatile_closes())
+    assert high_vol.approved
+    assert high_vol.sized_order["vol14_percentile"] >= 80.0
+    assert high_vol.sized_order["vol_risk_factor"] == 0.5
+    assert high_vol.sized_order["risk_usdt"] == pytest.approx(base.sized_order["risk_usdt"] * 0.5, rel=0.02)
+    assert any(c["name"] == "波动率降暴露过滤器" and "降至 50%" in c["detail"] for c in high_vol.checks)
+
+    # Insufficient history: fail-safe, no reduction, never an increase.
+    short = re.audit_decision(settings, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                              data_source="binance_fapi", daily_closes=[100.0] * 50)
+    assert short.approved and short.sized_order["vol_risk_factor"] == 1.0
+    assert short.sized_order["risk_usdt"] == pytest.approx(base.sized_order["risk_usdt"], rel=0.02)
+
+    # Toggle off: high vol does not reduce risk.
+    settings_off = AppSettings(risk=RiskConfig(**{**RISK_PRESETS["aggressive"], "vol_exposure_filter_enabled": False}))
+    off = re.audit_decision(settings_off, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                            data_source="binance_fapi", daily_closes=_calm_then_volatile_closes())
+    assert off.approved and off.sized_order["vol_risk_factor"] == 1.0
+
+    # Factor is capped at 1.0 by config validation (can never increase risk).
+    with pytest.raises(Exception):
+        RiskConfig(vol_exposure_risk_factor=1.5)
+
+
+def test_vol_leverage_cap_extreme_only_stepwise():
+    from backend.config import RiskConfig
+
+    re = RiskEngine()
+    acc = {"daily_start_equity": 10000.0, "consecutive_losses": 0, "cooldown_until": None, "halted_reason": None}
+    decision = {
+        "action": "OPEN_LONG", "symbol": "SOLUSDT", "order_type": "MARKET",
+        "selected_strategy": "TREND_PULLBACK", "market_regime": "TRENDING_UP",
+        "entry_price": 200.0, "stop_loss": 199.0,
+        "take_profit_1": 206.0, "take_profit_2": 212.0, "confidence": 80,
+    }
+    settings = AppSettings(risk=RiskConfig(**RISK_PRESETS["aggressive"]))
+    assert settings.risk.vol_exposure_filter_enabled is False
+    extreme = re.audit_decision(settings, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                                data_source="binance_fapi", daily_closes=_calm_then_volatile_closes())
+    assert extreme.approved
+    assert extreme.sized_order["vol14_percentile"] >= 90.0
+    assert extreme.sized_order["leverage"] <= 2.0
+    assert extreme.sized_order["vol_risk_factor"] == 1.0  # cap only, no position scaling
+    assert any(c["name"] == "极端波动杠杆上限" for c in extreme.checks)
+    calm = re.audit_decision(settings, decision, acc, 10000.0, 10000.0, [], [], 200.0, 2.5,
+                             data_source="binance_fapi", daily_closes=_volatile_then_calm_closes())
+    assert calm.approved
+    assert not any(c["name"] == "极端波动杠杆上限" for c in calm.checks)

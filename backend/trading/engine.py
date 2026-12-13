@@ -77,7 +77,33 @@ class TradingEngine:
         self._funding_rate_cache: dict[str, float] = {}
         self._funding_rate_cache_ts: float = 0.0
         self._last_decay_alert_ts: dict[str, float] = {}
+        self._daily_closes_cache: dict[tuple[str, str], list[float]] = {}
         self._started = False
+
+    async def _get_daily_closes(self, symbol: str) -> list[float]:
+        """Completed UTC daily closes (400 bars) for the vol exposure filter.
+
+        Cached per (symbol, UTC date). Any failure returns [] so the risk
+        engine fail-safe applies (no exposure reduction, logged there).
+        """
+        if not symbol:
+            return []
+        key = (symbol, datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        cached = self._daily_closes_cache.get(key)
+        if cached is not None:
+            return cached
+        closes: list[float] = []
+        try:
+            df = await self.market.get_klines(symbol, "1d", 400)
+            if df is not None and not df.empty and "Close" in df.columns:
+                closes = [float(c) for c in df["Close"].tolist() if float(c) > 0]
+        except Exception as exc:
+            logger.warning("日线拉取失败 %s（波动率过滤器将 fail-safe）: %s", symbol, exc)
+            closes = []
+        # Keep cache bounded: only today's entries matter.
+        self._daily_closes_cache = {k: v for k, v in self._daily_closes_cache.items() if k[1] == key[1]}
+        self._daily_closes_cache[key] = closes
+        return closes
 
     async def start(self) -> None:
         if self._started:
@@ -125,6 +151,13 @@ class TradingEngine:
             max_instances=1,
         )
         self.scheduler.add_job(self.daily_summary_job, "cron", hour=0, minute=5, id="daily_summary")
+        await self._startup_recovery()
+        if settings.trading.mode != "paper" or self.review_coach.has_any_llm_key(settings):
+            try:
+                await self.committee.client.ensure_models_validated(settings.llm)
+            except Exception as exc:
+                logger.error("LLM model validation failed at startup: %s", exc)
+                await self.db.log_event("CRITICAL", "LLM", f"模型校验失败，LLM 调用将 fail-closed: {exc}")
         self.scheduler.start()
         self._started = True
         self.sync_agent_models()
@@ -132,6 +165,71 @@ class TradingEngine:
         self.cleanup_old_charts()
         live_hub.emit("risk_executor", f"引擎启动完成（{settings.trading.mode.upper()}），进入 24/7 AI+指标双引擎巡航守护")
         await self.db.log_event("INFO", "SYSTEM", "量化引擎启动完成，进入 24/7 AI 投委会 + 经典指标双引擎自动监控状态")
+
+    async def _startup_recovery(self) -> list[dict[str, Any]]:
+        """Reconcile pending order intents against the exchange before any new
+        entry is allowed (P0-1). Unknown intents block their symbol; recovery
+        failure blocks every symbol that still has a non-terminal intent."""
+        settings = self.cfg_mgr.settings
+        mode = settings.trading.mode
+        if mode == "paper":
+            return []
+        try:
+            async with self._order_exec_lock:
+                events = await self.binance_broker.recover_pending_intents(settings, mode)
+        except Exception as exc:
+            logger.error("Startup intent recovery failed (%s): %s", mode, exc)
+            try:
+                pending = await self.db.get_order_intents(
+                    mode,
+                    limit=200,
+                    statuses=self.binance_broker.RECOVERABLE_INTENT_STATUSES,
+                )
+                self.binance_broker.block_symbols([i["symbol"] for i in pending])
+            except Exception as db_exc:
+                logger.error("Failed to load pending intents after recovery failure: %s", db_exc)
+            await self.db.log_event(
+                "CRITICAL",
+                "EXECUTION",
+                f"启动恢复对账失败（{exc}），存在未决意图的币种已禁止新开仓，请人工核查币安持仓/挂单",
+            )
+            if settings.notify.notify_on_risk_halt:
+                await self.notify.send_alert(
+                    settings.notify,
+                    "启动恢复对账失败",
+                    [f"模式: `{mode.upper()}`", f"错误: {exc}", "未决意图币种已禁止新开仓，请立即人工核查。"],
+                    color="red",
+                )
+            return []
+        critical_types = {
+            "intent_recovery_unknown",
+            "intent_recovery_emergency_close_failed",
+            "intent_recovery_emergency_close",
+        }
+        for ev in events:
+            level = "CRITICAL" if ev.get("type") in critical_types else "INFO"
+            live_hub.emit("risk_executor", ev["message"], level="ERROR" if level == "CRITICAL" else "INFO")
+            await self.db.log_event(level, "EXECUTION", ev["message"], ev)
+            if ev.get("type") in critical_types and settings.notify.notify_on_risk_halt:
+                await self.notify.send_alert(
+                    settings.notify, f"启动恢复告警 | {ev.get('symbol', '')}", [ev["message"]], color="red"
+                )
+        return events
+
+    async def cancel_pending_order_locked(self, order: dict[str, Any]) -> dict[str, Any]:
+        """Cancel a pending limit order inside the order execution lock.
+        NOTE: backend/app.py should call this instead of the broker directly."""
+        settings = self.cfg_mgr.settings
+        async with self._order_exec_lock:
+            return await self.binance_broker.cancel_pending_order(settings, order["mode"], order)
+
+    async def cleanup_orphan_orders_locked(self) -> dict[str, Any]:
+        """Orphan-order cleanup inside the order execution lock.
+        NOTE: backend/app.py should call this instead of the broker directly."""
+        settings = self.cfg_mgr.settings
+        mode = settings.trading.mode
+        async with self._order_exec_lock:
+            return await self.binance_broker.cleanup_orphan_orders(settings, mode)
 
     def reschedule_jobs(self) -> None:
         """Hot-reload APScheduler radar/committee/indicator intervals immediately when changed via Web UI."""
@@ -283,7 +381,7 @@ class TradingEngine:
                 self.market.get_klines("BTCUSDT", "15m", 60),
                 self.market.get_klines("BTCUSDT", "1h", 60),
             )
-            if getattr(self.market, "last_source", "") == "synthetic_demo":
+            if {df15.attrs.get("data_source"), df1h.attrs.get("data_source")} == {"synthetic_demo"}:
                 return {
                     "bear_shock": False,
                     "bull_shock": False,
@@ -373,9 +471,15 @@ class TradingEngine:
                     )
             else:
                 try:
+                    if getattr(self.binance_broker, "_unresolved_symbols", None):
+                        events.extend(
+                            await self.binance_broker.recover_pending_intents(settings, mode)
+                        )
                     open_pos = await self.db.get_open_positions(mode)
                     atr15_map = await self._get_tp1_atr15_map(open_pos) if settings.risk.trailing_stop_after_tp1 else {}
-                    events = await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
+                    events.extend(
+                        await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
+                    )
                 except Exception as exc:
                     logger.warning("Exchange state sync error (%s): %s", mode, exc)
 
@@ -443,7 +547,7 @@ class TradingEngine:
         try:
             live_hub.emit("chief_trader", f"AI 战后复盘教练正在深度复盘 {pos['symbol']} 已平仓交易...", level="INFO")
             review = await self.review_coach.review_closed_position(settings, pos, original_session=orig_session)
-            if lesson_id:
+            if lesson_id and not review.get("skip_lesson_update"):
                 await self.db.update_lesson(lesson_id, review["summary"])
             live_hub.emit("chief_trader", f"战后深度复盘已写入大总管错题本：{review['summary'][:110]}", level="INFO")
             await self.db.log_event("INFO", "COACH", review["summary"], review.get("data"))
@@ -945,6 +1049,7 @@ class TradingEngine:
                         "take_profit_1": s_obj["take_profit_1"],
                         "take_profit_2": s_obj["take_profit_2"],
                         "confidence": int(round(cand["final_score"])),
+                        "indicator_direct": True,
                         "reasoning": (
                             f"[经典指标直驱 · {s_obj['strategy_cn']}] {s_obj['reason']} | "
                             f"币安合约情报: {cand['intel_summary']} (综合评分 {cand['final_score']}/100)"
@@ -965,7 +1070,8 @@ class TradingEngine:
                         "btc_guard_context": btc_guard,
                         "funding_rate_pct": cand["derivatives"].get("funding_rate_pct"),
                         "symbol_cooldown_info": sym_cd,
-                        "data_source": s_obj.get("data_source") or self.market.last_source,
+                        "data_source": s_obj.get("data_source") or "unavailable",
+                        "daily_closes": await self._get_daily_closes(c_sym),
                     }
                     if "regime_context" in audit_params and settings.trading.regime_filter_enabled:
                         audit_kwargs["regime_context"] = cand.get("regime_context")
@@ -1297,12 +1403,13 @@ class TradingEngine:
                         executed_actions.append({"symbol": sym, "action": "HOLD", "reason": f"收紧止损点位 {new_sl:g} 未通过盈利/0.5xATR距离/冷却校验，保持原止损"})
                         continue
                     self._last_tighten_ts[sym] = time.time()
-                    if mode == "paper":
-                        await self.db.update_position(pos["id"], stop_loss=round(new_sl, 6))
-                        summary = f"[PAPER] 持仓哨兵已将 {sym} 硬止损收紧至 {new_sl:g}（{reason}）"
-                    else:
-                        upd = await self.binance_broker.update_stop_loss(settings, mode, pos, new_sl)
-                        summary = f"{upd['summary']}（{reason}）"
+                    async with self._order_exec_lock:
+                        if mode == "paper":
+                            await self.db.update_position(pos["id"], stop_loss=round(new_sl, 6))
+                            summary = f"[PAPER] 持仓哨兵已将 {sym} 硬止损收紧至 {new_sl:g}（{reason}）"
+                        else:
+                            upd = await self.binance_broker.update_stop_loss(settings, mode, pos, new_sl)
+                            summary = f"{upd['summary']}（{reason}）"
                     live_hub.emit("risk_executor", summary, level="INFO")
                     await self.db.log_event("INFO", "GUARD", summary, dec)
                     if settings.notify.notify_on_trade:
@@ -1392,7 +1499,8 @@ class TradingEngine:
                                 btc_guard_context=btc_guard,
                                 funding_rate_pct=funding_pct,
                                 symbol_cooldown_info=sym_cooldown,
-                                data_source=self.market.last_source,
+                                data_source=snap.get("data_source") or "unavailable",
+                                daily_closes=await self._get_daily_closes(sym),
                             )
                             if audit.approved and audit.sized_order:
                                 if mode == "paper":
@@ -1465,7 +1573,11 @@ class TradingEngine:
             today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             if self._daily_tokens_date != today_utc:
                 self._daily_tokens_date = today_utc
-                self._daily_tokens_used = 0
+            try:
+                self._daily_tokens_used = int(self.committee.client.daily_token_usage().get("total_tokens") or 0)
+            except Exception as exc:
+                logger.error("Token budget ledger unreadable, fail-closed: %s", exc)
+                return {"skipped": True, "reason": "Token 预算账本读取失败，fail-closed 跳过本轮 AI 会诊"}
             if not demo_mode and self._daily_tokens_used >= settings.trading.daily_token_budget:
                 msg = f"今日 LLM Token 消耗已达上限 ({self._daily_tokens_used}/{settings.trading.daily_token_budget})，自动熔断跳过本轮 AI 会诊"
                 logger.warning(msg)
@@ -1489,7 +1601,7 @@ class TradingEngine:
             btc_context = {
                 "btc_price": scan["btc_price"],
                 "btc_change_24h_pct": scan["btc_change_24h"],
-                "market_source": scan.get("data_source", "binance_fapi"),
+                "market_source": scan.get("data_source", "unavailable"),
             }
             account_summary = await self.get_account_summary()
             pending_orders = await self.db.get_pending_orders(mode)
@@ -1518,9 +1630,11 @@ class TradingEngine:
                 await self.db.log_event("ERROR", "LLM", str(exc))
                 raise
 
-            self._daily_tokens_used += int((committee_out.get("token_usage") or {}).get("total_tokens") or 0)
+            # token usage persisted by llm_client ledger; no in-memory double count
 
             decision = committee_out["chief_decision"]
+            if demo_mode:
+                decision = dict(decision, demo_mode=True)
             chosen_symbol = str(decision.get("symbol", "")).upper().strip()
             action = str(decision.get("action", "HOLD")).upper().strip()
             # 4.8 Decision freshness & live mark price refresh before execution
@@ -1599,10 +1713,15 @@ class TradingEngine:
                     funding_rate_pct=funding_pct,
                     symbol_cooldown_info=sym_cooldown,
                     regime_context=regime_ctx if (settings.trading.regime_filter_enabled and regime_ctx) else None,
-                    data_source=None if demo_mode else scan.get("data_source", self.market.last_source),
+                    data_source="synthetic_demo" if demo_mode else scan.get("data_source", "unavailable"),
                     allowed_symbols=committee_out["candidate_symbols"] if action in ("OPEN_LONG", "OPEN_SHORT") else None,
                     challenger_risk_level=(committee_out.get("challenger_report") or {}).get("overall_risk_level"),
                     news_macro_regime=(committee_out.get("news_report") or {}).get("macro_regime"),
+                    daily_closes=(
+                        await self._get_daily_closes(chosen_symbol)
+                        if chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT")
+                        else None
+                    ),
                 )
 
                 exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"

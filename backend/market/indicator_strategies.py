@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from backend.market.binance_data import drop_unclosed_bar
+from backend.market.binance_data import drop_unclosed_bar, worst_data_source
 from backend.market.indicators import _smart_round, classify_market_regime, enrich_dataframe
 
 
@@ -113,10 +113,20 @@ def detect_indicator_signals(
     df_4h: pd.DataFrame | None = None,
     enabled: dict[str, bool] | None = None,
     require_real_taker: bool = True,
-    enforce_freshness: bool = False,
+    enforce_freshness: bool = True,
 ) -> list[dict[str, Any]]:
-    """Evaluate regime-gated indicator strategies strictly on confirmed closed 15m + 1H + 4H OHLCV."""
+    """Evaluate regime-gated indicator strategies strictly on confirmed closed 15m + 1H + 4H OHLCV.
+
+    Fail-closed data gate (defaults): freshness is enforced and 4H data is
+    mandatory — missing/short 4H or stale bars on any timeframe yield no new
+    entry signals. Historical backtests must pass enforce_freshness=False
+    explicitly (and still supply real 4H bars).
+    """
     if df_15m is None or len(df_15m) < 30 or df_1h is None or len(df_1h) < 30:
+        return []
+    # 4H macro context is mandatory: no 4H data -> no new entry signals
+    # (never degrade to a NEUTRAL bias pass-through).
+    if df_4h is None or len(df_4h) < 30:
         return []
 
     flags: dict[str, bool] = {
@@ -137,15 +147,24 @@ def detect_indicator_signals(
     live_price = float(df_15m["Close"].iloc[-1])
     eval_15m = drop_unclosed_bar(df_15m, "15m") if len(df_15m) >= 32 else df_15m
     eval_1h = drop_unclosed_bar(df_1h, "1h") if len(df_1h) >= 32 else df_1h
-    eval_4h = drop_unclosed_bar(df_4h, "4h") if (df_4h is not None and len(df_4h) >= 32) else df_4h
+    eval_4h = drop_unclosed_bar(df_4h, "4h") if len(df_4h) >= 32 else df_4h
+    if eval_4h is None or len(eval_4h) < 30:
+        return []
 
     if enforce_freshness:
+        # Max age of the last closed bar's open time per timeframe
+        # (15m: 40m, 1H: 2h15m, 4H: 9h). Stale or future-dated bars on ANY
+        # timeframe block new entry signals.
+        _max_age_sec = {"15m": 2400.0, "1h": 8100.0, "4h": 32400.0}
         try:
-            last_ts = eval_15m.index[-1]
-            if isinstance(last_ts, pd.Timestamp):
+            now_utc = datetime.now(timezone.utc)
+            for _df, _tf in ((eval_15m, "15m"), (eval_1h, "1h"), (eval_4h, "4h")):
+                last_ts = _df.index[-1]
+                if not isinstance(last_ts, pd.Timestamp):
+                    return []
                 ts_utc = last_ts.tz_convert(timezone.utc) if last_ts.tzinfo is not None else last_ts.tz_localize(timezone.utc)
-                stale_sec = (datetime.now(timezone.utc) - ts_utc.to_pydatetime()).total_seconds()
-                if stale_sec > 2400.0:  # > 40m old closed 15m bar = stale feed
+                age_sec = (now_utc - ts_utc.to_pydatetime()).total_seconds()
+                if age_sec > _max_age_sec[_tf] or age_sec < -300.0:
                     return []
         except Exception:
             return []
@@ -231,7 +250,13 @@ def detect_indicator_signals(
     has_real_taker = "taker_buy_base" in eval_15m.columns and bool(eval_15m["taker_buy_base"].tail(3).notna().all())
     if require_real_taker and not has_real_taker:
         return []
-    data_source = str(df_15m.attrs.get("data_source") or df_1h.attrs.get("data_source") or "unknown")
+    # Signal source = worst across 15m/1H/4H (missing label = unavailable).
+    # Always explicit so downstream risk gates never see None/unknown.
+    data_source = worst_data_source(
+        df_15m.attrs.get("data_source"),
+        df_1h.attrs.get("data_source"),
+        df_4h.attrs.get("data_source"),
+    )
     taker2 = float(e15["taker_buy_pct"].tail(2).mean())
     taker3 = float(e15["taker_buy_pct"].tail(3).mean())
     taker_1h = float(e1h["taker_buy_pct"].tail(3).mean())
@@ -1076,6 +1101,7 @@ def summarize_symbol_confluence(signals: list[dict[str, Any]]) -> dict[str, Any]
             orthogonal_sigs.append(s)
 
     primary = dict(orthogonal_sigs[0])
+    primary["data_source"] = worst_data_source(*(s.get("data_source") for s in orthogonal_sigs))
     confluence_count = len(orthogonal_sigs)
     cn_names = [s["strategy_cn"] for s in orthogonal_sigs]
     primary["confluence_count"] = confluence_count

@@ -5,6 +5,43 @@ from __future__ import annotations
 import json
 from typing import Any
 
+# --- Vision-fallback honesty (P1) -------------------------------------------------
+# When the chart image is dropped (e.g. text-only DeepSeek failover), the prompt
+# must not claim a chart is attached. llm_client runs strip_chart_claims() on both
+# system and user prompts and prepends this banner instead.
+NO_CHART_BANNER = (
+    "【无图决策提示：本次未附带任何 K 线图片（视觉模型已降级为纯文本），"
+    "请仅依据结构化数值指标研判，禁止声称看到图片或描述图中形态】"
+)
+
+_CHART_CLAIM_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    (
+        "已附上该币种最新【4H + 1H 双周期 K 线图】，请重点结合图片视觉形态与下方精确数据综合研判。",
+        "本次未附带 K 线图片，请仅基于下方精确多周期指标与支撑压力数据研判，禁止声称看到图片。",
+    ),
+    (
+        "你将同时看到该币种的【4H大趋势 + 1H入场周期 双K线图】以及程序精确计算好的多周期 Regime 与订单流数值",
+        "本次没有 K 线图片，你只能看到程序精确计算好的多周期 Regime 与订单流数值",
+    ),
+    ("请像顶级职业图表交易员一样，结合图片视觉形态与精确数值做客观分析：",
+     "请像顶级职业交易员一样，仅结合精确数值做客观分析（无图，禁止编造视觉形态）："),
+    ("你从K线图与挤压/SFP指标中看到的直观形态描述(30-80字)",
+     "基于数值指标推断的形态描述(30-80字，未看图，禁止声称看到K线图)"),
+    ("结合图片视觉形态", "仅结合数值指标"),
+    ("已附上", "未附带"),
+    ("附图", "无图"),
+)
+
+
+def strip_chart_claims(system_prompt: str, user_prompt: str) -> tuple[str, str]:
+    """Remove every 'chart attached / you can see the chart' claim for text-only fallback."""
+    sys_out, usr_out = system_prompt, user_prompt
+    for old, new in _CHART_CLAIM_REPLACEMENTS:
+        sys_out = sys_out.replace(old, new)
+        usr_out = usr_out.replace(old, new)
+    return f"{NO_CHART_BANNER}\n{sys_out}", f"{NO_CHART_BANNER}\n{usr_out}"
+
+
 TECHNICAL_VISION_SYSTEM = """你是加密货币永续合约的【视觉技术与点位分析师】。
 你将同时看到该币种的【4H大趋势 + 1H入场周期 双K线图】以及程序精确计算好的多周期 Regime 与订单流数值（包含 `ker14`, `chop14`, `plus_di`, `minus_di`, `squeeze_on`, `squeeze_release`, `bb_width_pctile`, `sfp_signal`, `cvd_div`, `regime` 等）。
 请像顶级职业图表交易员一样，结合图片视觉形态与精确数值做客观分析：
@@ -28,6 +65,9 @@ TECHNICAL_VISION_SYSTEM = """你是加密货币永续合约的【视觉技术与
   "summary": "简明扼要的技术面结论(60-120字)"
 }
 注意：tech_score 为 0-100 整数（50为中性，>70明显偏多或结构占优，<30极差或强空头）。"""
+
+# Explicit no-chart variant used when vision is disabled / unavailable up front.
+TECHNICAL_TEXT_ONLY_SYSTEM = strip_chart_claims(TECHNICAL_VISION_SYSTEM, "")[0]
 
 DERIVATIVES_FLOW_SYSTEM = """你是币安永续合约【资金面与微观订单流分析师】。
 你必须按【Price × OI 四象限 + CVD 吸收背离 + Funding Squeeze 资金费率】框架解码大资金真实意图：
@@ -114,7 +154,7 @@ CHIEF_TRADER_SYSTEM = """你是资深的加密货币永续合约【大总管 / �
 4. **合理选择 MARKET 与 LIMIT**：
    - 若价格已经处于理想入场区间、或出现明确 15m/1H 动能启动/突破，**优先用 MARKET 市价立刻成交**，避免挂限价单踏空；
    - 若使用 LIMIT，挂单价应贴近现价（通常偏离现价 0.2%~0.8% 内），严禁挂得太远导致死等不成交。
-5. **严肃对待挑刺员与新闻否决意见**：若存在明显结构缺陷或高危风险，优先观望 `HOLD`，绝不为凑单强行开仓。
+5. **严肃对待挑刺员与新闻否决意见**：若存在明显结构缺陷或高危风险，优先观望 `HOLD`，绝不为凑单强行开仓。\n   开仓（OPEN_LONG/OPEN_SHORT）的 `confidence` 必须 >= 60，低于 60 会被硬风控直接拒绝；若挑刺员/新闻报告带有 `degraded`/`parse_error` 标记或评级为 EXTREME/HIGH_RISK，禁止开仓，必须输出 `HOLD`。综合盈亏比计算中 TP2 距离按最多 5 倍止损距离封顶，靠把 TP2 推远凑盈亏比无效。
 6. 历史复盘标注（recent_trade_lessons）仅为单笔事后参考记录，并非经过统计检验的硬铁律，仅供参考、不得盲从。
 7. **严禁手贱早平已有持仓**：持仓已自带交易所硬止损、TP1/TP2 与 Chandelier 移动追踪止盈，严禁在正常波动区间（`-1.2% ~ +1.5%`）或持仓不足 `2小时` 时输出 `CLOSE_POSITION` 提前平仓换币——频繁早平只会白交双边手续费并亲手砍死未来的主升浪盈利单。
 

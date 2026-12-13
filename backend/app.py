@@ -19,8 +19,11 @@ from backend.auth import (
     MIN_PASSWORD_LENGTH,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
+    can_clear_password,
     create_session_token,
     hash_password,
+    is_localhost_host,
+    resolve_bind_host,
     verify_password,
     verify_session_token,
 )
@@ -38,8 +41,44 @@ logger = logging.getLogger(__name__)
 FRONTEND_DIR = BASE_DIR / "frontend"
 
 
+def _resolve_and_store_bind_host() -> str:
+    """Resolve the effective bind host once at startup and store it in app state.
+
+    Mirrors scripts/start_server.py: requested host from BIND_HOST (default
+    0.0.0.0), forced to 127.0.0.1 when no dashboard password is configured.
+    BAQ_BIND_HOST, if set by the launcher, is the already-resolved host and
+    wins. The stored value is what the password-clear guard enforces against;
+    it is intentionally NOT recomputed per request (changing the password
+    does not rebind the listening socket).
+    """
+    explicit = os.environ.get("BAQ_BIND_HOST", "").strip()
+    if explicit:
+        bind_host = explicit
+    else:
+        has_pw = bool(config_manager.settings.security.dashboard_password_hash)
+        requested = os.environ.get("BIND_HOST", "").strip() or "0.0.0.0"
+        bind_host = resolve_bind_host(has_pw, requested)
+    app.state.bind_host = bind_host
+    return bind_host
+
+
+def _stored_bind_host() -> str:
+    bind_host = getattr(app.state, "bind_host", None)
+    if not bind_host:
+        bind_host = _resolve_and_store_bind_host()
+    return str(bind_host)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    bind_host = _resolve_and_store_bind_host()
+    logger.info("Dashboard bind host (resolved at startup): %s", bind_host)
+    if not is_localhost_host(bind_host) and not config_manager.settings.security.dashboard_password_hash:
+        logger.warning(
+            "⚠️⚠️ SECURITY: 非本地绑定 (%s) 且未设置控制台密码！请立即设置 >=%d 位 DASHBOARD_PASSWORD 并重启。",
+            bind_host,
+            MIN_PASSWORD_LENGTH,
+        )
     if not config_manager.settings.security.dashboard_password_hash:
         logger.warning(
             "SECURITY NOTICE: 未设置控制台访问密码，生产部署请务必在 .env 中设置 >=10 位 DASHBOARD_PASSWORD（默认仅允许本地 127.0.0.1 访问）。"
@@ -61,6 +100,8 @@ _cors_origins = (
     if _cors_env
     else ["http://127.0.0.1:8080", "http://localhost:8080"]
 )
+_resolve_and_store_bind_host()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -213,6 +254,16 @@ async def update_dashboard_password(req: PasswordUpdateRequest, request: Request
             raise HTTPException(status_code=400, detail="当前原密码验证失败")
     new_pw = req.new_password.strip()
     if new_pw == "":
+        bind_host = _stored_bind_host()
+        if not can_clear_password(bind_host):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"当前服务绑定在非本地地址 ({bind_host})，禁止通过 API 清除控制台密码"
+                    "（清除后公网将无密码裸奔）。如确需关闭，请改绑 127.0.0.1 后重启再操作，"
+                    "或直接设置一个新密码。"
+                ),
+            )
         config_manager.update({"security": {"dashboard_password_hash": ""}})
         response.delete_cookie(SESSION_COOKIE_NAME)
         await db.log_event("WARN", "SECURITY", "已关闭网页控制台访问密码锁")
@@ -281,7 +332,7 @@ async def get_dashboard() -> dict[str, Any]:
         "settings": config_manager.get_public_dict(),
         "risk_presets": RISK_PRESETS,
         "llm_profiles": LLM_PROFILES,
-        "data_source": engine.market.last_source,
+        "data_source": getattr(engine.market, "last_source", None) or "unavailable",
         "live_status": live_hub.snapshot(),
     }
 
@@ -323,7 +374,7 @@ async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
 
 
 class SystemProfileRequest(BaseModel):
-    profile_id: str = "pro_steady_10x"
+    profile_id: str = "pro_high_rr_riskbased"
 
 
 @app.post("/api/actions/apply-system-profile")
@@ -443,7 +494,7 @@ async def cancel_single_order(order_id: int) -> dict[str, Any]:
     if order["mode"] == "paper":
         res = await engine.paper_broker.cancel_pending_order(order_id)
     else:
-        res = await engine.binance_broker.cancel_pending_order(settings, order["mode"], order)
+        res = await engine.cancel_pending_order_locked(order)
     await db.log_event("INFO", "MANUAL", res.get("summary", f"已撤销限价挂单 #{order_id}"))
     return {"ok": True, "result": res}
 
@@ -455,7 +506,7 @@ async def cleanup_orphan_orders() -> dict[str, Any]:
     if mode == "paper":
         return {"ok": True, "result": {"cleaned_count": 0, "summary": "当前为本地模拟盘，无需清理交易所残留挂单"}}
     try:
-        res = await engine.binance_broker.cleanup_orphan_orders(settings, mode)
+        res = await engine.cleanup_orphan_orders_locked()
         await db.log_event("INFO", "EXCHANGE", res["summary"])
         return {"ok": True, "result": res}
     except Exception as exc:
@@ -475,14 +526,17 @@ async def emergency_close_all() -> dict[str, Any]:
             results = await engine.paper_broker.emergency_close_all(settings, prices)
         else:
             results = await engine.binance_broker.emergency_close_all(settings, mode)
-    await db.log_event("WARN", "EMERGENCY", f"用户触发一键紧急全平并暂停交易（处理 {len(results)} 笔）")
+    errors = [r for r in results if isinstance(r, dict) and r.get("error")]
+    await db.log_event("WARN", "EMERGENCY", f"用户触发一键紧急全平并暂停交易（处理 {len(results)} 笔，失败 {len(errors)} 笔）")
     await engine.notify.send_alert(
         settings.notify,
-        "紧急全平执行完成",
-        [f"模式: `{mode.upper()}`", f"已处理持仓/挂单: `{len(results)} 笔`", "自动交易已切换为暂停状态。"],
+        "紧急全平执行完成" if not errors else "紧急全平部分失败，请人工处理",
+        [f"模式: `{mode.upper()}`", f"已处理持仓/挂单: `{len(results)} 笔`", f"失败: `{len(errors)} 笔`"]
+        + [f"失败 {e.get('symbol')}: {e.get('error')}" for e in errors[:5]]
+        + ["自动交易已切换为暂停状态。"],
         color="red",
     )
-    return {"ok": True, "closed": results}
+    return {"ok": not errors, "closed": results, "errors": errors}
 
 
 @app.post("/api/actions/reset-paper")

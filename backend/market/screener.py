@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from backend.market.binance_data import BinanceMarketClient
+from backend.market.binance_data import BinanceMarketClient, worst_data_source
 from backend.market.indicators import summarize_timeframe
 
 logger = logging.getLogger(__name__)
@@ -180,6 +180,12 @@ class Top30Screener:
             async with sem:
                 df_1h = await self.market.get_klines(sym, interval="1h", limit=160)
                 t = tickers.get(sym, {})
+                # Per-request source only — never the client's global
+                # last_source (races across concurrent symbols/timeframes).
+                _srcs = [df_1h.attrs.get("data_source")]
+                if t:
+                    _srcs.append(t.get("data_source"))
+                coin_data_source = worst_data_source(*_srcs)
                 price = float(t.get("price") or (df_1h["Close"].iloc[-1] if not df_1h.empty else 0.0))
                 chg = float(t.get("change_pct") or 0.0)
                 qvol = float(t.get("quote_volume") or 0.0)
@@ -350,6 +356,7 @@ class Top30Screener:
                     "nearest_support": summary["nearest_support"],
                     "nearest_resistance": summary["nearest_resistance"],
                     "score": final_score,
+                    "data_source": coin_data_source,
                     "signals": signals or ["常规震荡观察"],
                 }
 
@@ -365,7 +372,8 @@ class Top30Screener:
         top_candidates = results[:top_k]
         return {
             "universe_size": len(results),
-            "data_source": self.market.last_source,
+            # Worst per-coin source in this scan; empty scan = unavailable.
+            "data_source": worst_data_source(*(r.get("data_source") for r in results)) if results else "unavailable",
             "btc_price": btc_price,
             "btc_change_24h": btc_chg,
             "top_candidates": top_candidates,

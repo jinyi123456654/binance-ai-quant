@@ -21,6 +21,7 @@ from backend.agents.prompts import (
     DERIVATIVES_FLOW_SYSTEM,
     NEWS_MACRO_SYSTEM,
     RISK_CHALLENGER_SYSTEM,
+    TECHNICAL_TEXT_ONLY_SYSTEM,
     TECHNICAL_VISION_SYSTEM,
     build_challenger_user_prompt,
     build_chief_user_prompt,
@@ -36,6 +37,72 @@ from backend.market.indicators import _smart_round, summarize_timeframe
 from backend.market.news_macro import NewsMacroService
 
 logger = logging.getLogger(__name__)
+
+
+# Vision-degraded downgrade caps (P1): a text-only technical report may still
+# inform, but cannot carry full-strength scores/confidence into an entry.
+VISION_DEGRADED_TECH_SCORE_CAP = 65
+VISION_DEGRADED_CONFIDENCE_CAP = 74
+
+
+def _is_degraded(report: Any) -> bool:
+    return isinstance(report, dict) and bool(report.get("degraded") or report.get("parse_error"))
+
+
+def enforce_veto_defaults(news_report: dict[str, Any], challenger_report: dict[str, Any]) -> list[str]:
+    """P0-3: consume degraded/parse_error flags on veto-role agents.
+
+    A degraded challenger is forced to EXTREME and degraded news to HIGH_RISK
+    (even if a fake/partial payload claims otherwise), so both the Chief prompt
+    and RiskEngine's code-level veto see the fail-closed verdict. Returns the
+    list of degraded veto roles.
+    """
+    degraded: list[str] = []
+    if _is_degraded(challenger_report):
+        challenger_report["overall_risk_level"] = "EXTREME"
+        degraded.append("risk_challenger")
+    if _is_degraded(news_report):
+        news_report["macro_regime"] = "HIGH_RISK"
+        degraded.append("news_macro")
+    return degraded
+
+
+def collect_degraded_roles(
+    tech_reports: dict[str, Any],
+    deriv_reports: dict[str, Any],
+    news_report: dict[str, Any],
+    challenger_report: dict[str, Any],
+    chief_decision: dict[str, Any] | None = None,
+) -> list[str]:
+    roles: list[str] = []
+    if any(_is_degraded(r) for r in (tech_reports or {}).values()):
+        roles.append("technical_vision")
+    if any(_is_degraded(r) for r in (deriv_reports or {}).values()):
+        roles.append("derivatives_flow")
+    roles.extend(enforce_veto_defaults(news_report, challenger_report))
+    if chief_decision is not None and _is_degraded(chief_decision):
+        roles.append("chief_trader")
+    return roles
+
+
+def apply_degraded_veto(
+    chief_decision: dict[str, Any], degraded_roles: list[str]
+) -> tuple[dict[str, Any], bool]:
+    """Block entries when any agent degraded; CLOSE_POSITION (risk-reducing) stays allowed."""
+    if not degraded_roles:
+        return chief_decision, False
+    action = str(chief_decision.get("action", "HOLD")).upper().strip()
+    decision = dict(chief_decision)
+    decision["degraded_roles"] = list(degraded_roles)
+    decision["veto_blocked"] = action in ("OPEN_LONG", "OPEN_SHORT")
+    if decision["veto_blocked"]:
+        decision["action"] = "HOLD"
+        decision["confidence"] = 0
+        decision["reasoning"] = (
+            f"[fail-closed 否决] 智能体降级/解析失败 ({', '.join(degraded_roles)})，禁止开仓强制观望 HOLD。"
+            + str(decision.get("reasoning", ""))
+        )
+    return decision, bool(decision["veto_blocked"])
 
 
 class TradingCommittee:
@@ -64,6 +131,13 @@ class TradingCommittee:
     ) -> dict[str, Any]:
         t0 = time.perf_counter()
         llm_cfg = settings.llm
+
+        if not demo_mode:
+            # P1: actually run model validation (cached per config in the client).
+            # Failure raises loudly here instead of silently switching models later.
+            # Hook: engine owner should also call client.ensure_models_validated()
+            # at startup so guardian/review are covered before first committee.
+            await self.client.ensure_models_validated(llm_cfg)
 
         # Limit deep analysis to top 3 candidates + any open positions not already in list (max 4 total)
         open_pos_map = {p["symbol"]: p for p in open_positions}
@@ -220,10 +294,12 @@ class TradingCommittee:
                 res = await self.client.call_json(
                     llm_cfg,
                     tech_route,
-                    TECHNICAL_VISION_SYSTEM,
+                    TECHNICAL_VISION_SYSTEM if llm_cfg.vision_enabled else TECHNICAL_TEXT_ONLY_SYSTEM,
                     prompt,
                     image_b64=b["chart"]["base64_png"] if llm_cfg.vision_enabled else None,
                     response_schema=TechnicalReportSchema,
+                    role="technical_vision",
+                    daily_token_budget=settings.trading.daily_token_budget,
                 )
                 _acc_usage("technical_vision", res)
                 used_m = f"{res['provider']}/{res['model']}"
@@ -231,6 +307,11 @@ class TradingCommittee:
                 if res.get("vision_degraded"):
                     rep["vision_degraded"] = True
                     rep["decision_note"] = "无图决策(视觉模型降级为纯文本)"
+                    # P1 downgrade: no-chart report cannot carry full-strength score.
+                    try:
+                        rep["tech_score"] = min(int(rep.get("tech_score") or 50), VISION_DEGRADED_TECH_SCORE_CAP)
+                    except (TypeError, ValueError):
+                        rep["tech_score"] = 50
                 results[sym] = rep
             top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('bias','--')}({r.get('tech_score','-')})" for s, r in results.items())
             live_hub.set_node(
@@ -263,6 +344,8 @@ class TradingCommittee:
                     DERIVATIVES_FLOW_SYSTEM,
                     prompt,
                     response_schema=DerivativesReportSchema,
+                    role="derivatives_flow",
+                    daily_token_budget=settings.trading.daily_token_budget,
                 )
                 _acc_usage("derivatives_flow", res)
                 used_m = f"{res['provider']}/{res['model']}"
@@ -294,6 +377,8 @@ class TradingCommittee:
                 NEWS_MACRO_SYSTEM,
                 prompt,
                 response_schema=NewsReportSchema,
+                role="news_macro",
+                daily_token_budget=settings.trading.daily_token_budget,
             )
             _acc_usage("news_macro", res)
             data = res["data"]
@@ -333,6 +418,8 @@ class TradingCommittee:
                 RISK_CHALLENGER_SYSTEM,
                 challenger_prompt,
                 response_schema=ChallengerReportSchema,
+                role="risk_challenger",
+                daily_token_budget=settings.trading.daily_token_budget,
             )
             _acc_usage("risk_challenger", challenger_res)
             challenger_report = challenger_res["data"]
@@ -345,6 +432,22 @@ class TradingCommittee:
                 duration_ms=int((time.perf_counter() - t_c) * 1000),
                 log_level="INFO",
             )
+
+            # P0-3: consume degraded flags BEFORE the Chief sees the reports --
+            # degraded challenger/news are forced to EXTREME/HIGH_RISK vetoes.
+            _veto_degraded = enforce_veto_defaults(news_report, challenger_report)
+            if _veto_degraded:
+                logger.error(
+                    "VETO AGENT DEGRADED %s -- forcing fail-closed veto (challenger=%s news=%s), entries blocked",
+                    _veto_degraded,
+                    challenger_report.get("overall_risk_level"),
+                    news_report.get("macro_regime"),
+                )
+                live_hub.emit(
+                    "risk_challenger",
+                    f"否决智能体降级 {_veto_degraded}，fail-closed 禁止开仓",
+                    level="ERROR",
+                )
 
             # Step 4: Agent 5 — Chief Trader / Portfolio Manager
             t_chief = time.perf_counter()
@@ -428,9 +531,50 @@ class TradingCommittee:
                 CHIEF_TRADER_SYSTEM,
                 chief_prompt,
                 response_schema=ChiefDecisionSchema,
+                role="chief_trader",
+                daily_token_budget=settings.trading.daily_token_budget,
             )
             _acc_usage("chief_trader", chief_res)
-            chief_decision = chief_res["data"]
+            chief_decision = dict(chief_res["data"])
+            chief_decision["decision_source"] = "committee"  # RiskEngine confidence-gate path marker
+
+            # P1 vision downgrade: cap entry confidence when the chosen symbol's
+            # technical report was produced without the chart.
+            _chosen_sym = str(chief_decision.get("symbol", "")).upper().strip()
+            _chosen_tech = tech_reports.get(_chosen_sym) or {}
+            if _chosen_tech.get("vision_degraded") and str(chief_decision.get("action", "")).upper() in (
+                "OPEN_LONG",
+                "OPEN_SHORT",
+            ):
+                try:
+                    _conf = int(chief_decision.get("confidence") or 0)
+                except (TypeError, ValueError):
+                    _conf = 0
+                if _conf > VISION_DEGRADED_CONFIDENCE_CAP:
+                    chief_decision["confidence"] = VISION_DEGRADED_CONFIDENCE_CAP
+                    chief_decision["vision_degraded_confidence_capped"] = True
+                    logger.warning(
+                        "VISION DEGRADED confidence cap: %s %d -> %d",
+                        _chosen_sym, _conf, VISION_DEGRADED_CONFIDENCE_CAP,
+                    )
+
+            # P0-3: any degraded agent blocks entry (structured log + live alert
+            # + flags on the decision object for engine/notifier hooks).
+            degraded_roles = collect_degraded_roles(
+                tech_reports, deriv_reports, news_report, challenger_report, chief_decision
+            )
+            chief_decision, veto_blocked = apply_degraded_veto(chief_decision, degraded_roles)
+            if degraded_roles:
+                logger.error(
+                    "DEGRADED AGENTS %s veto_blocked=%s action=%s symbol=%s",
+                    degraded_roles, veto_blocked,
+                    chief_decision.get("action"), chief_decision.get("symbol"),
+                )
+                live_hub.emit(
+                    "chief_trader",
+                    f"智能体降级 {degraded_roles}，{'已否决开仓转 HOLD' if veto_blocked else '本轮禁止开仓'}",
+                    level="ERROR",
+                )
             live_hub.set_node(
                 "chief_trader",
                 "done",
@@ -461,6 +605,8 @@ class TradingCommittee:
             "models_used": models_used,
             "token_usage": total_usage,
             "latency_ms": latency_ms,
+            "degraded_roles": degraded_roles,
+            "veto_blocked": veto_blocked,
         }
 
     def _synthesize_demo_session(
@@ -568,6 +714,7 @@ class TradingCommittee:
             "take_profit_1": tp1,
             "take_profit_2": tp2,
             "confidence": 79,
+            "decision_source": "committee",
             "invalidation_condition": f"1H 收盘有效跌破/突破结构止损位 {sl}",
             "reasoning": f"[演示演练模式 - 填入 Gemini API Key 后将由真实 Gemini 看图决策] 综合 5 智能体会诊，{best_sym} 在候选池中结构最清晰，结合 4H/1H K 线图与支撑阻力测算，采用 {strategy} 策略入场 {entry}，止损 {sl}（保留 1.5x ATR 抗插针缓冲），第一止盈 {tp1} 兑现半仓并自动移保本损，第二止盈 {tp2} 博弈波段延展。",
         }

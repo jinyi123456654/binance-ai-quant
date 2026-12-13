@@ -33,6 +33,7 @@ def main() -> int:
         )
     else:
         logger.info("Dashboard password lock active; binding %s:%d", bind_host, port)
+    os.environ["BAQ_BIND_HOST"] = bind_host  # app enforces password-clear ban on public bind
     uvicorn.run("backend.app:app", host=bind_host, port=port)
     return 0
 

@@ -426,7 +426,7 @@ def simulate_window(
                 if h_idx >= 30:
                     w1h = df_1h.iloc[max(0, h_idx - 240) : h_idx]
                     w4h = df_4h.iloc[max(0, f_idx - 120) : f_idx] if f_idx >= 30 else None
-                    sigs = detect_indicator_signals("BENCHUSDT", w15, w1h, df_4h=w4h)
+                    sigs = detect_indicator_signals("BENCHUSDT", w15, w1h, df_4h=w4h, enforce_freshness=False)  # synthetic smoke-test replay
                     top = summarize_symbol_confluence(sigs)
                 if signal_cache is not None:
                     signal_cache[t] = top

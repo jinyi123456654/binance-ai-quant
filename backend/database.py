@@ -740,6 +740,15 @@ class Database:
             await conn.close()
 
     # ---- Order Intents (Idempotency WAL) ----
+    # Terminal intent states: once reached, an intent must never be reset or
+    # transitioned again by a retry/recovery pass (fail-closed idempotency).
+    TERMINAL_INTENT_STATUSES = (
+        "FILLED_PROTECTED",
+        "FAILED",
+        "SL_FAILED_EMERGENCY_CLOSED",
+        "FILLED_CLOSED_ON_EXCHANGE",
+    )
+
     async def create_order_intent(
         self,
         client_order_id: str,
@@ -747,19 +756,40 @@ class Database:
         symbol: str,
         side: str,
         payload: dict[str, Any],
-    ) -> None:
+    ) -> bool:
+        """Insert a new intent; return False (leaving the existing row untouched)
+        if this client_order_id was already recorded by an earlier attempt."""
         now = utc_now_iso()
         conn = await self._connect()
         try:
-            await conn.execute(
+            cur = await conn.execute(
                 """
-                INSERT OR REPLACE INTO order_intents
+                INSERT OR IGNORE INTO order_intents
                 (client_order_id, mode, symbol, side, status, payload_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, 'PENDING_SUBMIT', ?, ?, ?)
                 """,
                 (client_order_id, mode, symbol, side, json.dumps(payload, ensure_ascii=False), now, now),
             )
             await conn.commit()
+            return bool(cur.rowcount)
+        finally:
+            await conn.close()
+
+    async def get_order_intent(self, client_order_id: str) -> dict[str, Any] | None:
+        conn = await self._connect()
+        try:
+            cur = await conn.execute(
+                "SELECT * FROM order_intents WHERE client_order_id = ?", (client_order_id,)
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            try:
+                d["payload"] = json.loads(d.pop("payload_json") or "{}")
+            except Exception:
+                d["payload"] = {}
+            return d
         finally:
             await conn.close()
 
@@ -769,28 +799,55 @@ class Database:
         status: str,
         exchange_order_id: str | None = None,
         error_msg: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Explicit state transition. Never regresses to PENDING_SUBMIT, never
+        leaves a terminal state, and never overwrites a recorded exchange id."""
+        if status == "PENDING_SUBMIT":
+            return False
+        placeholders = ", ".join("?" for _ in self.TERMINAL_INTENT_STATUSES)
         conn = await self._connect()
         try:
-            await conn.execute(
-                """
+            cur = await conn.execute(
+                f"""
                 UPDATE order_intents
                 SET status = ?,
-                    exchange_order_id = COALESCE(?, exchange_order_id),
+                    exchange_order_id = COALESCE(exchange_order_id, ?),
                     error_msg = COALESCE(?, error_msg),
                     updated_at = ?
                 WHERE client_order_id = ?
+                  AND status NOT IN ({placeholders})
                 """,
-                (status, exchange_order_id, error_msg, utc_now_iso(), client_order_id),
+                (
+                    status,
+                    exchange_order_id,
+                    error_msg,
+                    utc_now_iso(),
+                    client_order_id,
+                    *self.TERMINAL_INTENT_STATUSES,
+                ),
             )
             await conn.commit()
+            return bool(cur.rowcount)
         finally:
             await conn.close()
 
-    async def get_order_intents(self, mode: str, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    async def get_order_intents(
+        self,
+        mode: str,
+        status: str | None = None,
+        limit: int = 50,
+        statuses: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         conn = await self._connect()
         try:
-            if status:
+            if statuses:
+                placeholders = ", ".join("?" for _ in statuses)
+                cur = await conn.execute(
+                    f"SELECT * FROM order_intents WHERE mode = ? AND status IN ({placeholders}) "
+                    "ORDER BY updated_at ASC LIMIT ?",
+                    (mode, *statuses, limit),
+                )
+            elif status:
                 cur = await conn.execute(
                     "SELECT * FROM order_intents WHERE mode = ? AND status = ? ORDER BY updated_at DESC LIMIT ?",
                     (mode, status, limit),

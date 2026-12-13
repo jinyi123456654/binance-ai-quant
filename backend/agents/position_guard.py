@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from backend.agents.llm_client import UnifiedLLMClient, llm_client
+from backend.agents.schemas import GuardianReportSchema
 from backend.config import AppSettings
 from backend.market.binance_data import BinanceMarketClient
 from backend.market.indicators import summarize_timeframe
@@ -178,7 +179,9 @@ class PositionGuardian:
                 self.market.get_klines(sym, "1h", 60),
                 self._get_funding_rate_pct(sym),
             )
+            from backend.market.binance_data import worst_data_source
             return sym, {
+                "data_source": worst_data_source(df5.attrs.get("data_source"), df15.attrs.get("data_source"), df1h.attrs.get("data_source")),
                 "tf_5m": summarize_timeframe(df5, "5m"),
                 "tf_15m": summarize_timeframe(df15, "15m"),
                 "tf_1h": summarize_timeframe(df1h, "1h"),
@@ -202,7 +205,7 @@ class PositionGuardian:
 
         return {
             "btc_5m": btc_5m,
-            "snapshots": loaded,
+            "snapshots": loaded,  # each snapshot carries worst data_source (see below)
             "anomalies": anomalies,
             "any_anomaly": bool(anomalies),
         }
@@ -296,11 +299,72 @@ class PositionGuardian:
             indent=2,
         )
 
-        res = await self.client.call_json(llm_cfg, route, POSITION_GUARD_SYSTEM, user_prompt)
-        data = res["data"]
+        res = await self.client.call_json(
+            llm_cfg,
+            route,
+            POSITION_GUARD_SYSTEM,
+            user_prompt,
+            response_schema=GuardianReportSchema,
+            role="position_guardian",
+            daily_token_budget=settings.trading.daily_token_budget,
+        )
+        data = res["data"] if isinstance(res.get("data"), dict) else {}
+        allow_reverse = bool(settings.trading.position_guard_allow_reverse)
+        open_syms = [str(pos["symbol"]).upper() for pos in open_positions]
+
+        def _hold_all(reason: str) -> list[dict[str, Any]]:
+            return [
+                {"symbol": sym, "action": "HOLD", "confidence": 0, "reason": reason}
+                for sym in open_syms
+            ]
+
+        # P1 fail-closed: degraded/parse_error or schema-invalid guardian output
+        # must never produce CLOSE_NOW / FLIP_REVERSE -- everything HOLDs and the
+        # exchange hard SL/TP stays in charge.
+        degraded = bool(data.get("degraded") or data.get("parse_error"))
+        decisions: list[dict[str, Any]] = []
+        if degraded:
+            logger.error("GUARDIAN OUTPUT DEGRADED -- fail-closed HOLD for %s", open_syms)
+            decisions = _hold_all("哨兵模型输出解析失败，fail-closed 保持持有交硬止损处理")
+        else:
+            try:
+                report = GuardianReportSchema.model_validate(data)
+            except Exception as exc:
+                logger.error("GUARDIAN SCHEMA INVALID (%s) -- fail-closed HOLD for %s", exc, open_syms)
+                degraded = True
+                decisions = _hold_all("哨兵输出未通过 Schema 校验，fail-closed 保持持有")
+            else:
+                seen: set[str] = set()
+                for dec in report.decisions:
+                    d = dec.model_dump()
+                    sym = d["symbol"]
+                    if sym not in open_syms or sym in seen:
+                        continue
+                    seen.add(sym)
+                    act, conf = d["action"], int(d["confidence"])
+                    # Weak/disallowed destructive actions are downgraded to HOLD,
+                    # never converted into a close.
+                    if act == "FLIP_REVERSE" and (not allow_reverse or conf < 80):
+                        logger.warning("GUARDIAN FLIP_REVERSE downgraded to HOLD %s allow_reverse=%s conf=%d", sym, allow_reverse, conf)
+                        d = {**d, "action": "HOLD", "reason": f"反手条件不满足(allow_reverse={allow_reverse}, conf={conf})，fail-closed 保持持有"}
+                    elif act == "CLOSE_NOW" and conf < 60:
+                        logger.warning("GUARDIAN CLOSE_NOW downgraded to HOLD %s conf=%d", sym, conf)
+                        d = {**d, "action": "HOLD", "reason": f"平仓置信度不足({conf}<60)，fail-closed 保持持有交硬止损"}
+                    elif act == "TIGHTEN_SL" and not d.get("new_stop_loss"):
+                        d = {**d, "action": "HOLD", "reason": "收紧止损缺少有效 new_stop_loss，保持原止损"}
+                    decisions.append(d)
+                # Positions the model forgot/garbled get explicit HOLD, not silence.
+                for sym in open_syms:
+                    if sym not in seen:
+                        decisions.append(
+                            {"symbol": sym, "action": "HOLD", "confidence": 0,
+                             "reason": "哨兵未给出该持仓有效决策，fail-closed 保持持有"}
+                        )
         return {
-            "market_pulse": data.get("market_pulse", ""),
-            "decisions": data.get("decisions", []) if isinstance(data.get("decisions"), list) else [],
+            "market_pulse": str(data.get("market_pulse", "")),
+            "decisions": decisions,
+            "degraded": degraded,
             "model": f"{res['provider']}/{res['model']}",
             "latency_ms": int((time.perf_counter() - t0) * 1000),
+            "token_usage": res.get("usage", {}),
         }
