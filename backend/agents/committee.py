@@ -285,7 +285,8 @@ class TradingCommittee:
             )
             results: dict[str, Any] = {}
             used_m = tech_route.model
-            for sym in symbols:
+
+            async def _one_tech(sym: str) -> tuple[str, dict[str, Any], str]:
                 b = sym_bundles[sym]
                 live_hub.emit("technical_vision", f"正在看图分析 {sym}（现价 {b['tf_1h']['price']}）")
                 prompt = build_technical_user_prompt(
@@ -302,7 +303,6 @@ class TradingCommittee:
                     daily_token_budget=settings.trading.daily_token_budget,
                 )
                 _acc_usage("technical_vision", res)
-                used_m = f"{res['provider']}/{res['model']}"
                 rep = dict(res["data"])
                 if res.get("vision_degraded"):
                     rep["vision_degraded"] = True
@@ -312,6 +312,11 @@ class TradingCommittee:
                         rep["tech_score"] = min(int(rep.get("tech_score") or 50), VISION_DEGRADED_TECH_SCORE_CAP)
                     except (TypeError, ValueError):
                         rep["tech_score"] = 50
+                return sym, rep, f"{res['provider']}/{res['model']}"
+
+            # Per-symbol calls are independent: run concurrently (was serial,
+            # up to 4 sequential vision calls on the critical path).
+            for sym, rep, used_m in await asyncio.gather(*(_one_tech(sym) for sym in symbols)):
                 results[sym] = rep
             top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('bias','--')}({r.get('tech_score','-')})" for s, r in results.items())
             live_hub.set_node(
@@ -335,7 +340,8 @@ class TradingCommittee:
             )
             results: dict[str, Any] = {}
             used_m = deriv_route.model
-            for sym in symbols:
+
+            async def _one_deriv(sym: str) -> tuple[str, dict[str, Any], str]:
                 b = sym_bundles[sym]
                 prompt = build_derivatives_user_prompt(sym, b["radar"], b["derivatives"], btc_context)
                 res = await self.client.call_json(
@@ -348,8 +354,10 @@ class TradingCommittee:
                     daily_token_budget=settings.trading.daily_token_budget,
                 )
                 _acc_usage("derivatives_flow", res)
-                used_m = f"{res['provider']}/{res['model']}"
-                results[sym] = res["data"]
+                return sym, res["data"], f"{res['provider']}/{res['model']}"
+
+            for sym, data, used_m in await asyncio.gather(*(_one_deriv(sym) for sym in symbols)):
+                results[sym] = data
             top_line = " | ".join(f"{s.replace('USDT','')}:{r.get('flow_bias','--')}({r.get('crowding_risk','-')})" for s, r in results.items())
             live_hub.set_node(
                 "derivatives_flow",
