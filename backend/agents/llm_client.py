@@ -147,13 +147,35 @@ def extract_json_object(text: str) -> dict[str, Any]:
     return {"raw_text": text[:1200], "parse_error": True}
 
 
+# Per-role output caps + call timeouts (committee latency budget).
+# Unbounded generation was a main cause of >90s committee runs: reasoning
+# models can emit thousands of tokens for a small JSON report. Caps are
+# generous vs schema size; chief (reasoning) gets the largest budget.
+ROLE_MAX_OUTPUT_TOKENS = {
+    "technical_vision": 1200,
+    "derivatives_flow": 900,
+    "news_macro": 900,
+    "risk_challenger": 1200,
+    "chief_trader": 2500,
+}
+ROLE_TIMEOUT_SECONDS = {
+    "technical_vision": 35.0,
+    "derivatives_flow": 30.0,
+    "news_macro": 30.0,
+    "risk_challenger": 35.0,
+    "chief_trader": 55.0,
+}
+DEFAULT_MAX_OUTPUT_TOKENS = 1200
+DEFAULT_CALL_TIMEOUT_SECONDS = 45.0
+
+
 class UnifiedLLMClient:
     """Routes agent calls to Gemini, DeepSeek, or OpenRouter with multimodal K-line PNG support."""
 
     def __init__(self, budget_path: Path | str | None = None) -> None:
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(150.0, connect=15.0))
-        # Throttle concurrent LLM calls to avoid triggering Google AI Studio 503/429 burst spikes
-        self._sem = asyncio.Semaphore(2)
+        # Bound concurrent LLM calls (429/503 failover still applies per call).
+        self._sem = asyncio.Semaphore(8)  # was 2: serialized the 11-call committee into ~6 waves
         self.token_budget = DailyTokenBudgetStore(budget_path)
         self._validated_fingerprint: str | None = None
 
@@ -279,6 +301,8 @@ class UnifiedLLMClient:
         response_schema: Any | None = None,
         role: str = "unknown",
         daily_token_budget: int | None = None,
+        max_output_tokens: int | None = None,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Invoke configured LLM provider with 429/503/timeout failover, schema validation & vision-downgrade annotation.
 
@@ -295,6 +319,8 @@ class UnifiedLLMClient:
         """
         provider = route.provider
         model = route.model
+        eff_max_tokens = max_output_tokens or ROLE_MAX_OUTPUT_TOKENS.get(role, DEFAULT_MAX_OUTPUT_TOKENS)
+        eff_timeout = timeout_seconds or ROLE_TIMEOUT_SECONDS.get(role, DEFAULT_CALL_TIMEOUT_SECONDS)
 
         if provider not in ("gemini", "deepseek", "openrouter"):
             raise LLMCallError(f"未知 LLM provider: {provider}/{model}（role={role}），拒绝调用")
@@ -365,6 +391,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
+                    max_output_tokens=eff_max_tokens,
                 )
             elif cur_provider == "deepseek":
                 raw_text, usage = await self._call_openai_compat(
@@ -375,6 +402,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=None,
+                    max_output_tokens=eff_max_tokens,
                 )
             elif cur_provider == "openrouter":
                 raw_text, usage = await self._call_openai_compat(
@@ -385,6 +413,7 @@ class UnifiedLLMClient:
                     user_prompt=eff_prompt,
                     temperature=route.temperature,
                     image_b64=use_image,
+                    max_output_tokens=eff_max_tokens,
                     extra_headers={
                         "HTTP-Referer": "https://github.com/binance-ai-quant",
                         "X-Title": "Binance AI Quant Multi-Agent",
@@ -400,7 +429,9 @@ class UnifiedLLMClient:
                 max_attempts = 2 if idx == 0 else 1
                 for attempt in range(max_attempts):
                     try:
-                        raw_text, usage, vision_degraded = await _invoke_once(cur_provider, cur_model, user_prompt)
+                        raw_text, usage, vision_degraded = await asyncio.wait_for(
+                            _invoke_once(cur_provider, cur_model, user_prompt), timeout=eff_timeout
+                        )
                         parsed = extract_json_object(raw_text)
 
                         # 4.6 Output Schema validation + 1 retry with error feedback -> fail-closed degradation
@@ -422,7 +453,9 @@ class UnifiedLLMClient:
                                     "请严格按系统提示的合法 JSON 对象重新输出，不要夹带多余文字。"
                                 )
                                 try:
-                                    raw_retry, usage_retry, retry_vision_degraded = await _invoke_once(cur_provider, cur_model, retry_prompt)
+                                    raw_retry, usage_retry, retry_vision_degraded = await asyncio.wait_for(
+                                        _invoke_once(cur_provider, cur_model, retry_prompt), timeout=eff_timeout
+                                    )
                                     vision_degraded = vision_degraded or retry_vision_degraded
                                     for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
                                         usage[k] = int(usage.get(k, 0)) + int(usage_retry.get(k, 0))
@@ -526,6 +559,7 @@ class UnifiedLLMClient:
         user_prompt: str,
         temperature: float,
         image_b64: str | None = None,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> tuple[str, dict[str, int]]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         parts: list[dict[str, Any]] = []
@@ -539,6 +573,7 @@ class UnifiedLLMClient:
             "generationConfig": {
                 "temperature": temperature,
                 "responseMimeType": "application/json",
+                "maxOutputTokens": max_output_tokens,
             },
         }
         resp = await self._client.post(url, params={"key": api_key}, json=payload)
@@ -570,6 +605,7 @@ class UnifiedLLMClient:
         temperature: float,
         image_b64: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     ) -> tuple[str, dict[str, int]]:
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -588,6 +624,7 @@ class UnifiedLLMClient:
 
         payload: dict[str, Any] = {
             "model": model,
+            "max_tokens": max_output_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
