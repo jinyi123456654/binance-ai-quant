@@ -850,7 +850,11 @@ def test_production_hardening_auth_naked_sl_live_cooldown_and_cleanup(tmp_path: 
             async def close(self):
                 pass
 
+            async def fetch_positions(self, symbols=None):
+                return []  # exchange confirms the simulated emergency exit
+
         bn._create_exchange = lambda s, m: FailingSLExchange()
+        settings.trading.mode = "live"  # Must match the mocked execution mode.
         with pytest.raises(RuntimeError, match="裸奔"):
             await bn.execute_order(
                 settings,

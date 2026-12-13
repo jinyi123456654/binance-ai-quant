@@ -124,7 +124,7 @@ class FakeExchange:
         self.cancelled.append((oid, sym, params))
         if self.cancel_error:
             raise self.cancel_error
-        return {"id": oid}
+        return {"id": oid, "status": "canceled", "filled": 0.0}
 
     async def fetch_open_orders(self, sym, params=None):
         return list(self.open_orders)

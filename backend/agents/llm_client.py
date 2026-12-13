@@ -218,17 +218,17 @@ class UnifiedLLMClient:
                 invalid.append(f"{role}: {rt.provider}/{rt.model} 缺少 {rt.provider.upper()} API Key")
 
         if self.has_key_for(llm_cfg, "gemini"):
-            resp = await self._client.get(
-                "https://generativelanguage.googleapis.com/v1beta/models",
-                params={"key": llm_cfg.gemini_api_key.strip()},
-            )
-            if resp.status_code != 200:
-                raise LLMCallError(f"Gemini 模型列表校验失败 (HTTP {resp.status_code}): {resp.text[:200]}")
-            avail = {
-                str(m.get("name", "")).replace("models/", "")
-                for m in (resp.json().get("models") or [])
-                if m.get("name")
-            }
+            avail = set()
+            params = {"key": llm_cfg.gemini_api_key.strip()}
+            for _ in range(100):
+                resp = await self._client.get("https://generativelanguage.googleapis.com/v1beta/models", params=params)
+                if resp.status_code != 200:
+                    raise LLMCallError(f"Gemini 模型列表校验失败 (HTTP {resp.status_code})")
+                page = resp.json()
+                avail.update(str(m["name"]).removeprefix("models/") for m in page.get("models", []) if m.get("name"))
+                if not page.get("nextPageToken"):
+                    break
+                params = dict(params, pageToken=page["nextPageToken"])
             checked["gemini"] = sorted(avail)
             for role, rt in llm_cfg.routes.items():
                 if rt.provider == "gemini" and rt.model not in avail:
@@ -377,6 +377,7 @@ class UnifiedLLMClient:
             if self.has_key_for(llm_cfg, "deepseek"):
                 candidate_targets.append(("deepseek", "deepseek-flash"))
 
+        response_models = {}
         async def _invoke_once(cur_provider: str, cur_model: str, prompt_text: str, max_tokens: int | None = None) -> tuple[str, dict[str, int], bool]:
             # Vision fallback honesty (P1): if the image is dropped (text-only
             # DeepSeek failover, or vision disabled while caller supplied one),
@@ -429,6 +430,9 @@ class UnifiedLLMClient:
                 )
             else:
                 raise LLMCallError(f"Unsupported provider: {cur_provider}")
+            resolved = usage.pop("_resolved_model", None)
+            if resolved:
+                response_models[(cur_provider, cur_model)] = resolved
             return raw_text, usage, vision_degraded
 
         last_err_desc = "UnknownError"
@@ -524,6 +528,7 @@ class UnifiedLLMClient:
                             "latency_ms": latency_ms,
                             "provider": cur_provider,
                             "model": cur_model,
+                            "resolved_model": response_models.get((cur_provider, cur_model)),
                             "vision_degraded": vision_degraded,
                             "role": role,
                             "daily_token_usage": budget_snapshot,
@@ -605,6 +610,8 @@ class UnifiedLLMClient:
             "completion_tokens": int(um.get("candidatesTokenCount", 0)),
             "total_tokens": int(um.get("totalTokenCount", 0)),
         }
+        if body.get("modelVersion"):
+            usage["_resolved_model"] = body["modelVersion"]
         return text, usage
 
     async def _call_openai_compat(
@@ -669,6 +676,8 @@ class UnifiedLLMClient:
             "completion_tokens": int(u.get("completion_tokens", 0)),
             "total_tokens": int(u.get("total_tokens", 0)),
         }
+        if body.get("model"):
+            usage["_resolved_model"] = body["model"]
         return text, usage
 
 

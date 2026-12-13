@@ -436,10 +436,13 @@ function renderOverview(d) {
   document.getElementById("kpi-unrealized").textContent = `当前浮盈 ${fmtSignedUSD(acc.unrealized_pnl)} · 可用 ${fmtUSD(acc.available_balance)}`;
 
   document.getElementById("kpi-winrate").textContent = `${perf.win_rate.toFixed(1)}%`;
-  document.getElementById("kpi-rr").textContent = `${perf.total_trades} 笔已平仓 · 实际盈亏比 ${perf.realized_rr.toFixed(2)}:1`;
+  document.getElementById("kpi-rr").textContent = `最近 ${perf.total_trades} 笔已平仓 · 实际盈亏比 ${perf.realized_rr.toFixed(2)}:1`;
 
   document.getElementById("kpi-drawdown").textContent = `${perf.max_drawdown_pct.toFixed(2)}%`;
-  document.getElementById("kpi-fees").textContent = `手续费消耗 ${fmtUSD(perf.total_fees_paid)} · 盈利因子 ${perf.profit_factor.toFixed(2)}`;
+  const pf = Number.isFinite(perf.profit_factor) ? perf.profit_factor.toFixed(2) : "暂无亏损样本";
+  document.getElementById("kpi-fees").textContent = `手续费 ${fmtUSD(perf.total_fees_paid)} · 盈利因子 ${pf}`;
+  document.getElementById("kpi-drawdown").title = perf.drawdown_since
+    ? `自 ${new Date(perf.drawdown_since).toLocaleString()} 起 · ${perf.equity_samples} 个快照` : "暂无净值快照";
 
   drawEquityCurve(d.equity_curve);
 
@@ -694,7 +697,7 @@ function renderHistory(data) {
           <td>${esc(p.strategy)}</td>
           <td class="mono">${fmtPrice(p.entry_price)} → ${fmtPrice(p.mark_price)}</td>
           <td class="mono ${net >= 0 ? "bull" : "bear"}" style="font-weight:600">${fmtSignedUSD(net)}</td>
-          <td>${esc(p.close_reason || "--")}</td>
+          <td>${esc(p.close_reason || "--")}${p.settlement_status === "estimated" ? " · 金额待核对" : ""}</td>
         </tr>`;
       })
       .join("");
@@ -1160,13 +1163,29 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("btn-emergency-close").addEventListener("click", async () => {
     if (!confirm("紧急安全确认：这将立即按市价平掉所有活跃持仓、撤销所有限价挂单，并暂停自动交易。确定执行？")) return;
+    const status = document.getElementById("close-status");
+    const button = document.getElementById("btn-emergency-close");
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = "正在核对仓位与挂单…";
     try {
       const res = await api("/api/actions/emergency-close-all", { method: "POST" });
-      showToast(`紧急全平完成，共处理 ${res.closed.length} 笔，自动交易已暂停。`);
-      await refreshDashboard();
-      await loadHistory();
+      const failed = res.errors || [];
+      const counts = `已确认平仓 ${res.confirmed ?? 0} 笔，撤单 ${res.cancelled ?? 0} 笔`;
+      if (res.ok !== true || failed.length) {
+        const details = failed.map(r => `${r.symbol || "账户"} ${r.error}`).join(" · ");
+        status.textContent = `全平未确认！${counts}，异常 ${failed.length} 项。请立即核查交易所仓位与挂单。${details}`;
+        showToast(status.textContent, true);
+      } else {
+        status.hidden = true;
+        showToast(`紧急全平完成，${counts}，自动交易已暂停。`);
+      }
+      await Promise.allSettled([refreshDashboard(), loadHistory()]);
     } catch (err) {
-      showToast(err.message, true);
+      status.textContent = `全平结果未知，请立即核查交易所。 ${err.message}`;
+      showToast(status.textContent, true);
+    } finally {
+      button.disabled = false;
     }
   });
 

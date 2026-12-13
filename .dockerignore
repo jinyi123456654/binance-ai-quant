@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!requirements.txt
+!backend/
+!backend/**
+!frontend/
+!frontend/**
+!scripts/
+!scripts/**
+**/__pycache__/
+**/*.pyc

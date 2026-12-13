@@ -174,7 +174,8 @@ class PaperBroker:
                 "tp2_price": float(order["tp2_price"]),
                 "tp1_hit": 0,
                 "breakeven_moved": 0,
-                "realized_pnl": 0.0,
+                # Net of all execution fees. Funding is tracked separately.
+                "realized_pnl": -open_fee,
                 "unrealized_pnl": 0.0,
                 "fees_paid": open_fee,
                 "funding_paid": 0.0,
@@ -322,7 +323,7 @@ class PaperBroker:
                 close_qty = round(rem_qty * ratio, 6)
                 left_qty = round(rem_qty - close_qty, 6)
                 gross = (tp1 - entry) * close_qty if side == "LONG" else (entry - tp1) * close_qty
-                close_fee = round(close_qty * tp1 * settings.trading.maker_fee_rate, 4)
+                close_fee = round(close_qty * tp1 * settings.trading.taker_fee_rate, 4)
                 net_partial = gross - close_fee
 
                 await self.db.ensure_account("paper", settings.trading.initial_paper_balance)

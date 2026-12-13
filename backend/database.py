@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS positions (
     exchange_order_id TEXT,
     exchange_sl_id TEXT,
     exchange_tp_id TEXT,
+    exchange_tp2_id TEXT,
+    settlement_status TEXT NOT NULL DEFAULT 'legacy',
     close_reason TEXT,
     opened_at TEXT NOT NULL,
     closed_at TEXT
@@ -153,6 +155,7 @@ CREATE TABLE IF NOT EXISTS radar_scans (
     btc_price REAL NOT NULL,
     btc_change_24h REAL NOT NULL,
     top_candidates_json TEXT NOT NULL,
+    data_source TEXT NOT NULL DEFAULT 'unavailable',
     all_scores_json TEXT NOT NULL
 );
 
@@ -201,6 +204,13 @@ class Database:
                 await db.execute(
                     "UPDATE positions SET peak_price = COALESCE(mark_price, entry_price) WHERE peak_price IS NULL"
                 )
+            for field, spec in (("exchange_tp2_id", "TEXT"), ("settlement_status", "TEXT NOT NULL DEFAULT 'legacy'")):
+                if field not in cols:
+                    await db.execute(f"ALTER TABLE positions ADD COLUMN {field} {spec}")
+            radar = await db.execute("PRAGMA table_info(radar_scans)")
+            if "data_source" not in {row[1] for row in await radar.fetchall()}:
+                await db.execute("ALTER TABLE radar_scans ADD COLUMN data_source TEXT NOT NULL DEFAULT 'unavailable'")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_intent_exchange ON order_intents(mode,symbol,exchange_order_id)")
             await db.commit()
         self._initialized = True
 
@@ -325,6 +335,16 @@ class Database:
                 f"INSERT INTO positions ({cols}) VALUES ({placeholders})",
                 list(payload.values()),
             )
+            # Commit protection, promotion of a resting entry and its intent together.
+            if payload.get("exchange_order_id") and payload.get("exchange_sl_id"):
+                keys = (utc_now_iso(), payload["mode"], payload["symbol"], str(payload["exchange_order_id"]))
+                await conn.execute(
+                    "UPDATE pending_orders SET status='FILLED', updated_at=? "
+                    "WHERE mode=? AND symbol=? AND exchange_order_id=? AND status='PENDING'", keys)
+                await conn.execute(
+                    "UPDATE order_intents SET status='FILLED_PROTECTED', updated_at=? "
+                    "WHERE mode=? AND symbol=? AND exchange_order_id=? "
+                    "AND status IN ('PENDING_LIMIT','FILLED_ATTACHING_SL')", keys)
             await conn.commit()
             return int(cur.lastrowid)
         finally:
@@ -452,6 +472,17 @@ class Database:
         finally:
             await conn.close()
 
+    async def flag_cancel_unknown(self, mode: str, symbol: str, exchange_id: str) -> None:
+        conn = await self._connect()
+        try:
+            await conn.execute(
+                """UPDATE order_intents SET status='CANCEL_UNKNOWN', updated_at=?
+                   WHERE mode=? AND symbol=? AND exchange_order_id=? AND status='PENDING_LIMIT'""",
+                (utc_now_iso(), mode, symbol, str(exchange_id)))
+            await conn.commit()
+        finally:
+            await conn.close()
+
     async def update_pending_order(self, order_id: int, **fields: Any) -> None:
         fields["updated_at"] = utc_now_iso()
         cols = ", ".join(f"{k} = ?" for k in fields)
@@ -459,6 +490,12 @@ class Database:
         conn = await self._connect()
         try:
             await conn.execute(f"UPDATE pending_orders SET {cols} WHERE id = ?", vals)
+            if fields.get("status") in ("CANCELLED", "EXPIRED"):
+                await conn.execute(
+                    """UPDATE order_intents SET status='FAILED', updated_at=?, error_msg=?
+                       WHERE status='PENDING_LIMIT' AND (mode, symbol, exchange_order_id) IN
+                       (SELECT mode,symbol,exchange_order_id FROM pending_orders WHERE id=?)""",
+                    (utc_now_iso(), fields["status"], order_id))
             await conn.commit()
         finally:
             await conn.close()
@@ -655,13 +692,14 @@ class Database:
         btc_change_24h: float,
         top_candidates: list[dict[str, Any]],
         all_scores: list[dict[str, Any]],
+        data_source: str = "unavailable",
     ) -> int:
         conn = await self._connect()
         try:
             cur = await conn.execute(
                 """
-                INSERT INTO radar_scans (timestamp, universe_size, btc_price, btc_change_24h, top_candidates_json, all_scores_json)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO radar_scans (timestamp, universe_size, btc_price, btc_change_24h, top_candidates_json, all_scores_json, data_source)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     utc_now_iso(),
@@ -670,6 +708,7 @@ class Database:
                     btc_change_24h,
                     json.dumps(top_candidates, ensure_ascii=False),
                     json.dumps(all_scores, ensure_ascii=False),
+                    data_source or "unavailable",
                 ),
             )
             await conn.commit()
@@ -844,7 +883,7 @@ class Database:
                 placeholders = ", ".join("?" for _ in statuses)
                 cur = await conn.execute(
                     f"SELECT * FROM order_intents WHERE mode = ? AND status IN ({placeholders}) "
-                    "ORDER BY updated_at ASC LIMIT ?",
+                    "ORDER BY updated_at ASC, client_order_id ASC LIMIT ?",
                     (mode, *statuses, limit),
                 )
             elif status:

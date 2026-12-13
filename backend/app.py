@@ -83,9 +83,14 @@ async def lifespan(_app: FastAPI):
         logger.warning(
             "SECURITY NOTICE: 未设置控制台访问密码，生产部署请务必在 .env 中设置 >=10 位 DASHBOARD_PASSWORD（默认仅允许本地 127.0.0.1 访问）。"
         )
-    await engine.start()
-    yield
-    await engine.stop()
+    owner = not engine._started
+    if owner:
+        await engine.start()
+    try:
+        yield
+    finally:
+        if owner:
+            await engine.stop()
 
 
 app = FastAPI(
@@ -171,7 +176,9 @@ async def index():
 
 @app.get("/api/health")
 async def health():
-    return {"status": "ok", "mode": config_manager.settings.trading.mode, "paused": config_manager.settings.trading.paused}
+    return {"status": "ok", "mode": config_manager.settings.trading.mode,
+            "paused": config_manager.settings.trading.paused, "stream": engine.stream_state,
+            "last_sync_at": engine.last_sync_at, "sync_error": engine.sync_error}
 
 
 @app.get("/api/auth/status")
@@ -364,7 +371,25 @@ async def get_settings() -> dict[str, Any]:
 async def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     try:
         safe_patch = {k: v for k, v in patch.items() if k != "security"}
-        config_manager.update(safe_patch)
+        async with engine._order_exec_lock:
+            current = config_manager.settings.trading
+            trading = safe_patch.get("trading") or {}
+            switching = trading.get("mode", current.mode) != current.mode
+            if current.mode != "paper":
+                prefix = "binance_testnet_" if current.mode == "testnet" else "binance_api_"
+                changed = any(k.startswith(prefix) and v != getattr(current, k, None)
+                              and "****" not in str(v) and v != "__UNCHANGED__" for k, v in trading.items())
+                disabling = current.mode == "live" and current.live_confirmed and not trading.get("live_confirmed", True)
+                if switching or changed or disabling:
+                    if not current.paused or await db.get_open_positions(current.mode) or await db.get_pending_orders(current.mode):
+                        raise ValueError("请先暂停并核对当前账户的持仓和挂单，再切换交易模式或账户")
+                    if await db.get_order_intents(current.mode, statuses=engine.binance_broker.RECOVERABLE_INTENT_STATUSES):
+                        raise ValueError("尚有未结订单意图，请先完成对账")
+            if switching:
+                safe_patch["trading"] = dict(trading, paused=True)
+            config_manager.update(safe_patch)
+        if switching:
+            await engine._startup_recovery()
         engine.sync_agent_models()
         engine.reschedule_jobs()
         await db.log_event("INFO", "CONFIG", "用户通过网页后台更新了系统配置（定时器已热重载）")
@@ -536,7 +561,10 @@ async def emergency_close_all() -> dict[str, Any]:
         + ["自动交易已切换为暂停状态。"],
         color="red",
     )
-    return {"ok": not errors, "closed": results, "errors": errors}
+    return {"ok": not errors, "closed": results, "errors": errors,
+            "confirmed": sum(bool(r.get("closed_qty")) or r.get("status") == "closed" for r in results if not r.get("error")),
+            "cancelled": sum(bool(r.get("cancelled_pending_order_id") or r.get("cancelled_entry_order_id")
+                                  or r.get("type") == "cancelled_order") for r in results if not r.get("error"))}
 
 
 @app.post("/api/actions/reset-paper")

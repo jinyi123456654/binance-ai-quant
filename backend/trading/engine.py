@@ -18,7 +18,7 @@ from backend.agents.review_coach import PostTradeCoach
 from backend.config import ConfigManager, config_manager
 from backend.database import Database, db
 from backend.live_state import live_hub
-from backend.market.binance_data import BinanceMarketClient, market_client
+from backend.market.binance_data import BinanceMarketClient, market_client, worst_data_source
 from backend.market.indicator_strategies import (
     detect_indicator_signals,
     evaluate_binance_coin_intelligence,
@@ -64,6 +64,13 @@ class TradingEngine:
         self._guard_lock = asyncio.Lock()
         self._indicator_lock = asyncio.Lock()
         self._order_exec_lock = asyncio.Lock()
+        self.binance_broker.entry_allowed = self._entry_allowed
+        self._watch_task: asyncio.Task | None = None
+        self._sync_pending = asyncio.Event()
+        self._sync_worker: asyncio.Task | None = None
+        self.last_sync_at: str | None = None
+        self.sync_error = False
+        self.stream_state = "idle"
         self._last_committee_ts: float = 0.0
         self._last_guard_ai_ts: float = 0.0
         self._last_indicator_ai_ts: float = 0.0
@@ -79,6 +86,66 @@ class TradingEngine:
         self._last_decay_alert_ts: dict[str, float] = {}
         self._daily_closes_cache: dict[tuple[str, str], list[float]] = {}
         self._started = False
+
+    def _entry_allowed(self, snapshot: Any) -> bool:
+        # ConfigManager replaces the whole object on every update. A pause followed
+        # by a resume must never revive a decision from before the pause.
+        return snapshot is self.cfg_mgr.settings and not snapshot.trading.paused
+
+    async def _entry_quote(self, settings: Any, symbol: str, action: str, reference: float) -> float:
+        if settings.trading.mode == "paper":
+            return reference
+        return await self.market.entry_price(symbol, action)
+
+    async def _watch_orders(self) -> None:
+        """Wake the serialized REST reconciler immediately on private fill events."""
+        while True:
+            snapshot = self.cfg_mgr.settings
+            mode = snapshot.trading.mode
+            if mode == "paper":
+                self.stream_state = "idle"
+                await asyncio.sleep(2)
+                continue
+            exchange = None
+            try:
+                exchange = self.binance_broker._create_exchange(snapshot, mode, streaming=True)
+                self.stream_state = "connecting"
+                while snapshot is self.cfg_mgr.settings:
+                    pending = asyncio.create_task(exchange.watch_orders())
+                    try:
+                        while not pending.done() and snapshot is self.cfg_mgr.settings:
+                            await asyncio.wait([pending], timeout=2)
+                        if snapshot is not self.cfg_mgr.settings:
+                            break
+                        orders = pending.result()
+                        self.stream_state = "receiving"
+                        if any(o.get("filled") or o.get("status") in ("closed", "canceled", "expired")
+                               for o in orders):
+                            self._sync_pending.set()
+                    finally:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+            except Exception as exc:
+                self.stream_state = "polling"
+                logger.warning("Order stream unavailable (%s), REST polling remains active", type(exc).__name__)
+                await asyncio.sleep(10)
+            finally:
+                if exchange is not None:
+                    try:
+                        await exchange.close()
+                    except Exception:
+                        logger.warning("Order stream cleanup failed")
+
+    async def _consume_fills(self) -> None:
+        while True:
+            await self._sync_pending.wait()
+            self._sync_pending.clear()
+            try:
+                if self.cfg_mgr.settings.trading.mode != "paper":
+                    await self.tick_positions()
+            except Exception:
+                self.sync_error = True
+                logger.exception("Fill reconciliation failed")
 
     async def _get_daily_closes(self, symbol: str) -> list[float]:
         """Completed UTC daily closes (400 bars) for the vol exposure filter.
@@ -158,6 +225,9 @@ class TradingEngine:
             except Exception as exc:
                 logger.error("LLM model validation failed at startup: %s", exc)
                 await self.db.log_event("CRITICAL", "LLM", f"模型校验失败，LLM 调用将 fail-closed: {exc}")
+        self._sync_pending = asyncio.Event()
+        self._watch_task = asyncio.create_task(self._watch_orders())
+        self._sync_worker = asyncio.create_task(self._consume_fills())
         self.scheduler.start()
         self._started = True
         self.sync_agent_models()
@@ -182,7 +252,7 @@ class TradingEngine:
             try:
                 pending = await self.db.get_order_intents(
                     mode,
-                    limit=200,
+                    limit=-1,
                     statuses=self.binance_broker.RECOVERABLE_INTENT_STATUSES,
                 )
                 self.binance_broker.block_symbols([i["symbol"] for i in pending])
@@ -290,6 +360,11 @@ class TradingEngine:
         if self._started:
             self.scheduler.shutdown(wait=False)
             self._started = False
+        tasks = [t for t in (self._watch_task, self._sync_worker) if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._watch_task = self._sync_worker = None
         await self.market.close()
         await self.news_svc.close()
         await self.notify.close()
@@ -455,6 +530,8 @@ class TradingEngine:
         events: list[dict[str, Any]] = []
 
         async with self._order_exec_lock:
+            settings = self.cfg_mgr.settings
+            mode = settings.trading.mode
             if mode == "paper":
                 open_pos = await self.db.get_open_positions("paper")
                 pending = await self.db.get_pending_orders("paper")
@@ -480,8 +557,14 @@ class TradingEngine:
                     events.extend(
                         await self.binance_broker.sync_exchange_state(settings, mode, atr_15m_map=atr15_map)
                     )
+                    self.sync_error = any(ev["type"] in ("position_fetch_failed", "sl_watchdog_error")
+                                          or ev["type"].endswith("_failed") for ev in events)
+                    if not self.sync_error:
+                        self.last_sync_at = datetime.now(timezone.utc).isoformat()
                 except Exception as exc:
-                    logger.warning("Exchange state sync error (%s): %s", mode, exc)
+                    self.sync_error = True
+                    logger.exception("Exchange state sync error (%s)", mode)
+                    await self.db.log_event("ERROR", "EXECUTION", f"持仓对账异常 {type(exc).__name__}，等待重试")
 
         for ev in events:
             live_hub.emit("risk_executor", ev["message"], level="INFO")
@@ -589,6 +672,7 @@ class TradingEngine:
                 btc_change_24h=scan["btc_change_24h"],
                 top_candidates=scan["top_candidates"],
                 all_scores=scan["all_scores"],
+                data_source=scan.get("data_source", "unavailable"),
             )
             top_str = " · ".join(
                 f"{c['base']}({c['score']})" for c in scan["top_candidates"][:4]
@@ -740,9 +824,11 @@ class TradingEngine:
                 if latest_radar and latest_radar.get("all_scores"):
                     try:
                         age_sec = (datetime.now(timezone.utc) - datetime.fromisoformat(latest_radar["timestamp"])).total_seconds()
-                        radar_fresh = age_sec < 2100
-                    except Exception:
-                        radar_fresh = True
+                        radar_fresh = 0 <= age_sec < 2100
+                        if mode != "paper" and latest_radar.get("data_source") in (None, "unavailable"):
+                            radar_fresh = False
+                    except (ValueError, TypeError):
+                        radar_fresh = False
                 scan_data = latest_radar if radar_fresh else await self.run_radar_scan()
             all_scores = scan_data.get("all_scores") or []
 
@@ -936,6 +1022,8 @@ class TradingEngine:
                             color="orange",
                         )
 
+            if settings is not self.cfg_mgr.settings:
+                return {"status": "skipped", "summary": "配置已更新，本轮指标信号作废", "executed": None}
             if should_delegate_ai:
                 if settings.trading.paused:
                     return {
@@ -975,6 +1063,10 @@ class TradingEngine:
                         seen_s.add(c["symbol"])
                 boosted_scan = dict(scan_data)
                 boosted_scan["top_candidates"] = priority_items
+                boosted_scan["review_inputs"] = [
+                    {**h["signal"], "confidence": int(round(h["final_score"]))}
+                    for h in passed[:min(3, settings.trading.radar_top_k)]
+                ]
                 if decay_downgraded:
                     trig = "indicator_decay_ai"
                     tier_key = "alpha_decay_ai_review"
@@ -994,6 +1086,8 @@ class TradingEngine:
                     {"signals": compact_found, "decay_status": decay_info} if decay_info else {"signals": compact_found},
                 )
                 self._last_indicator_ai_ts = time.time()
+                if not self._entry_allowed(settings):
+                    return {"status": "paused", "summary": "控制状态已变化，跳过旧信号", "executed": None}
                 comm_res = await self.run_committee_cycle(trigger_type=trig, precomputed_scan=boosted_scan)
                 return {
                     "status": "delegated_to_ai",
@@ -1025,6 +1119,8 @@ class TradingEngine:
             )
 
             async with self._order_exec_lock:
+                if not self._entry_allowed(settings):
+                    return {"status": "paused", "summary": "控制状态已变化，停止开仓", "executed": None}
                 account_summary = await self.get_account_summary()
                 acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
                 open_positions = await self.db.get_open_positions(mode)
@@ -1038,6 +1134,8 @@ class TradingEngine:
                 for cand in passed[:3]:
                     s_obj = cand["signal"]
                     c_sym = cand["symbol"]
+                    if decay_status.get(s_obj["strategy"], {}).get("degraded"):
+                        continue  # A fallback candidate must also clear the decay gate.
                     c_dec = {
                         "action": s_obj["action"],
                         "symbol": c_sym,
@@ -1056,6 +1154,12 @@ class TradingEngine:
                         ),
                     }
                     sym_cd = await self.db.get_recent_symbol_loss(mode, c_sym, settings.risk.symbol_loss_cooldown_hours)
+                    daily_closes = await self._get_daily_closes(c_sym)
+                    quote = await self._entry_quote(settings, c_sym, c_dec["action"],
+                                                    float(cand["derivatives"].get("mark_price") or s_obj["entry_price"]))
+                    source = s_obj.get("data_source") or "unavailable"
+                    if mode != "paper":
+                        source = worst_data_source(source, cand["derivatives"].get("source"))
                     audit_kwargs: dict[str, Any] = {
                         "settings": settings,
                         "decision": c_dec,
@@ -1064,18 +1168,20 @@ class TradingEngine:
                         "available_balance": account_summary["available_balance"],
                         "open_positions": open_positions,
                         "pending_orders": pending_orders,
-                        "current_price": float(s_obj["entry_price"]),
+                        "current_price": quote,
                         "atr_1h": float(cand["atr_1h"]),
                         "macro_blackout": macro_blackout,
                         "btc_guard_context": btc_guard,
                         "funding_rate_pct": cand["derivatives"].get("funding_rate_pct"),
                         "symbol_cooldown_info": sym_cd,
-                        "data_source": s_obj.get("data_source") or "unavailable",
-                        "daily_closes": await self._get_daily_closes(c_sym),
+                        "data_source": source,
+                        "daily_closes": daily_closes,
                     }
                     if "regime_context" in audit_params and settings.trading.regime_filter_enabled:
                         audit_kwargs["regime_context"] = cand.get("regime_context")
                     c_audit = self.risk.audit_decision(**audit_kwargs)
+                    if c_audit.approved and c_audit.sized_order and mode != "paper":
+                        c_audit.sized_order["quote_monotonic"] = time.monotonic()
                     if chosen_audit is None:
                         chosen_hit, chosen_decision, chosen_audit = cand, c_dec, c_audit
                     if c_audit.approved:
@@ -1158,9 +1264,11 @@ class TradingEngine:
 
                 exec_res: dict[str, Any] | None = None
                 if chosen_audit.approved and chosen_audit.sized_order:
+                    if not self._entry_allowed(settings):
+                        return {"status": "paused", "summary": "控制状态已变化，旧信号作废", "executed": None}
                     if mode == "paper":
                         exec_res = await self.paper_broker.execute_order(
-                            settings, chosen_audit.sized_order, float(sig["entry_price"]), decision_id=session_id
+                            settings, chosen_audit.sized_order, float(chosen_audit.sized_order["entry_price"]), decision_id=session_id
                         )
                     else:
                         exec_res = await self.binance_broker.execute_order(
@@ -1236,6 +1344,8 @@ class TradingEngine:
         """Unified 1-click pipeline: 1) Top-N Radar -> 2) 8-Strategy Indicator Engine -> 3) 5-Agent AI Committee."""
         settings = self.cfg_mgr.settings
         scan = await self.run_radar_scan()
+        if settings is not self.cfg_mgr.settings:
+            return {"status": "skipped", "summary": "配置已更新，旧扫描作废"}
         uni_size = int(scan.get("universe_size") or 0)
 
         ind_res: dict[str, Any] | None = None
@@ -1293,6 +1403,8 @@ class TradingEngine:
                 }
 
         # Step 3: Fall through seamlessly to 5-Agent AI Vision Committee using the fresh radar scan
+        if settings is not self.cfg_mgr.settings:
+            return {"status": "skipped", "summary": "配置已更新，旧扫描作废"}
         try:
             comm_res = await self.run_committee_cycle(trigger_type="manual_full", precomputed_scan=scan)
             if comm_res.get("skipped"):
@@ -1430,6 +1542,10 @@ class TradingEngine:
                         continue
                     self._last_tighten_ts[sym] = time.time()
                     async with self._order_exec_lock:
+                        latest = await self.db.get_position(pos["id"])
+                        if not latest or latest["status"] != "OPEN" or settings is not self.cfg_mgr.settings:
+                            continue
+                        pos = latest
                         if mode == "paper":
                             await self.db.update_position(pos["id"], stop_loss=round(new_sl, 6))
                             summary = f"[PAPER] 持仓哨兵已将 {sym} 硬止损收紧至 {new_sl:g}（{reason}）"
@@ -1462,6 +1578,9 @@ class TradingEngine:
 
                     close_reason = f"AI 持仓哨兵平仓 ({reason})"
                     async with self._order_exec_lock:
+                        latest = await self.db.get_position(pos["id"])
+                        if not latest or latest["status"] != "OPEN" or settings is not self.cfg_mgr.settings:
+                            continue
                         if mode == "paper":
                             close_res = await self.paper_broker.close_position(settings, pos["id"], current_price, reason=close_reason)
                             self.schedule_post_trade_review(pos["id"], close_res.get("lesson_id"))
@@ -1483,6 +1602,8 @@ class TradingEngine:
                     )
                     if can_reverse:
                         async with self._order_exec_lock:
+                            if not self._entry_allowed(settings):
+                                continue
                             rev_action = "OPEN_SHORT" if pos["side"] == "LONG" else "OPEN_LONG"
                             rev_dec = {
                                 "action": rev_action,
@@ -1511,6 +1632,8 @@ class TradingEngine:
                                 mode, sym, settings.risk.symbol_loss_cooldown_hours
                             )
                             funding_pct = snap.get("funding_rate_pct")
+                            daily_closes = await self._get_daily_closes(sym)
+                            current_price = await self._entry_quote(settings, sym, rev_action, current_price)
                             audit = self.risk.audit_decision(
                                 settings=settings,
                                 decision=rev_dec,
@@ -1526,9 +1649,11 @@ class TradingEngine:
                                 funding_rate_pct=funding_pct,
                                 symbol_cooldown_info=sym_cooldown,
                                 data_source=snap.get("data_source") or "unavailable",
-                                daily_closes=await self._get_daily_closes(sym),
+                                daily_closes=daily_closes,
                             )
-                            if audit.approved and audit.sized_order:
+                            if audit.approved and audit.sized_order and self._entry_allowed(settings):
+                                if mode != "paper":
+                                    audit.sized_order["quote_monotonic"] = time.monotonic()
                                 if mode == "paper":
                                     rev_res = await self.paper_broker.execute_order(settings, audit.sized_order, current_price)
                                 else:
@@ -1607,6 +1732,7 @@ class TradingEngine:
         precomputed_scan: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run full pipeline: L1 Radar -> 5-Agent Vision Committee -> Hard Risk Audit -> Broker Execution -> Notify."""
+        requested_settings = self.cfg_mgr.settings
         if self._committee_lock.locked():
             live_hub.emit("chief_trader", f"投委会忙碌中（上一轮未结束），{trigger_type} 触发已排队等待", level="WARN")
             await self.db.log_event("WARN", "COMMITTEE", f"投委会忙碌，{trigger_type} 触发排队等待上一轮结束")
@@ -1615,6 +1741,8 @@ class TradingEngine:
                 logger.info("Skipping duplicate %s committee run (last run < 5m ago)", trigger_type)
                 return await self._committee_skipped("刚刚完成一轮 AI 会诊，自动跳过重复触发", trigger_type)
             settings = self.cfg_mgr.settings
+            if settings is not requested_settings:
+                return await self._committee_skipped("配置已变化，排队中的会诊已失效", trigger_type)
             mode = settings.trading.mode
             if demo_mode and mode != "paper":
                 raise RuntimeError("实盘/测试网模式下禁止执行演示演练。")
@@ -1685,7 +1813,11 @@ class TradingEngine:
 
             # token usage persisted by llm_client ledger; no in-memory double count
 
-            decision = committee_out["chief_decision"]
+            decision = dict(committee_out["chief_decision"])
+            # Record inputs even when the chief chooses HOLD. No retrospective LLM calls.
+            if scan.get("review_inputs"):
+                decision["review_inputs"] = [s for s in scan["review_inputs"]
+                                             if s["symbol"] in committee_out["candidate_symbols"]]
             if demo_mode:
                 decision = dict(decision, demo_mode=True)
             chosen_symbol = str(decision.get("symbol", "")).upper().strip()
@@ -1707,13 +1839,6 @@ class TradingEngine:
                 current_price = 0.0
                 atr_1h = 0.0
 
-            if not demo_mode and chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT"):
-                try:
-                    fresh_map = await self.market.get_mark_prices([chosen_symbol])
-                    if fresh_map.get(chosen_symbol, 0.0) > 0:
-                        current_price = float(fresh_map[chosen_symbol])
-                except Exception:
-                    pass
 
             # Deterministic Hard Risk Audit
             live_hub.set_phase("EXECUTING")
@@ -1747,10 +1872,24 @@ class TradingEngine:
             )
             async with self._order_exec_lock:
                 # Re-fetch fresh account, positions, and pending orders after the 15~25s LLM call to prevent race double-opens
+                opening = action in ("OPEN_LONG", "OPEN_SHORT")
+                if settings is not self.cfg_mgr.settings or (opening and not self._entry_allowed(settings)):
+                    return await self._committee_skipped("系统已暂停或配置变更，旧决策失效", trigger_type)
                 account_summary = await self.get_account_summary()
                 acc_row = await self.db.ensure_account(mode, settings.trading.initial_paper_balance)
                 open_positions = await self.db.get_open_positions(mode)
                 pending_orders = await self.db.get_pending_orders(mode)
+                daily_closes = await self._get_daily_closes(chosen_symbol) if opening else None
+                source = "synthetic_demo" if demo_mode else scan.get("data_source", "unavailable")
+                if opening and not demo_mode:
+                    if mode != "paper":
+                        source = worst_data_source(source, (sym_bundle or {}).get("data_source"))
+                    try:
+                        current_price = await self.market.entry_price(chosen_symbol, action)
+                    except Exception as exc:
+                        return await self._committee_skipped(f"执行前报价不可用，停止开仓 ({type(exc).__name__})", trigger_type)
+                    if time.perf_counter() - t_convene > 120 or not self._entry_allowed(settings):
+                        return await self._committee_skipped("决策已超时或控制状态发生变化", trigger_type)
                 audit = self.risk.audit_decision(
                     settings=settings,
                     decision=decision,
@@ -1766,17 +1905,15 @@ class TradingEngine:
                     funding_rate_pct=funding_pct,
                     symbol_cooldown_info=sym_cooldown,
                     regime_context=regime_ctx if (settings.trading.regime_filter_enabled and regime_ctx) else None,
-                    data_source="synthetic_demo" if demo_mode else scan.get("data_source", "unavailable"),
+                    data_source=source,
                     allowed_symbols=committee_out["candidate_symbols"] if action in ("OPEN_LONG", "OPEN_SHORT") else None,
                     challenger_risk_level=(committee_out.get("challenger_report") or {}).get("overall_risk_level"),
                     news_macro_regime=(committee_out.get("news_report") or {}).get("macro_regime"),
-                    daily_closes=(
-                        await self._get_daily_closes(chosen_symbol)
-                        if chosen_symbol and action in ("OPEN_LONG", "OPEN_SHORT")
-                        else None
-                    ),
+                    daily_closes=daily_closes,
                 )
 
+                if opening and audit.approved and audit.sized_order and mode != "paper":
+                    audit.sized_order["quote_monotonic"] = time.monotonic()
                 exec_summary = "大总管决定观望 (HOLD)" if action == "HOLD" else f"被铁血风控拦截: {audit.rejection_reason}"
                 session_id = await self.db.save_committee_session(
                     {
@@ -1805,6 +1942,8 @@ class TradingEngine:
 
                 exec_res: dict[str, Any] | None = None
                 if audit.approved and audit.sized_order:
+                    if opening and not self._entry_allowed(settings):
+                        return await self._committee_skipped("开仓前系统已暂停或配置变更", trigger_type)
                     if mode == "paper":
                         exec_res = await self.paper_broker.execute_order(
                             settings, audit.sized_order, current_price, decision_id=session_id
@@ -1865,7 +2004,7 @@ class TradingEngine:
                 "risk_executor",
                 "done" if audit.approved else "blocked",
                 exec_summary[:95],
-                detail="20s 实时盯盘守护中 · 硬止损/TP1移保本已武装",
+                detail="请以最新成交和保护单核对结果为准",
                 log_level="INFO" if audit.approved else "WARN",
             )
             live_hub.set_phase("MONITORING")
@@ -1906,7 +2045,7 @@ class TradingEngine:
             sum(float(p["realized_pnl"]) - float(p["funding_paid"]) for p in wins)
             / max(abs(sum(float(p["realized_pnl"]) - float(p["funding_paid"]) for p in losses)), 1e-9),
             2,
-        ) if losses else (round(avg_win, 2) if wins else 0.0)
+        ) if losses else None
         realized_rr = round(avg_win / avg_loss, 2) if avg_loss > 0 else 0.0
 
         # Max drawdown from equity curve
@@ -1936,6 +2075,9 @@ class TradingEngine:
 
         total_fees = round(sum(float(p["fees_paid"]) for p in closed), 2)
         return {
+            "drawdown_since": curve[0]["timestamp"] if curve else None,
+            "equity_samples": len(curve),
+            "trade_limit": 500,
             "total_trades": total_trades,
             "win_rate": win_rate,
             "profit_factor": profit_factor,
@@ -1962,7 +2104,7 @@ class TradingEngine:
             f"**模式**: `{acc['mode'].upper()}`",
             f"**总权益**: `${acc['equity']:,.2f}` | **累计收益**: `{acc['total_pnl']:+.2f} USDT ({acc['total_pnl_pct']:+.2f}%)`",
             f"**今日盈亏**: `{acc['daily_pnl']:+.2f} USDT ({acc['daily_pnl_pct']:+.2f}%)`",
-            f"**历史交易**: `{perf['total_trades']} 笔` | **胜率**: `{perf['win_rate']}%` | **最大回撤**: `{perf['max_drawdown_pct']}%`",
+            f"**最近交易**: `{perf['total_trades']} 笔` | **胜率**: `{perf['win_rate']}%` | **近500个快照最大回撤**: `{perf['max_drawdown_pct']}%`",
         ]
         await self.notify.send_alert(settings.notify, "AI 量化每日战报", lines, color="blue")
 

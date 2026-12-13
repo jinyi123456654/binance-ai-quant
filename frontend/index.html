@@ -84,6 +84,7 @@
           <button class="btn btn-danger" id="btn-emergency-close">紧急全平</button>
         </div>
       </header>
+      <div id="close-status" role="alert" class="bear" hidden style="padding:12px 22px;overflow-wrap:anywhere"></div>
 
       <!-- Live Scrolling Market Ticker Tape -->
       <div class="ticker-bar" aria-label="实时行情滚动条">
@@ -116,7 +117,7 @@
               <div class="metric-sub mono" id="kpi-rr">0 笔已平仓 · 实际盈亏比 0.00:1</div>
             </article>
             <article class="metric-card">
-              <div class="metric-label">最大回撤 / 累计手续费</div>
+              <div class="metric-label">近 500 个快照最大回撤 / 近 500 笔手续费</div>
               <div class="metric-val mono" id="kpi-drawdown">0.00%</div>
               <div class="metric-sub mono" id="kpi-fees">手续费消耗 $0.00 · 盈利因子 0.00</div>
             </article>
@@ -739,6 +740,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261213_ui2"></script>
+  <script src="/static/app.js?v=20261213_execution3"></script>
 </body>
 </html>

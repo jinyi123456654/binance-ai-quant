@@ -35,13 +35,14 @@ class BinanceFuturesBroker:
         # Symbols with an order intent whose exchange state is unknown; new
         # entries for these symbols are refused until recovery resolves them.
         self._unresolved_symbols: set[str] = set()
+        self.entry_allowed = lambda snapshot: not snapshot.trading.paused
 
     def block_symbols(self, symbols: Any) -> None:
         for sym in symbols or []:
             if sym:
                 self._unresolved_symbols.add(str(sym).upper())
 
-    def _create_exchange(self, settings: AppSettings, mode: str) -> ccxt.binanceusdm:
+    def _create_exchange(self, settings: AppSettings, mode: str, *, streaming: bool = False) -> ccxt.binanceusdm:
         if mode == "testnet":
             api_key = settings.trading.binance_testnet_key.strip()
             secret = settings.trading.binance_testnet_secret.strip()
@@ -57,7 +58,11 @@ class BinanceFuturesBroker:
             label = "币安官方模拟盘 (Demo Trading)" if mode == "testnet" else "币安实盘 (Live)"
             raise RuntimeError(f"未配置 {label} API Key / Secret。")
 
-        exchange = ccxt.binanceusdm(
+        factory = ccxt.binanceusdm
+        if streaming:
+            from ccxt.pro import binanceusdm
+            factory = binanceusdm
+        exchange = factory(
             {
                 "apiKey": api_key,
                 "secret": secret,
@@ -231,15 +236,8 @@ class BinanceFuturesBroker:
                 or str(existing.get("status", "")).lower() == "closed"
             ):
                 closed = True
-        if closed and hasattr(exchange, "fetch_positions"):
-            try:
-                remaining = await exchange.fetch_positions([ccxt_sym])
-                if any(abs(float(p.get("contracts") or 0.0)) > 0 for p in remaining or []):
-                    logger.error("Emergency close for %s unconfirmed: position still open", ccxt_sym)
-                    closed = False
-            except Exception as exc:
-                logger.error("Emergency close verification failed for %s: %s", ccxt_sym, exc)
-                closed = False
+        if closed:
+            closed = await self._confirmed_flat(exchange, ccxt_sym)
         if closed:
             await self._cancel_all_symbol_orders(exchange, ccxt_sym)
         return closed
@@ -255,11 +253,15 @@ class BinanceFuturesBroker:
             logger.error("fetch_positions failed, skipping reconciliation: %s", exc)
             return None
         live_map: dict[str, dict[str, Any]] = {}
-        for ep in ex_positions or []:
+        if not isinstance(ex_positions, list):
+            return None
+        for ep in ex_positions:
             if abs(float(ep.get("contracts") or 0.0)) > 0:
                 raw_sym = str(ep.get("info", {}).get("symbol") or "").upper()
-                if raw_sym:
-                    live_map[raw_sym] = ep
+                if not raw_sym or raw_sym in live_map or ep.get("info", {}).get("positionSide") in ("LONG", "SHORT"):
+                    logger.error("Ambiguous or hedge-mode position snapshot, manual review required")
+                    return None
+                live_map[raw_sym] = ep
         return live_map
 
     async def _fetch_live_positions_confirmed(
@@ -269,11 +271,8 @@ class BinanceFuturesBroker:
         positions but the exchange returns empty, fetch a second time before
         anyone cancels orders or marks positions closed."""
         live_map = await self._fetch_live_positions(exchange)
-        if live_map is not None and not live_map and db_open_count > 0:
-            logger.warning(
-                "Exchange returned empty positions while DB has %d open; confirming with second fetch",
-                db_open_count,
-            )
+        if live_map is not None and len(live_map) < db_open_count:
+            logger.warning("Fewer exchange positions than local records, confirming snapshot")
             live_map = await self._fetch_live_positions(exchange)
         return live_map
 
@@ -394,6 +393,12 @@ class BinanceFuturesBroker:
                     exchange, mode, sized_order["symbol"], reason="AI 大总管主动平仓", settings=settings
                 )
 
+            if mode != settings.trading.mode or not self.entry_allowed(settings):
+                raise RuntimeError("账户、配置或暂停状态发生变化，禁止提交旧开仓指令")
+            if hasattr(exchange, "fapiPrivateGetPositionSideDual"):
+                position_mode = await exchange.fapiPrivateGetPositionSideDual()
+                if str(position_mode.get("dualSidePosition")).lower() != "false":
+                    raise RuntimeError("仅支持已确认的单向持仓账户，暂停本次开仓")
             if str(sized_order["symbol"]).upper() in self._unresolved_symbols:
                 raise RuntimeError(
                     f"{sized_order['symbol']} 存在状态未决的下单意图（交易所状态未知），"
@@ -488,6 +493,11 @@ class BinanceFuturesBroker:
             # filled -> proceed to SL + DB record; definitively absent -> FAILED;
             # unknown -> UNKNOWN_SUBMIT + block symbol (never mark FAILED blindly).
             limit_px = float(exchange.price_to_precision(ccxt_sym, sized_order["entry_price"]))
+            # No await between this last fence and submitting an entry.
+            quote_time = sized_order.get("quote_monotonic")
+            if not self.entry_allowed(settings) or (quote_time is not None and time.monotonic() - quote_time > 15):
+                await self.db.update_order_intent(client_order_id, "FAILED", error_msg="stale settings or quote")
+                raise RuntimeError("提交前已暂停、配置更新或报价已过期，未提交开仓指令")
             try:
                 if sized_order["order_type"] == "LIMIT":
                     main_order = await exchange.create_order(
@@ -598,12 +608,15 @@ class BinanceFuturesBroker:
                 raise RuntimeError(
                     f"{sized_order['symbol']} 订单状态 {order_status} 且零成交，状态未决，已禁止该币种新开仓"
                 )
-            if order_status != "closed" and filled_now > 0:
-                # Partially filled: cancel the unfilled remainder, protect filled qty.
-                try:
-                    await exchange.cancel_order(str(main_order.get("id", "")), ccxt_sym)
-                except Exception as cancel_exc:
-                    logger.warning("Cancel unfilled remainder for %s: %s", ccxt_sym, cancel_exc)
+            remainder_unknown = False
+            if order_status not in ("closed", "canceled", "cancelled", "expired") and filled_now > 0:
+                final = await self._cancel_and_query(exchange, ccxt_sym, str(main_order["id"]))
+                if final and float(final.get("filled") or 0) >= filled_now:
+                    main_order = final
+                    filled_now = float(final["filled"])
+                else:
+                    remainder_unknown = True
+                    self.block_symbols([sized_order["symbol"]])
             fill_px = float(
                 main_order.get("average")
                 or main_order.get("price")
@@ -617,7 +630,7 @@ class BinanceFuturesBroker:
             # Immediately place exchange-side hard SL + TP1/TP2 conditional orders;
             # ZERO-TOLERANCE NAKED GUARD: if hard SL cannot be attached after retries, immediately close position!
             try:
-                sl_id, tp_id, sl_px = await self._attach_sl_tp_orders(
+                sl_id, tp_id, tp2_id, sl_px = await self._attach_sl_tp_orders(
                     exchange,
                     settings,
                     ccxt_sym,
@@ -689,7 +702,9 @@ class BinanceFuturesBroker:
                     f"已记录入库并告警，请立即人工处理: {sl_exc}"
                 ) from sl_exc
 
-            await self.db.update_order_intent(client_order_id, "FILLED_PROTECTED")
+            if remainder_unknown:
+                await self.db.update_order_intent(client_order_id, "CANCEL_UNKNOWN")
+                await self._alert_critical(settings, "部分成交余单未确认", [sized_order["symbol"]])
             pos_id = await self.db.create_position(
                 {
                     "mode": mode,
@@ -710,23 +725,95 @@ class BinanceFuturesBroker:
                     "initial_stop_loss": sl_px,
                     "tp1_price": tp1_px,
                     "tp2_price": tp2_px,
-                    "risk_usdt": sized_order["risk_usdt"],
+                    "risk_usdt": round(qty * (abs(fill_px - sl_px) + fill_px * (
+                        2 * settings.trading.taker_fee_rate + settings.trading.slippage_bps / 10000)), 2),
                     "rr_ratio": sized_order["rr_ratio"],
                     "decision_id": decision_id,
                     "exchange_order_id": str(main_order.get("id", "")),
                     "exchange_sl_id": sl_id,
                     "exchange_tp_id": tp_id,
-                    "opened_at": utc_now_iso(),
+                    "exchange_tp2_id": tp2_id,
+                    "opened_at": self._entry_time(main_order),
                 }
             )
             return {
                 "status": "submitted",
                 "position_id": pos_id,
                 "exchange_order_id": str(main_order.get("id", "")),
-                "summary": f"[{mode.upper()}] 币安成交 {sized_order['symbol']} {side} {lev}x qty={qty} @ {fill_px:g}，交易所端硬止损 SL={sl_px:g} / TP1={tp1_px:g} 已挂好",
+                "summary": (f"[{mode.upper()}] 币安成交 {sized_order['symbol']} {side} {lev}x qty={qty} @ {fill_px:g}，"
+                            f"止损 SL={sl_px:g}，TP1 {'已挂' if tp_id else '未确认'}，TP2 {'已挂' if tp2_id else '未确认'}"
+                            + ("，余单撤销待确认" if remainder_unknown else "")),
             }
         finally:
             await exchange.close()
+
+    @staticmethod
+    def _entry_time(order: dict[str, Any]) -> str:
+        ts = order.get("lastTradeTimestamp") or (order.get("info") or {}).get("updateTime")
+        if ts:
+            return datetime.fromtimestamp(int(ts) / 1000, timezone.utc).isoformat()
+        return utc_now_iso()
+
+    @staticmethod
+    async def _cancel_and_query(exchange, symbol: str, oid: str) -> dict[str, Any] | None:
+        """Only return a final order with a known cumulative executed quantity."""
+        if not oid:
+            return None
+        for call in (exchange.cancel_order, exchange.fetch_order):
+            try:
+                result = await call(oid, symbol)
+                status = str(result.get("status", "")).lower()
+                qty = result.get("filled")
+                if qty is None:
+                    qty = (result.get("info") or {}).get("executedQty")
+                if status in ("canceled", "cancelled", "expired", "rejected", "closed") and qty is not None:
+                    return dict(result, filled=float(qty))
+            except Exception as exc:
+                logger.warning("Entry cancellation pending %s %s (%s)", symbol, oid, type(exc).__name__)
+        return None
+
+    async def _retire_unfilled(self, exchange, symbol, order, status="EXPIRED") -> bool:
+        result = await self._cancel_and_query(exchange, symbol, str(order.get("exchange_order_id") or ""))
+        if result is None or result["filled"] != 0 or str(result["status"]).lower() == "closed":
+            return False
+        await self.db.update_pending_order(order["id"], status=status)
+        return True
+
+    @staticmethod
+    def _covers_position(order, side, quantity, stop=None):
+        if not BinanceFuturesBroker._is_sl_order(order, side):
+            return False
+        info = order.get("info") or {}
+        def flag(name):
+            return str(order.get(name) or info.get(name) or "").lower() == "true"
+        if str(info.get("positionSide") or "BOTH") != "BOTH" or str(order.get("status") or "open").lower() != "open":
+            return False
+        remaining = order.get("remaining")
+        if remaining is None:
+            remaining = order.get("amount") or 0
+        if not flag("closePosition") and not (flag("reduceOnly") and float(remaining) >= quantity):
+            return False
+        trigger = float(order.get("stopPrice") or order.get("triggerPrice") or info.get("triggerPrice")
+                        or info.get("stopPrice") or 0)
+        if trigger <= 0 or str(info.get("workingType") or "MARK_PRICE") != "MARK_PRICE":
+            return False
+        return stop is None or (trigger >= stop if side == "sell" else trigger <= stop)
+
+    @staticmethod
+    async def _tp1_filled(exchange, symbol, pos):
+        oid = pos.get("exchange_tp_id")
+        if not oid:
+            return False
+        try:
+            order = await exchange.fetch_order(str(oid), symbol, params={"trigger": True})
+            info = order.get("info") or {}
+            child = info.get("actualOrderId")
+            if child and str(child) != "0":
+                order = await exchange.fetch_order(str(child), symbol)
+            return str(order.get("status", "")).lower() == "closed" and float(order.get("filled") or 0) > 0
+        except Exception:
+            logger.warning("TP1 fill not yet confirmed for %s", symbol)
+            return False
 
     async def _cancel_all_symbol_orders(self, exchange: ccxt.binanceusdm, ccxt_sym: str) -> None:
         """Cancel BOTH regular open orders AND Binance Algo conditional (STOP_MARKET / TAKE_PROFIT_MARKET) orders."""
@@ -785,7 +872,7 @@ class BinanceFuturesBroker:
             or order.get("info", {}).get("type")
             or ""
         ).lower()
-        return side_str == close_side and "stop" in otype and "profit" not in otype
+        return side_str == close_side and otype in ("stop_market", "stopmarket")
 
     async def _sweep_orphan_orders_on_exchange(
         self,
@@ -899,7 +986,7 @@ class BinanceFuturesBroker:
         tp2_px: float,
         ref_price: float = 0.0,
         ref_id: Any = "",
-    ) -> tuple[str, str, float]:
+    ) -> tuple[str, str, str, float]:
         close_side = "sell" if side == "LONG" else "buy"
         binance_sym = ccxt_sym.split("/")[0] + "USDT"
         # Raises if fill/mark already breached the stop -> caller emergency-closes.
@@ -910,8 +997,13 @@ class BinanceFuturesBroker:
             exchange, ccxt_sym, side, qty, actual_sl, ref=ref_id or binance_sym, attempts=3
         )
 
-        tp1_id = ""
-        tp1_qty = float(exchange.amount_to_precision(ccxt_sym, qty * settings.risk.tp1_close_ratio))
+        if not sl_order.get("id") or str(sl_order.get("status")).lower() in ("rejected", "expired", "canceled"):
+            raise RuntimeError("止损单未得到有效确认")
+        tp1_id = tp2_id = ""
+        try:
+            tp1_qty = float(exchange.amount_to_precision(ccxt_sym, qty * settings.risk.tp1_close_ratio))
+        except Exception:
+            tp1_qty = 0.0
         if tp1_qty > 0 and tp1_qty < qty:
             try:
                 tp1_order = await exchange.create_order(
@@ -932,7 +1024,7 @@ class BinanceFuturesBroker:
                 logger.warning("TP1 conditional order warning for %s: %s", ccxt_sym, exc)
         # Final TP2 closes remaining position cleanly on exchange
         try:
-            await exchange.create_order(
+            tp2_order = await exchange.create_order(
                 ccxt_sym,
                 "TAKE_PROFIT_MARKET",
                 close_side,
@@ -945,15 +1037,20 @@ class BinanceFuturesBroker:
                     "newClientOrderId": self._derived_client_id("tp2", binance_sym, ref_id or binance_sym),
                 },
             )
+            tp2_id = str(tp2_order.get("id") or "")
         except Exception as exc:
             logger.warning("TP2 conditional order warning for %s: %s", ccxt_sym, exc)
-        return str(sl_order.get("id", "")), tp1_id, actual_sl
+        if not tp1_id or not tp2_id:
+            await self._alert_critical(settings, "止盈单未完整确认", [
+                f"{binance_sym} 止损已提交，TP1={tp1_id or '未确认'}，TP2={tp2_id or '未确认'}"])
+        return str(sl_order["id"]), tp1_id, tp2_id, actual_sl
 
     async def _fetch_exact_close_pnl(
         self,
         exchange: ccxt.binanceusdm,
         binance_sym: str,
         opened_at: str | None,
+        *, closed_at: str | None = None,
     ) -> dict[str, float] | None:
         """Query Binance USD-M Income History for exact realized PnL, commissions, and funding fees."""
         try:
@@ -962,11 +1059,38 @@ class BinanceFuturesBroker:
                 dt = datetime.fromisoformat(opened_at)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
-                start_ms = max(0, int(dt.timestamp() * 1000) - 60_000)
-            params: dict[str, Any] = {"symbol": binance_sym, "limit": 100}
+                start_ms = int(dt.timestamp() * 1000)
+            end_ms = int((datetime.fromisoformat(closed_at) if closed_at else datetime.now(timezone.utc)).timestamp() * 1000)
+            params: dict[str, Any] = {"symbol": binance_sym, "limit": 1000, "endTime": end_ms}
             if start_ms:
                 params["startTime"] = start_ms
-            rows = await exchange.fapiPrivateGetIncome(params)
+            rows = []
+            seen = set()
+            for page in range(1, 51):
+                batch = await exchange.fapiPrivateGetIncome(dict(params, page=page))
+                if not isinstance(batch, list):
+                    return None
+                before = len(rows)
+                for item in batch:
+                    when = int(item.get("time") or 0)
+                    if start_ms and not start_ms <= when <= end_ms:
+                        continue
+                    if item.get("symbol") and item["symbol"] != binance_sym:
+                        continue
+                    if item.get("incomeType") in ("REALIZED_PNL", "COMMISSION", "FUNDING_FEE") and item.get("asset", "USDT") != "USDT":
+                        return None  # Cannot add amounts in different currencies.
+                    if item.get("tranId") is not None:
+                        key = (item["incomeType"], item["tranId"])
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    rows.append(item)
+                if len(batch) < params["limit"]:
+                    break
+                if len(rows) == before:
+                    return None
+            else:
+                return None
             if not isinstance(rows, list) or not rows:
                 return None
             raw_pnl = 0.0
@@ -1034,14 +1158,20 @@ class BinanceFuturesBroker:
                 if status == "closed" or filled_now > 0:
                     fill_px = float(ex_order.get("average") or order["limit_price"])
                     filled_qty = filled_now if filled_now > 0 else float(order["quantity"])
-                    if status != "closed":
-                        # Partially filled limit order: cancel remaining unfilled slice and immediately protect filled_qty!
-                        try:
-                            await exchange.cancel_order(ex_id, ccxt_sym)
-                        except Exception:
-                            pass
+                    uncertain = False
+                    if status not in ("closed", "canceled", "cancelled", "expired"):
+                        final = await self._cancel_and_query(exchange, ccxt_sym, ex_id)
+                        if final and final["filled"] >= filled_qty:
+                            filled_qty = float(final["filled"])
+                            fill_px = float(final.get("average") or fill_px)
+                        else:
+                            uncertain = True
+                            await self.db.flag_cancel_unknown(mode, order["symbol"], ex_id)
+                            self.block_symbols([order["symbol"]])
+                            events.append({"type": "cancel_failed", "symbol": order["symbol"],
+                                           "message": "余单撤销未确认，继续核对，禁止重复开仓"})
                     try:
-                        sl_id, tp_id, actual_sl = await self._attach_sl_tp_orders(
+                        sl_id, tp_id, tp2_id, actual_sl = await self._attach_sl_tp_orders(
                             exchange,
                             settings,
                             ccxt_sym,
@@ -1119,7 +1249,6 @@ class BinanceFuturesBroker:
                                 }
                             )
                         continue
-                    await self.db.update_pending_order(order["id"], status="FILLED")
                     await self.db.create_position(
                         {
                             "mode": mode,
@@ -1146,10 +1275,11 @@ class BinanceFuturesBroker:
                             "exchange_order_id": ex_id,
                             "exchange_sl_id": sl_id,
                             "exchange_tp_id": tp_id,
-                            "opened_at": utc_now_iso(),
+                            "exchange_tp2_id": tp2_id,
+                            "opened_at": self._entry_time(ex_order),
                         }
                     )
-                    part_tag = "部分成交(已撤余单并保护已成交仓位)" if status != "closed" else "完全成交"
+                    part_tag = "部分成交(余单待核对)" if uncertain else ("部分成交" if status != "closed" else "完全成交")
                     events.append(
                         {
                             "type": "order_filled",
@@ -1160,11 +1290,10 @@ class BinanceFuturesBroker:
                 elif status in ("canceled", "cancelled", "expired", "rejected"):
                     await self.db.update_pending_order(order["id"], status="CANCELLED")
                 elif now >= exp_dt:
-                    try:
-                        await exchange.cancel_order(ex_id, ccxt_sym)
-                    except Exception:
-                        pass
-                    await self.db.update_pending_order(order["id"], status="EXPIRED")
+                    if not await self._retire_unfilled(exchange, ccxt_sym, order):
+                        events.append({"type": "cancel_failed", "symbol": order["symbol"],
+                                       "message": "限价单到期但撤单未确认，保留挂单等待对账"})
+                        continue
                     events.append(
                         {"type": "order_expired", "symbol": order["symbol"], "message": f"[{mode.upper()}] {order['symbol']} 限价挂单超时已自动撤销"}
                     )
@@ -1184,11 +1313,10 @@ class BinanceFuturesBroker:
                         elif order["side"] == "SHORT" and tp1_px < lim_px:
                             runaway = live_px <= lim_px - (lim_px - tp1_px) * 0.80
                     if runaway:
-                        try:
-                            await exchange.cancel_order(ex_id, ccxt_sym)
-                        except Exception:
-                            pass
-                        await self.db.update_pending_order(order["id"], status="EXPIRED")
+                        if not await self._retire_unfilled(exchange, ccxt_sym, order):
+                            events.append({"type": "cancel_failed", "symbol": order["symbol"],
+                                           "message": "价格偏离但撤单未确认，保留挂单等待对账"})
+                            continue
                         events.append(
                             {
                                 "type": "order_runaway_cancelled",
@@ -1222,7 +1350,11 @@ class BinanceFuturesBroker:
 
                 if not live:
                     # Position closed on exchange (SL or TP2 filled, or manual close on Binance App)
-                    # Cancel BOTH regular orders AND Binance Algo conditional (TP1/TP2/SL) orders!
+                    # Confirm each missing symbol separately, including same-size book rotations.
+                    if not await self._confirmed_flat(exchange, ccxt_sym):
+                        events.append({"type": "position_fetch_failed", "symbol": sym,
+                                       "message": f"{sym} 未能确认平仓，保留保护单和持仓记录"})
+                        continue
                     await self._cancel_all_symbol_orders(exchange, ccxt_sym)
                     ticker = await exchange.fetch_ticker(ccxt_sym)
                     last_px = float(ticker.get("last") or pos["mark_price"])
@@ -1250,6 +1382,7 @@ class BinanceFuturesBroker:
                         peak_price=peak_px,
                         remaining_qty=0.0,
                         realized_pnl=total_pnl,
+                        settlement_status="income" if exact is not None else "estimated",
                         fees_paid=fees_paid,
                         funding_paid=funding_paid,
                         unrealized_pnl=0.0,
@@ -1296,14 +1429,18 @@ class BinanceFuturesBroker:
                 try:
                     open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
                     close_side = "sell" if pos["side"] == "LONG" else "buy"
-                    sl_orders = [o for o in open_orders if self._is_sl_order(o, close_side)]
+                    sl_orders = [o for o in open_orders if self._covers_position(
+                        o, close_side, live_qty, float(pos["stop_loss"]))]
                     tp_orders = [o for o in open_orders if self._is_tp_order(o, close_side)]
-                    if not tp_orders:
+                    active_tp = {str(o.get("id")) for o in tp_orders}
+                    missing = [name for name, key in (("TP1", "exchange_tp_id"), ("TP2", "exchange_tp2_id"))
+                               if not (name == "TP1" and pos["tp1_hit"]) and str(pos.get(key)) not in active_tp]
+                    if missing:
                         events.append(
                             {
                                 "type": "missing_tp_warning",
                                 "symbol": sym,
-                                "message": f"[{mode.upper()}] 止盈守护告警：检测到 {sym} 缺少交易所端 TAKE_PROFIT 条件单，请注意核查",
+                                "message": f"[{mode.upper()}] {sym} 未确认止盈单 {', '.join(missing)}，请核查",
                             }
                         )
                     if not sl_orders and mark_px > 0:
@@ -1316,16 +1453,7 @@ class BinanceFuturesBroker:
                                 exchange, ccxt_sym, pos["side"], live_qty, ref=f"pos:{pos['id']}"
                             )
                             if closed:
-                                await self.db.update_position(
-                                    pos["id"],
-                                    status="CLOSED",
-                                    mark_price=mark_px,
-                                    peak_price=peak_px,
-                                    remaining_qty=0.0,
-                                    unrealized_pnl=0.0,
-                                    close_reason="现价已越过原止损且止损单缺失，看门狗紧急平仓",
-                                    closed_at=utc_now_iso(),
-                                )
+                                await self._settle_emergency(exchange, pos, settings, mode, "现价已越过原止损且止损单缺失，看门狗紧急平仓", mark_px)
                                 live_map.pop(sym, None)
                                 events.append(
                                     {
@@ -1371,16 +1499,7 @@ class BinanceFuturesBroker:
                                     exchange, ccxt_sym, pos["side"], live_qty, ref=f"pos:{pos['id']}"
                                 )
                                 if closed:
-                                    await self.db.update_position(
-                                        pos["id"],
-                                        status="CLOSED",
-                                        mark_price=mark_px,
-                                        peak_price=peak_px,
-                                        remaining_qty=0.0,
-                                        unrealized_pnl=0.0,
-                                        close_reason="硬止损补挂失败，看门狗紧急平仓",
-                                        closed_at=utc_now_iso(),
-                                    )
+                                    await self._settle_emergency(exchange, pos, settings, mode, "硬止损补挂失败，看门狗紧急平仓", mark_px)
                                     live_map.pop(sym, None)
                                     events.append(
                                         {
@@ -1463,9 +1582,14 @@ class BinanceFuturesBroker:
                 # Detect TP1 partial fill -> move exchange-side SL to breakeven automatically
                 if (
                     not pos["tp1_hit"]
-                    and settings.risk.auto_breakeven_after_tp1
-                    and live_qty < float(pos["quantity"]) * 0.85
+                    and live_qty < float(pos["quantity"])
+                    and await self._tp1_filled(exchange, ccxt_sym, pos)
                 ):
+                    if not settings.risk.auto_breakeven_after_tp1:
+                        await self.db.update_position(pos["id"], tp1_hit=1, remaining_qty=live_qty,
+                                                      mark_price=mark_px, peak_price=peak_px,
+                                                      unrealized_pnl=round(unreal, 4))
+                        continue
                     entry = float(pos["entry_price"])
                     cur_sl = float(pos["stop_loss"])
                     be_raw = entry * (1.0 + BREAKEVEN_FEE_BUFFER) if pos["side"] == "LONG" else entry * (1.0 - BREAKEVEN_FEE_BUFFER)
@@ -1578,7 +1702,7 @@ class BinanceFuturesBroker:
 
             # 2B. Bidirectional reconciliation (Exchange -> DB): adopt any unknown live position & attach emergency SL!
             tracked_syms = {p["symbol"] for p in await self.db.get_open_positions(mode)}
-            for raw_sym, live in live_map.items():
+            for raw_sym, live in list(live_map.items()):
                 if raw_sym in tracked_syms:
                     continue
                 ex_qty = abs(float(live.get("contracts") or 0.0))
@@ -1598,10 +1722,13 @@ class BinanceFuturesBroker:
                 adopt_close_failed = False
                 try:
                     existing_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
-                    existing_sls = [o for o in existing_orders if self._is_sl_order(o, close_side)]
+                    existing_sls = [o for o in existing_orders if self._covers_position(o, close_side, ex_qty)]
                     if existing_sls:
                         sl_id_adopted = str(existing_sls[0].get("id") or "")
-                        em_sl = float(existing_sls[0].get("stopPrice") or existing_sls[0].get("info", {}).get("stopPrice") or em_sl)
+                        first_sl = existing_sls[0]
+                        em_sl = float(first_sl.get("stopPrice") or first_sl.get("triggerPrice") or
+                                      first_sl.get("info", {}).get("triggerPrice") or
+                                      first_sl.get("info", {}).get("stopPrice") or em_sl)
                     elif mark_px > 0:
                         if self._sl_breached(ex_side, em_sl, mark_px):
                             raise RuntimeError(
@@ -1703,7 +1830,7 @@ class BinanceFuturesBroker:
         sym = pos["symbol"]
         try:
             open_now = await self._fetch_all_open_orders(exchange, ccxt_sym)
-            if any(self._is_sl_order(o, close_side) for o in open_now):
+            if any(self._covers_position(o, close_side, qty, desired_sl) for o in open_now):
                 return True
             if self._sl_breached(pos["side"], desired_sl, mark_px):
                 raise RuntimeError(f"现价 {mark_px:g} 已越过原止损 {desired_sl:g}，拒绝放宽止损")
@@ -1727,15 +1854,7 @@ class BinanceFuturesBroker:
                 exchange, ccxt_sym, pos["side"], qty, ref=f"pos:{pos['id']}"
             )
             if closed:
-                await self.db.update_position(
-                    pos["id"],
-                    status="CLOSED",
-                    mark_price=mark_px,
-                    remaining_qty=0.0,
-                    unrealized_pnl=0.0,
-                    close_reason="止损替换/恢复失败，紧急平仓",
-                    closed_at=utc_now_iso(),
-                )
+                await self._settle_emergency(exchange, pos, settings, mode, "止损替换/恢复失败，紧急平仓", mark_px)
                 if events is not None:
                     events.append(
                         {
@@ -1826,6 +1945,23 @@ class BinanceFuturesBroker:
         finally:
             await exchange.close()
 
+    async def _settle_emergency(self, exchange, row, settings, mode, reason, mark=None):
+        closed_at = utc_now_iso()
+        exact = await self._fetch_exact_close_pnl(exchange, row["symbol"], row.get("opened_at"), closed_at=closed_at)
+        price = float(mark or row["mark_price"] or row["entry_price"])
+        qty = float(row["remaining_qty"])
+        gross = (price - float(row["entry_price"])) * qty * (1 if row["side"] == "LONG" else -1)
+        amounts = exact or dict(realized_pnl=round(float(row["realized_pnl"]) + gross, 4),
+                                fees_paid=row["fees_paid"], funding_paid=row["funding_paid"])
+        net = amounts["realized_pnl"] - amounts["funding_paid"]
+        await self.db.update_position(row["id"], status="CLOSED", close_reason=reason, mark_price=price,
+                                      remaining_qty=0.0, unrealized_pnl=0.0, closed_at=closed_at,
+                                      settlement_status="income" if exact else "estimated", **amounts)
+        if settings is not None:
+            await self._record_live_loss_cooldown(settings, mode, net, bool(row.get("breakeven_moved")))
+        if not exact:
+            await self.db.log_event("WARN", "ACCOUNTING", f"{row['symbol']} 紧急退出金额暂估，需核对成交明细")
+
     async def _record_live_loss_cooldown(
         self,
         settings: AppSettings,
@@ -1849,6 +1985,15 @@ class BinanceFuturesBroker:
         await self.db.update_account(mode, consecutive_losses=consec, cooldown_until=cooldown_until)
         return note
 
+    @staticmethod
+    async def _confirmed_flat(exchange, symbol: str) -> bool:
+        try:
+            rows = await exchange.fetch_positions([symbol])
+            return isinstance(rows, list) and all(float(p["contracts"]) == 0 for p in rows)
+        except Exception as exc:
+            logger.warning("Cannot verify flat %s (%s)", symbol, type(exc).__name__)
+            return False
+
     async def _close_symbol_on_exchange(
         self,
         exchange: ccxt.binanceusdm,
@@ -1862,6 +2007,8 @@ class BinanceFuturesBroker:
         # entry orders, but keep conditional SL/TP until the close is confirmed
         # so a failed close does not strip protection.
         positions = await exchange.fetch_positions([ccxt_sym])
+        if not isinstance(positions, list) or sum(float(p["contracts"]) != 0 for p in positions) > 1:
+            raise RuntimeError("持仓状态不明或双向持仓，保留保护单并停止单币平仓")
         db_rows = [r for r in await self.db.get_open_positions(mode) if r["symbol"] == binance_sym]
         close_ref = f"pos:{db_rows[0]['id']}" if db_rows else f"close:{mode}:{binance_sym}"
         try:
@@ -1903,7 +2050,10 @@ class BinanceFuturesBroker:
                     ord_res = recovered
                 fill_px = float(ord_res.get("average") or ord_res.get("price") or p.get("markPrice") or 0.0)
                 closed_any = True
-        # Double-sweep BOTH regular & Algo orders after close to guarantee zero leftovers
+        if not await self._confirmed_flat(exchange, ccxt_sym):
+            await self._alert_critical(settings, f"平仓待确认 | {binance_sym}", [
+                "存在余仓或无法查询，未清除保护单，等待下一轮对账。"])
+            raise RuntimeError(f"{binance_sym} 未能确认仓位归零，保留保护单和持仓记录")
         await self._cancel_all_symbol_orders(exchange, ccxt_sym)
 
         if fill_px <= 0:
@@ -1940,6 +2090,7 @@ class BinanceFuturesBroker:
                     peak_price=peak_px,
                     remaining_qty=0.0,
                     realized_pnl=total_pnl,
+                    settlement_status="income" if exact is not None else "estimated",
                     fees_paid=fees_paid,
                     funding_paid=funding_paid,
                     unrealized_pnl=0.0,
@@ -2035,14 +2186,7 @@ class BinanceFuturesBroker:
                         exchange, ccxt_sym, pos["side"], qty, ref=f"pos:{pos['id']}"
                     )
                     if closed:
-                        await self.db.update_position(
-                            pos["id"],
-                            status="CLOSED",
-                            remaining_qty=0.0,
-                            unrealized_pnl=0.0,
-                            close_reason="止损更新与回滚均失败，紧急平仓",
-                            closed_at=utc_now_iso(),
-                        )
+                        await self._settle_emergency(exchange, pos, settings, mode, "止损更新与回滚均失败，紧急平仓")
                         raise RuntimeError(
                             f"{pos['symbol']} 新止损 {sl_px:g} 挂单失败且回滚原止损 {old_sl:g} 也失败，"
                             f"已紧急市价平仓避免裸奔: {rb_exc}"
@@ -2086,34 +2230,8 @@ class BinanceFuturesBroker:
             await exchange.load_markets()
             ccxt_sym = self._to_ccxt_symbol(order["symbol"])
             ex_id = order.get("exchange_order_id")
-            if ex_id:
-                try:
-                    await exchange.cancel_order(ex_id, ccxt_sym)
-                except Exception as exc:
-                    # Confirm actual state before touching local record.
-                    confirmed_gone = False
-                    try:
-                        ex_order = await exchange.fetch_order(ex_id, ccxt_sym)
-                        status = str(ex_order.get("status", "")).lower()
-                        filled = float(ex_order.get("filled") or 0.0)
-                        if status in ("canceled", "cancelled", "expired", "rejected") and filled <= 0:
-                            confirmed_gone = True
-                        elif filled > 0 or status == "closed":
-                            raise RuntimeError(
-                                f"{order['symbol']} 限价单已成交（filled={filled:g}），不能撤销，"
-                                "本地记录保持 PENDING 等待对账补挂止损"
-                            ) from exc
-                    except RuntimeError:
-                        raise
-                    except Exception as fetch_exc:
-                        msg = str(fetch_exc).lower()
-                        if "-2013" in msg or "order does not exist" in msg or "unknown order" in msg:
-                            confirmed_gone = True
-                    if not confirmed_gone:
-                        raise RuntimeError(
-                            f"撤销 {order['symbol']} 限价单失败且未确认交易所状态，本地记录保持 PENDING: {exc}"
-                        ) from exc
-            await self.db.update_pending_order(order["id"], status="CANCELLED")
+            if not await self._retire_unfilled(exchange, ccxt_sym, order, status="CANCELLED"):
+                raise RuntimeError(f"{order['symbol']} 已有成交或撤单未确认，本地记录保持 PENDING 等待对账")
             return {
                 "status": "cancelled",
                 "order_id": order["id"],
@@ -2179,15 +2297,14 @@ class BinanceFuturesBroker:
             # 2. Cancel entry limit orders: DB pending orders first (confirmed
             #    per order), then any remaining account-wide non-reduceOnly
             #    regular open orders.
-            cancelled_order_ids: set[str] = set()
+            cancelled_order_ids: set[tuple[str, str]] = set()
             for o in await self.db.get_pending_orders(mode):
                 ccxt_sym = self._to_ccxt_symbol(o["symbol"])
                 ex_id = str(o.get("exchange_order_id") or "")
                 try:
-                    if ex_id:
-                        await exchange.cancel_order(ex_id, ccxt_sym)
-                        cancelled_order_ids.add(ex_id)
-                    await self.db.update_pending_order(o["id"], status="CANCELLED")
+                    if not await self._retire_unfilled(exchange, ccxt_sym, o, status="CANCELLED"):
+                        raise RuntimeError("撤单未确认或已有成交，保留挂单等待对账")
+                    cancelled_order_ids.add((o["symbol"], ex_id))
                     results.append({"symbol": ccxt_sym, "cancelled_pending_order_id": o["id"]})
                 except Exception as exc:
                     logger.error("Emergency cancel pending order %s failed: %s", o["id"], exc)
@@ -2203,7 +2320,7 @@ class BinanceFuturesBroker:
                 for ro in raw_open if isinstance(raw_open, list) else []:
                     sym = str(ro.get("symbol") or "").upper()
                     oid = ro.get("orderId")
-                    if not sym or oid is None or str(oid) in cancelled_order_ids:
+                    if not sym or oid is None or (sym, str(oid)) in cancelled_order_ids:
                         continue
                     is_reduce = str(ro.get("reduceOnly", "")).lower() == "true" or ro.get("reduceOnly") is True
                     is_close_pos = str(ro.get("closePosition", "")).lower() == "true" or ro.get("closePosition") is True
@@ -2222,7 +2339,27 @@ class BinanceFuturesBroker:
                 logger.warning("Account-wide entry-order cancel skipped: %s", exc)
                 results.append({"symbol": "ALL", "error": f"account-wide entry order sweep failed: {exc}"})
 
-            # 3. Sweep leftover conditional/reduceOnly orders, but NEVER on
+            # Orders can fill during a close-all. Re-check the whole book before cleanup.
+            if not positions_unknown:
+                final = await self._fetch_live_positions_confirmed(exchange, len(failed_syms))
+                if final is None:
+                    positions_unknown = True
+                    results.append({"symbol": "ALL", "error": "最终持仓未知，需人工核查"})
+                else:
+                    for sym in final:
+                        if sym not in failed_syms:
+                            results.append({"symbol": sym, "error": "最终复查仍有仓位"})
+                        failed_syms.add(sym)
+                    live_map.update(final)
+            try:
+                remaining_entries = await exchange.fapiPrivateGetOpenOrders({})
+                if not isinstance(remaining_entries, list):
+                    raise ValueError("invalid final order snapshot")
+                for entry in remaining_entries:
+                    if not any(str(entry.get(k)).lower() == "true" for k in ("reduceOnly", "closePosition")):
+                        results.append({"symbol": entry.get("symbol"), "error": "最终复查仍有挂单"})
+            except Exception:
+                results.append({"symbol": "ALL", "error": "无法核实剩余挂单"})
             #    symbols whose close failed (their SL is the last protection).
             if not positions_unknown:
                 remaining_map = {s: live_map[s] for s in failed_syms if s in live_map}
@@ -2237,9 +2374,10 @@ class BinanceFuturesBroker:
                 for row in await self.db.get_open_positions(mode):
                     if row["symbol"] in failed_syms:
                         continue
-                    await self.db.update_position(
-                        row["id"], status="CLOSED", close_reason="紧急全平", closed_at=utc_now_iso()
-                    )
+                    try:
+                        await self._settle_emergency(exchange, row, settings, mode, "紧急全平")
+                    except Exception as exc:
+                        results.append({"symbol": row["symbol"], "error": f"平仓结算待核对 {type(exc).__name__}"})
 
             if failed_syms or positions_unknown:
                 await self._alert_critical(
@@ -2262,6 +2400,7 @@ class BinanceFuturesBroker:
         "PENDING_LIMIT",
         "UNKNOWN_SUBMIT",
         "SL_FAILED_EMERGENCY_CLOSE_FAILED",
+        "CANCEL_UNKNOWN",
     ]
 
     async def recover_pending_intents(
@@ -2273,7 +2412,7 @@ class BinanceFuturesBroker:
         pending record; definitively not found -> FAILED; unknown -> alert and
         block new entries for that symbol until a later recovery resolves it."""
         intents = await self.db.get_order_intents(
-            mode, limit=200, statuses=self.RECOVERABLE_INTENT_STATUSES
+            mode, limit=-1, statuses=self.RECOVERABLE_INTENT_STATUSES
         )
         if not intents:
             return []
@@ -2281,6 +2420,7 @@ class BinanceFuturesBroker:
         events: list[dict[str, Any]] = []
         try:
             await exchange.load_markets()
+            still_unknown = set()
             for intent in intents:
                 try:
                     ev = await self._recover_one_intent(exchange, settings, mode, intent)
@@ -2294,6 +2434,9 @@ class BinanceFuturesBroker:
                     }
                 if ev:
                     events.append(ev)
+                    if ev["type"] in ("intent_recovery_unknown", "intent_recovery_emergency_close_failed"):
+                        still_unknown.add(intent["symbol"])
+            self.block_symbols(still_unknown)
             return events
         finally:
             await exchange.close()
@@ -2313,7 +2456,7 @@ class BinanceFuturesBroker:
         order, not_found = await self._fetch_order_by_client_id(exchange, ccxt_sym, client_order_id)
 
         if order is None and not_found:
-            if intent["status"] == "SL_FAILED_EMERGENCY_CLOSE_FAILED":
+            if intent["status"] in ("CANCEL_UNKNOWN", "SL_FAILED_EMERGENCY_CLOSE_FAILED"):
                 # Entry order vanished from query but a naked position was
                 # recorded; do not declare victory without position check.
                 live_map = await self._fetch_live_positions(exchange)
@@ -2332,7 +2475,8 @@ class BinanceFuturesBroker:
                 "message": f"[{mode.upper()}] 启动恢复：意图 {client_order_id} 在币安不存在，已标记 FAILED，{symbol} 可正常开仓",
             }
         if order is None:
-            await self.db.update_order_intent(client_order_id, "UNKNOWN_SUBMIT", error_msg="recovery: exchange state unknown")
+            if intent["status"] != "CANCEL_UNKNOWN":
+                await self.db.update_order_intent(client_order_id, "UNKNOWN_SUBMIT", error_msg="recovery: exchange state unknown")
             self._unresolved_symbols.add(symbol.upper())
             return {
                 "type": "intent_recovery_unknown",
@@ -2395,11 +2539,14 @@ class BinanceFuturesBroker:
             }
 
         # Filled (fully or partially): ensure SL protection + DB position record.
-        if status != "closed":
-            try:
-                await exchange.cancel_order(ex_oid, ccxt_sym)
-            except Exception as exc:
-                logger.warning("Recovery cancel unfilled remainder %s: %s", client_order_id, exc)
+        if status not in ("closed", "canceled", "cancelled", "expired"):
+            final = await self._cancel_and_query(exchange, ccxt_sym, ex_oid)
+            if final is None or final["filled"] < filled:
+                await self.db.update_order_intent(client_order_id, "CANCEL_UNKNOWN", exchange_order_id=ex_oid)
+                self.block_symbols([symbol])
+                return {"type": "intent_recovery_unknown", "symbol": symbol,
+                        "message": f"{symbol} 余单撤销仍未确认，继续跟踪仓位"}
+            order, filled = final, float(final["filled"])
         fill_px = float(order.get("average") or order.get("price") or payload.get("entry_price") or 0.0)
         qty = filled if filled > 0 else float(payload.get("quantity") or 0.0)
         sl_px = float(payload.get("stop_loss") or 0.0)
@@ -2412,6 +2559,10 @@ class BinanceFuturesBroker:
                 await self.db.update_pending_order(pend["id"], status="FILLED")
 
         open_rows = [r for r in await self.db.get_open_positions(mode) if r["symbol"] == symbol]
+        if open_rows and str(open_rows[0].get("exchange_order_id") or "") != ex_oid:
+            self.block_symbols([symbol])
+            return {"type": "intent_recovery_unknown", "symbol": symbol,
+                    "message": f"{symbol} 新旧订单编号不一致，禁止向新仓套用旧保护单"}
         live_map = await self._fetch_live_positions(exchange)
         if live_map is None:
             self._unresolved_symbols.add(symbol.upper())
@@ -2437,12 +2588,14 @@ class BinanceFuturesBroker:
         existing_sls: list[dict[str, Any]] = []
         try:
             open_orders = await self._fetch_all_open_orders(exchange, ccxt_sym)
-            existing_sls = [o for o in open_orders if self._is_sl_order(o, close_side)]
+            existing_sls = [o for o in open_orders if self._covers_position(o, close_side, qty, sl_px)]
         except Exception:
-            existing_sls = []
+            self.block_symbols([symbol])
+            return {"type": "intent_recovery_unknown", "symbol": symbol,
+                    "message": f"{symbol} 保护单查询失败，等待恢复核对"}
 
         sl_id = str(existing_sls[0].get("id") or "") if existing_sls else ""
-        tp_id = ""
+        tp_id = tp2_id = ""
         if not existing_sls:
             # Mark price for breach check; fall back to fill price.
             ref_px = fill_px
@@ -2452,7 +2605,7 @@ class BinanceFuturesBroker:
             except Exception:
                 pass
             try:
-                sl_id, tp_id, sl_px = await self._attach_sl_tp_orders(
+                sl_id, tp_id, tp2_id, sl_px = await self._attach_sl_tp_orders(
                     exchange, settings, ccxt_sym, side, qty, sl_px, tp1_px, tp2_px,
                     ref_price=ref_px, ref_id=client_order_id,
                 )
@@ -2465,10 +2618,7 @@ class BinanceFuturesBroker:
                         client_order_id, "SL_FAILED_EMERGENCY_CLOSED", error_msg=str(sl_exc)[:300]
                     )
                     for row in open_rows:
-                        await self.db.update_position(
-                            row["id"], status="CLOSED", remaining_qty=0.0, unrealized_pnl=0.0,
-                            close_reason="启动恢复补挂止损失败，紧急平仓", closed_at=utc_now_iso(),
-                        )
+                        await self._settle_emergency(exchange, row, settings, mode, "启动恢复补挂止损失败，紧急平仓")
                     self._unresolved_symbols.discard(symbol.upper())
                     return {
                         "type": "intent_recovery_emergency_close",
@@ -2491,7 +2641,7 @@ class BinanceFuturesBroker:
 
         if not open_rows:
             await self._create_recovered_position(
-                mode, symbol, side, payload, fill_px, qty, lev, sl_px, tp1_px, tp2_px, ex_oid, sl_id, tp_id
+                mode, symbol, side, payload, fill_px, qty, lev, sl_px, tp1_px, tp2_px, ex_oid, sl_id, tp_id, tp2_id
             )
         elif sl_id and not open_rows[0].get("exchange_sl_id"):
             await self.db.update_position(open_rows[0]["id"], exchange_sl_id=sl_id)
@@ -2518,6 +2668,7 @@ class BinanceFuturesBroker:
         ex_oid: str,
         sl_id: str,
         tp_id: str,
+        tp2_id: str = "",
     ) -> int:
         return await self.db.create_position(
             {
@@ -2545,6 +2696,7 @@ class BinanceFuturesBroker:
                 "exchange_order_id": ex_oid,
                 "exchange_sl_id": sl_id,
                 "exchange_tp_id": tp_id,
+                "exchange_tp2_id": tp2_id,
                 "opened_at": utc_now_iso(),
             }
         )

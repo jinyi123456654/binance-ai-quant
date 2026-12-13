@@ -31,7 +31,7 @@ from backend.agents.prompts import (
 )
 from backend.config import AppSettings
 from backend.live_state import live_hub
-from backend.market.binance_data import BinanceMarketClient
+from backend.market.binance_data import BinanceMarketClient, worst_data_source
 from backend.market.chart_gen import render_dual_kline_chart
 from backend.market.indicators import _smart_round, summarize_timeframe
 from backend.market.news_macro import NewsMacroService
@@ -314,6 +314,10 @@ class TradingCommittee:
             )
             return sym, {
                 "radar": item,
+                "data_source": worst_data_source(
+                    df_4h.attrs.get("data_source"), df_1h.attrs.get("data_source"),
+                    df_15m.attrs.get("data_source"), deriv.get("source"),
+                ),
                 "tf_4h": tf_4h,
                 "tf_1h": tf_1h,
                 "tf_15m": tf_15m,
@@ -346,6 +350,8 @@ class TradingCommittee:
 
         def _acc_usage(role: str, res: dict[str, Any]) -> None:
             models_used[role] = f"{res['provider']}/{res['model']}"
+            if res.get("resolved_model") and res["resolved_model"] != res["model"]:
+                models_used[role + "_resolved"] = str(res["resolved_model"])
             u = res.get("usage", {})
             for k in total_usage:
                 total_usage[k] += int(u.get(k, 0))

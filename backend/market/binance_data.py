@@ -472,22 +472,32 @@ class BinanceMarketClient:
         # Fail-closed: never fabricate fake funding/L-S/OI values when offline; leave missing fields as None
         return metrics
 
+    async def entry_price(self, symbol: str, action: str) -> float:
+        """Use a fresh USD-M offer/bid for sizing. No spot or cross-venue fallback."""
+        response = await self._client.get(f"{BINANCE_FAPI}/fapi/v1/ticker/bookTicker",
+                                          params={"symbol": symbol}, timeout=4)
+        response.raise_for_status()
+        book = response.json()
+        age = time.time() - float(book.get("time") or 0) / 1000
+        bid, ask = float(book["bidPrice"]), float(book["askPrice"])
+        if book.get("symbol") != symbol or not -5 <= age <= 15 or not (0 < bid <= ask < math.inf):
+            raise ValueError(f"{symbol} 合约盘口过期或无效")
+        return ask if action == "OPEN_LONG" else bid
+
     async def get_mark_prices(self, symbols: list[str]) -> dict[str, float]:
         if not symbols:
             return {}
-        tickers = await self.get_24h_tickers()
-        prices: dict[str, float] = {}
-        for sym in symbols:
-            if sym in tickers and tickers[sym]["price"] > 0:
-                prices[sym] = tickers[sym]["price"]
-            else:
-                try:
-                    df = await self.get_klines(sym, interval="15m", limit=2, drop_unclosed=False)
-                    if not df.empty:
-                        prices[sym] = float(df["Close"].iloc[-1])
-                except Exception:
-                    pass
-        return prices
+        response = await self._client.get(f"{BINANCE_FAPI}/fapi/v1/premiumIndex", timeout=5)
+        response.raise_for_status()
+        wanted = set(symbols)
+        now = time.time()
+        return {
+            item["symbol"]: float(item["markPrice"])
+            for item in response.json()
+            if item.get("symbol") in wanted
+            and -5 <= now - float(item.get("time") or 0) / 1000 <= 30
+            and 0 < float(item.get("markPrice") or 0) < math.inf
+        }
 
 
 def generate_synthetic_klines(symbol: str, interval: str = "1h", limit: int = 120) -> pd.DataFrame:
